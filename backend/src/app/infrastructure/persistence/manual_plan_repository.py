@@ -690,10 +690,47 @@ class SqlAlchemyManualPlanRepository:
                 )
                 if commitment is None:
                     raise ManualPlanNotFoundError("计划没有本地占用记录")
-                if commitment.state not in _OCCUPYING_STATES:
+                occupying = commitment.state in _OCCUPYING_STATES
+                if not occupying:
+                    if resolution.kind is CommitmentResolutionKind.UNEXECUTED_NO_ORDERS:
+                        raise ManualPlanConflictError(
+                            "占用已处理，不能重复或反向处理",
+                            code="plan_commitment_resolved",
+                        )
+                    if (
+                        resolution.kind is CommitmentResolutionKind.CARRIED_BY_DECLARED_EXPOSURE
+                        and not await _plan_risk_unreconciled(
+                            session,
+                            workspace_id=workspace_id,
+                            plan_id=plan_row.id,
+                            commitment=commitment,
+                        )
+                    ):
+                        raise ManualPlanConflictError(
+                            "该非占用状态没有待协调风险",
+                            code="plan_commitment_resolved",
+                        )
+                other_risk = await session.scalar(
+                    select(ManualPlanCommitmentRecord).where(
+                        ManualPlanCommitmentRecord.pool_id == pool.id,
+                        ManualPlanCommitmentRecord.plan_id != plan_row.id,
+                        ManualPlanCommitmentRecord.state.in_(
+                            (
+                                PlanCommitmentState.RELEASED_UNEXECUTED.value,
+                                PlanCommitmentState.RESOLVED_AFTER_EXECUTION.value,
+                            )
+                        ),
+                    )
+                )
+                if other_risk is not None and await _plan_risk_unreconciled(
+                    session,
+                    workspace_id=workspace_id,
+                    plan_id=other_risk.plan_id,
+                    commitment=other_risk,
+                ):
                     raise ManualPlanConflictError(
-                        "占用已处理，不能重复或反向处理",
-                        code="plan_commitment_resolved",
+                        "资金池仍有未协调的迟到执行风险",
+                        code="plan_risk_unreconciled",
                     )
                 latest_version_id = await session.scalar(
                     select(ManualPlanVersionRecord.id)
@@ -1109,6 +1146,9 @@ def _validate_content(
             "检查材料指纹与清单不一致",
             code="manual_plan_integrity_violation",
         )
+    expected_entry = plan.entry_price if plan.entry_price is not None else Decimal("0")
+    expected_stop = plan.stop_price if plan.stop_price is not None else Decimal("0")
+    expected_target = plan.target_price if plan.target_price is not None else Decimal("0")
     if (
         checklist.direction != plan.candidate.direction
         or checklist.order_operation != plan.order_operation
@@ -1116,6 +1156,12 @@ def _validate_content(
         or checklist.time_in_force != plan.time_in_force
         or checklist.quantity_unit != plan.quantity_unit
         or checklist.expires_at != plan.expires_at
+        or checklist.entry_lower != plan.entry_lower
+        or checklist.trigger != plan.trigger
+        or checklist.entry_upper != plan.entry_upper
+        or checklist.planned_entry != expected_entry
+        or checklist.stop_loss != expected_stop
+        or checklist.target != expected_target
     ):
         raise ManualPlanConflictError(
             "清单与计划操作/有效期不一致",
@@ -1432,6 +1478,30 @@ def _remaining_risk(feedback: ExecutionFeedback, net_profit: Decimal | None) -> 
     ):
         return False
     return True
+
+
+async def _plan_risk_unreconciled(
+    session: AsyncSession,
+    *,
+    workspace_id: UUID,
+    plan_id: UUID,
+    commitment: ManualPlanCommitmentRecord,
+) -> bool:
+    if commitment.state not in {
+        PlanCommitmentState.RELEASED_UNEXECUTED.value,
+        PlanCommitmentState.RESOLVED_AFTER_EXECUTION.value,
+    }:
+        return False
+    latest = await session.scalar(
+        select(ManualPlanFeedbackRecord)
+        .where(
+            ManualPlanFeedbackRecord.workspace_id == workspace_id,
+            ManualPlanFeedbackRecord.plan_id == plan_id,
+        )
+        .order_by(ManualPlanFeedbackRecord.sequence.desc())
+        .limit(1)
+    )
+    return latest is not None and latest.remaining_risk_retained
 
 
 async def _validate_closed_feedback(

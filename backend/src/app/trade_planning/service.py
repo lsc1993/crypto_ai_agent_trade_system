@@ -173,14 +173,33 @@ class ManualPlanningService:
         quote = await self._quotes.load_quote(workspace_id, profile.product)
         now = self._now()
 
-        # 市价计划的最大不利成交价属于已审材料；不自动把新上界套到旧计划。
-        # 仍保存一条明确 blocked 的检查版本，供用户看到需新审核，而不是无记录失败。
-        if (
-            plan.order_operation is OrderOperation.MARKET
-            and quote.max_adverse_price != plan.max_adverse_price
+        request = PlanningRequest(
+            candidate=plan.candidate,
+            strategy_ref=plan.strategy_ref,
+            refs=plan.refs,
+            profile=profile,
+            policy=policy,
+            rules=rules,
+            costs=costs,
+            quote=quote,
+            evaluated_at=now,
+            order_operation=plan.order_operation,
+        )
+        size = calculate_size(request)
+        checks = evaluate_planning_risk(request, size)
+        if plan.order_operation is OrderOperation.MARKET and (
+            quote.max_adverse_price != plan.max_adverse_price
+            or size.status is not SizingStatus.SIZED
+            or any(check.required and check.status is not CheckStatus.PASS for check in checks)
         ):
-            blocked_checks = _blocked_market_checks(view.checks, now=now)
-            blocked_checklist = _checklist_with_checks(view.checklist, blocked_checks)
+            # 市价核验失败必须绑定本次报价证据；保留原计划操作参数，
+            # 但检查/清单材料使用本次 PlanningRequest 指纹，避免不同报价共享同一 plan_ref。
+            blocked_checks = _ensure_blocked_check(checks, now=now)
+            blocked_checklist = _checklist_with_evidence(
+                view.checklist,
+                material_hash=request.material_sha256(),
+                checks=blocked_checks,
+            )
             new_ref = await self._plans.stage(
                 context.fence,
                 plan,
@@ -205,38 +224,6 @@ class ManualPlanningService:
         if expected_material != plan.material_hash:
             raise PlanningMaterialChangedError()
 
-        request = PlanningRequest(
-            candidate=plan.candidate,
-            strategy_ref=plan.strategy_ref,
-            refs=plan.refs,
-            profile=profile,
-            policy=policy,
-            rules=rules,
-            costs=costs,
-            quote=quote,
-            evaluated_at=now,
-            order_operation=plan.order_operation,
-        )
-        size = calculate_size(request)
-        checks = evaluate_planning_risk(request, size)
-        if plan.order_operation is OrderOperation.MARKET and (
-            size.status is not SizingStatus.SIZED
-            or any(check.required and check.status is not CheckStatus.PASS for check in checks)
-        ):
-            # 报价越过已审最大不利价、T12 阻断或检查失败时，必须留下最新 blocked
-            # 版本；不能把新清单与旧计划配对后抛完整性错误而保留旧可实施状态。
-            blocked_checks = _merge_blocked_checks(view.checks, checks, now=now)
-            blocked_checklist = _checklist_with_checks(view.checklist, blocked_checks)
-            new_ref = await self._plans.stage(
-                context.fence,
-                plan,
-                blocked_checklist,
-                blocked_checks,
-            )
-            blocked_view = await self._plans.read_version(workspace_id, new_ref)
-            if blocked_view is None:
-                raise ManualPlanStorageError("阻断核验暂存后无法读取")
-            return self._result_from_view(blocked_view)
         checklist = build_manual_checklist(request, size, checks)
         new_ref = await self._plans.stage(context.fence, plan, checklist, checks)
         refreshed = await self._plans.read_version(workspace_id, new_ref)
@@ -303,76 +290,35 @@ class ManualPlanningService:
         )
 
 
-def _merge_blocked_checks(
-    old_checks: tuple[ValidationCheck, ...],
-    new_checks: tuple[ValidationCheck, ...],
-    *,
-    now: datetime,
-) -> tuple[ValidationCheck, ...]:
-    new_by_name = {check.name: check for check in new_checks}
-    updated: list[ValidationCheck] = []
-    has_blocker = False
-    for old in old_checks:
-        new = new_by_name.get(old.name)
-        if new is not None and new.status is not CheckStatus.PASS:
-            payload = old.model_dump(mode="json", by_alias=False)
-            payload["status"] = new.status.value
-            payload["reason_code"] = new.reason_code
-            payload["time"] = now
-            payload["expires_at"] = now
-            payload["source"] = new.source
-            updated.append(ValidationCheck.model_validate(payload))
-            if old.required:
-                has_blocker = True
-        else:
-            updated.append(old)
-    if not has_blocker:
-        # T12 以 blocked sizing 表达但没有 required fail；仍要保留可审计阻断项。
-        for index, check in enumerate(updated):
-            if check.name == "market_price_bound_supported":
-                payload = check.model_dump(mode="json", by_alias=False)
-                payload["status"] = CheckStatus.FAIL.value
-                payload["reason_code"] = PlanningReason.MARKET_PRICE_BOUND_INCONSISTENT.value
-                payload["time"] = now
-                payload["expires_at"] = now
-                payload["source"] = "quote_revalidation"
-                updated[index] = ValidationCheck.model_validate(payload)
-                has_blocker = True
-                break
-    if not has_blocker:
-        raise PlanningMaterialChangedError()
-    return tuple(updated)
-
-
-def _blocked_market_checks(
+def _ensure_blocked_check(
     checks: tuple[ValidationCheck, ...],
     *,
     now: datetime,
 ) -> tuple[ValidationCheck, ...]:
-    updated: list[ValidationCheck] = []
-    found = False
-    for check in checks:
+    if any(check.required and check.status is not CheckStatus.PASS for check in checks):
+        return checks
+    updated = list(checks)
+    for index, check in enumerate(updated):
         if check.name == "market_price_bound_supported":
-            found = True
             payload = check.model_dump(mode="json", by_alias=False)
             payload["status"] = CheckStatus.FAIL.value
             payload["reason_code"] = PlanningReason.MARKET_PRICE_BOUND_INCONSISTENT.value
             payload["time"] = now
             payload["expires_at"] = now
             payload["source"] = "quote_revalidation"
-            updated.append(ValidationCheck.model_validate(payload))
-        else:
-            updated.append(check)
-    if not found:
-        raise PlanningMaterialChangedError()
-    return tuple(updated)
+            updated[index] = ValidationCheck.model_validate(payload)
+            return tuple(updated)
+    raise PlanningMaterialChangedError()
 
 
-def _checklist_with_checks(
+def _checklist_with_evidence(
     checklist: ManualChecklist,
+    *,
+    material_hash: str,
     checks: tuple[ValidationCheck, ...],
 ) -> ManualChecklist:
     payload = checklist.model_dump(mode="json", by_alias=False)
+    payload["material_hash"] = material_hash
     payload["checks"] = [check.model_dump(mode="json", by_alias=False) for check in checks]
     payload["blocking_checks"] = [
         check.name for check in checks if check.required and check.status is not CheckStatus.PASS

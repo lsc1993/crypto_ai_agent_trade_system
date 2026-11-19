@@ -424,13 +424,22 @@ def upgrade() -> None:
             END IF;
             -- 迟到执行反馈可以从未执行释放回到 unresolved 重新占用；
             -- 不重新出现 resolved 依据，必须清空 resolution/resolved 时间。
-            IF OLD.state IN ('released_unexecuted', 'resolved_after_execution')
-               AND NEW.state = 'unresolved' THEN
-                IF NEW.resolved_at IS NOT NULL OR NEW.resolution_id IS NOT NULL
-                   OR NEW.resolution_kind IS NOT NULL THEN
-                    RAISE EXCEPTION 'reopened commitment shape is invalid';
+            IF OLD.state IN ('released_unexecuted', 'resolved_after_execution') THEN
+                IF NEW.state = 'unresolved' THEN
+                    IF NEW.resolved_at IS NOT NULL OR NEW.resolution_id IS NOT NULL
+                       OR NEW.resolution_kind IS NOT NULL THEN
+                        RAISE EXCEPTION 'reopened commitment shape is invalid';
+                    END IF;
+                    RETURN NEW;
+                ELSIF NEW.state IN ('resolved_after_execution', 'resolved_to_declaration') THEN
+                    IF NEW.resolved_at IS NULL OR NEW.resolution_id IS NULL
+                       OR NEW.resolution_kind IS NULL THEN
+                        RAISE EXCEPTION 'risk reconciliation requires resolution';
+                    END IF;
+                    RETURN NEW;
+                ELSE
+                    RAISE EXCEPTION 'released commitment can only reconcile';
                 END IF;
-                RETURN NEW;
             END IF;
             IF OLD.state NOT IN ('active', 'unresolved') THEN
                 RAISE EXCEPTION 'resolved commitment cannot be reopened';

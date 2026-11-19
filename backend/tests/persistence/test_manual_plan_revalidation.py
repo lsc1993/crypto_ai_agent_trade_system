@@ -419,3 +419,55 @@ async def test_market_quote_crossing_approved_bound_persists_blocked_version(
     assert latest.readiness is PlanReadiness.BLOCKED
     historical = await _plans(migrated_database).read_version(workspace, plan_ref)
     assert historical is not None and historical.readiness is PlanReadiness.EXPIRED
+
+
+@pytest.mark.asyncio
+async def test_different_blocked_quote_evidence_produces_distinct_plan_refs(
+    migrated_database: MigratedDatabase,
+) -> None:
+    from decimal import Decimal
+
+    workspace = uuid4()
+    fixture = build_fixture(
+        request=build_request(
+            order_operation=OrderOperation.MARKET,
+            quote_overrides={"max_adverse_price": Decimal("100")},
+        )
+    )
+    _, plan_ref = await _adopt(migrated_database, workspace, fixture)
+
+    def quote_at(price: str, suffix: str) -> PlanningQuote:
+        return fixture.request.quote.model_copy(
+            update={
+                "artifact": ArtifactRef(
+                    artifact_id=uuid4(),
+                    sha256=(suffix * 64)[:64],
+                ),
+                "price": Decimal(price),
+                "observed_at": NOW + timedelta(seconds=1),
+                "expires_at": NOW + timedelta(seconds=61),
+                "max_adverse_price": Decimal("100"),
+            }
+        )
+
+    first_context = await _running_context(migrated_database, workspace, fixture)
+    first_service = await _revalidating_service(
+        migrated_database,
+        fixture,
+        now=NOW + timedelta(seconds=2),
+        quote=quote_at("101", "a"),
+    )
+    first = await first_service.revalidate(first_context, plan_ref)
+    second_context = await _running_context(migrated_database, workspace, fixture)
+    second_service = await _revalidating_service(
+        migrated_database,
+        fixture,
+        now=NOW + timedelta(seconds=2),
+        quote=quote_at("102", "b"),
+    )
+    second = await second_service.revalidate(second_context, plan_ref)
+
+    assert first.readiness is PlanReadiness.BLOCKED
+    assert second.readiness is PlanReadiness.BLOCKED
+    assert first.plan_ref != second.plan_ref
+    assert first.checks != second.checks
