@@ -16,6 +16,7 @@ from app.trade_planning.contracts import (
     PlanReadiness,
     ValidationCheck,
 )
+from app.trade_planning.inputs import PlanningRefs
 
 
 # 派生顺序刻意固定：计划过期 > 检查失败 > 缺失/未知 > 已执行占用 > 检查过期/代次 > 采纳。
@@ -28,6 +29,7 @@ def derive_readiness(
     pool_generation: int,
     adoption: PlanAdoption | None,
     commitment: PlanCommitment | None,
+    current_refs: PlanningRefs | None = None,
 ) -> PlanReadiness:
     current = require_utc(now)
     if plan.expires_at <= current:
@@ -68,6 +70,9 @@ def derive_readiness(
     if pool_generation < plan.pool_generation:
         return PlanReadiness.BLOCKED
     if pool_generation > plan.pool_generation:
+        return PlanReadiness.NEEDS_REVALIDATION
+    if current_refs is not None and current_refs != plan.refs:
+        # 同一代次也可能由调用方拼入旧政策/旧规则；当前合法版本必须逐项匹配。
         return PlanReadiness.NEEDS_REVALIDATION
     if adoption is None:
         return PlanReadiness.READY_FOR_REVIEW

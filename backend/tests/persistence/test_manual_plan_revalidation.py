@@ -36,7 +36,12 @@ from app.infrastructure.persistence.planning_input_repository import (
 )
 from app.research.strategies.contracts import PriceCandidate
 from app.shared.agent_types import ArtifactRef, ProductKey
-from app.trade_planning.contracts import PlanCommitmentState, PlanningQuote, PlanReadiness
+from app.trade_planning.contracts import (
+    OrderOperation,
+    PlanCommitmentState,
+    PlanningQuote,
+    PlanReadiness,
+)
 from app.trade_planning.input_service import PlanningInputService
 from app.trade_planning.inputs import PlanningRiskPolicyDraft
 from app.trade_planning.service import ManualPlanningService
@@ -49,7 +54,7 @@ from tests.persistence.manual_plan_support import (
     seed_planning_rows,
     write_audit_prefix,
 )
-from tests.trade_planning.planning_fixtures import NOW
+from tests.trade_planning.planning_fixtures import NOW, build_request
 
 
 @dataclass
@@ -293,3 +298,80 @@ async def test_generation_advance_invalidates_readiness_and_revalidation_does_no
     assert updated is not None
     assert updated.pool_generation == 2
     assert updated.readiness is PlanReadiness.NEEDS_REVALIDATION
+
+
+@pytest.mark.asyncio
+async def test_historical_version_is_not_executable_after_newer_checks(
+    migrated_database: MigratedDatabase,
+) -> None:
+    workspace = uuid4()
+    fixture = build_fixture()
+    _, plan_ref = await _adopt(migrated_database, workspace, fixture)
+    repository = _plans(migrated_database)
+    stale_quote = fixture.request.quote.model_copy(
+        update={
+            "artifact": ArtifactRef(artifact_id=uuid4(), sha256="a" * 64),
+            "observed_at": NOW - timedelta(seconds=120),
+            "expires_at": NOW - timedelta(seconds=61),
+        }
+    )
+    context = await _running_context(migrated_database, workspace, fixture)
+    service = await _revalidating_service(
+        migrated_database,
+        fixture,
+        now=NOW + timedelta(seconds=2),
+        quote=stale_quote,
+    )
+    latest = await service.revalidate(context, plan_ref)
+
+    assert latest.readiness is PlanReadiness.BLOCKED
+    historical = await repository.read_version(workspace, plan_ref)
+    assert historical is not None
+    assert historical.readiness is PlanReadiness.EXPIRED
+    current = await repository.read(workspace, fixture.plan.plan_id)
+    assert current is not None
+    assert current.plan_ref == latest.plan_ref
+    assert current.readiness is PlanReadiness.BLOCKED
+
+
+@pytest.mark.asyncio
+async def test_market_revalidation_persists_blocked_result_when_bound_changes(
+    migrated_database: MigratedDatabase,
+) -> None:
+    from decimal import Decimal
+
+    workspace = uuid4()
+    fixture = build_fixture(
+        request=build_request(
+            order_operation=OrderOperation.MARKET,
+            quote_overrides={"max_adverse_price": Decimal("100")},
+        )
+    )
+    _, plan_ref = await _adopt(migrated_database, workspace, fixture)
+    changed_quote = fixture.request.quote.model_copy(
+        update={
+            "artifact": ArtifactRef(artifact_id=uuid4(), sha256="b" * 64),
+            "observed_at": NOW + timedelta(seconds=1),
+            "expires_at": NOW + timedelta(seconds=61),
+            "max_adverse_price": Decimal("100.5"),
+        }
+    )
+    context = await _running_context(migrated_database, workspace, fixture)
+    service = await _revalidating_service(
+        migrated_database,
+        fixture,
+        now=NOW + timedelta(seconds=2),
+        quote=changed_quote,
+    )
+
+    result = await service.revalidate(context, plan_ref)
+
+    assert result.readiness is PlanReadiness.BLOCKED
+    assert result.plan_ref != plan_ref
+    assert result.plan.material_hash == fixture.plan.material_hash
+    latest = await _plans(migrated_database).read(workspace, fixture.plan.plan_id)
+    assert latest is not None
+    assert latest.plan_ref == result.plan_ref
+    assert latest.readiness is PlanReadiness.BLOCKED
+    historical = await _plans(migrated_database).read_version(workspace, plan_ref)
+    assert historical is not None and historical.readiness is PlanReadiness.EXPIRED

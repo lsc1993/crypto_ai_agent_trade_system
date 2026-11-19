@@ -12,13 +12,16 @@ from app.agent_runs.segments import ExecutionContext
 from app.shared.agent_types import ArtifactRef, require_utc
 from app.trade_planning.checklist import build_manual_checklist
 from app.trade_planning.contracts import (
+    CheckStatus,
     ManualChecklist,
+    ManualPlanView,
     ManualTradePlan,
     ModelCheckProjection,
     ModelPlanProjection,
     OrderOperation,
     PlanAdoption,
     PlanCommitment,
+    PlanningReason,
     PlanningRequest,
     PlanningResult,
     PlanReadiness,
@@ -41,7 +44,6 @@ from app.trade_planning.ports import (
     PlanningInputReader,
     PlanningQuoteSource,
 )
-from app.trade_planning.readiness import derive_readiness
 from app.trade_planning.risk_checks import evaluate_planning_risk
 from app.trade_planning.sizing import calculate_size
 
@@ -113,7 +115,7 @@ class ManualPlanningService:
         order_operation: OrderOperation = OrderOperation.LIMIT,
     ) -> PlanningResult:
         workspace_id = context.fence.workspace_id
-        current_generation = await self._current_generation(workspace_id, refs)
+        await self._current_generation(workspace_id, refs)
         profile, policy, rules, costs = await self._load_inputs(workspace_id, refs)
         candidate = await self._candidates.load_candidate(context, candidate_id)
         if str(candidate.candidate_id) != candidate_id:
@@ -145,24 +147,10 @@ class ManualPlanningService:
             evaluated_at=now,
         )
         plan_ref = await self._plans.stage(context.fence, plan, checklist, checks)
-        readiness = derive_readiness(
-            plan,
-            checks,
-            now=now,
-            pool_generation=current_generation,
-            adoption=None,
-            commitment=None,
-        )
-        return self._result(
-            plan=plan,
-            plan_ref=plan_ref,
-            checks=checks,
-            checklist=checklist,
-            readiness=readiness,
-            adoption=None,
-            commitment=None,
-            now=now,
-        )
+        view = await self._plans.read_version(workspace_id, plan_ref)
+        if view is None:
+            raise ManualPlanStorageError("计划暂存后无法读取")
+        return self._result_from_view(view)
 
     # 显式重验：读取精确计划版本，用新报价重新检查；只追加版本，不改变计划语义/有效期。
     async def revalidate(
@@ -179,15 +167,29 @@ class ManualPlanningService:
             raise PlanningServiceError("planning_strategy_mismatch")
         if plan.compute_material_hash() != plan.material_hash:
             raise ManualPlanStorageError("计划材料指纹校验失败")
-        current_generation = await self._current_generation(workspace_id, plan.refs)
+        await self._current_generation(workspace_id, plan.refs)
         profile, policy, rules, costs = await self._load_inputs(workspace_id, plan.refs)
         quote = await self._quotes.load_quote(workspace_id, profile.product)
         now = self._now()
 
-        # 市价计划的最大不利成交价属于已审材料；新报价若改变上界，必须新版本/新审核。
-        if plan.order_operation is OrderOperation.MARKET:
-            if quote.max_adverse_price != plan.max_adverse_price:
-                raise PlanningMaterialChangedError()
+        # 市价计划的最大不利成交价属于已审材料；不自动把新上界套到旧计划。
+        # 仍保存一条明确 blocked 的检查版本，供用户看到需新审核，而不是无记录失败。
+        if (
+            plan.order_operation is OrderOperation.MARKET
+            and quote.max_adverse_price != plan.max_adverse_price
+        ):
+            blocked_checks = _blocked_market_checks(view.checks, now=now)
+            blocked_checklist = _checklist_with_checks(view.checklist, blocked_checks)
+            new_ref = await self._plans.stage(
+                context.fence,
+                plan,
+                blocked_checklist,
+                blocked_checks,
+            )
+            blocked_view = await self._plans.read_version(workspace_id, new_ref)
+            if blocked_view is None:
+                raise ManualPlanStorageError("阻断核验暂存后无法读取")
+            return self._result_from_view(blocked_view)
         expected_material = plan_material_sha256(
             candidate=plan.candidate,
             strategy_ref=plan.strategy_ref,
@@ -196,6 +198,7 @@ class ManualPlanningService:
             max_adverse_price=(
                 quote.max_adverse_price if plan.order_operation is OrderOperation.MARKET else None
             ),
+            contract_multiplier=plan.contract_multiplier,
             calculation_version=plan.calculation_version,
         )
         if expected_material != plan.material_hash:
@@ -217,23 +220,22 @@ class ManualPlanningService:
         checks = evaluate_planning_risk(request, size)
         checklist = build_manual_checklist(request, size, checks)
         new_ref = await self._plans.stage(context.fence, plan, checklist, checks)
-        readiness = derive_readiness(
-            plan,
-            checks,
-            now=now,
-            pool_generation=current_generation,
-            adoption=view.adoption,
-            commitment=view.commitment,
-        )
+        refreshed = await self._plans.read_version(workspace_id, new_ref)
+        if refreshed is None:
+            raise ManualPlanStorageError("重验暂存后无法读取")
+        return self._result_from_view(refreshed)
+
+    # 以暂存后重新读取的权威视图组装结果，避免持锁前读取的采纳/占用/代次过期。
+    def _result_from_view(self, view: ManualPlanView) -> PlanningResult:
         return self._result(
-            plan=plan,
-            plan_ref=new_ref,
-            checks=checks,
-            checklist=checklist,
-            readiness=readiness,
+            plan=view.plan,
+            plan_ref=view.plan_ref,
+            checks=view.checks,
+            checklist=view.checklist,
+            readiness=view.readiness,
             adoption=view.adoption,
             commitment=view.commitment,
-            now=now,
+            now=view.server_now,
         )
 
     # 组装完整受限结果和模型安全投影；投影不复制任何数量/金额/保证金值。
@@ -280,6 +282,42 @@ class ManualPlanningService:
             commitment=commitment,
             server_now=now,
         )
+
+
+def _blocked_market_checks(
+    checks: tuple[ValidationCheck, ...],
+    *,
+    now: datetime,
+) -> tuple[ValidationCheck, ...]:
+    updated: list[ValidationCheck] = []
+    found = False
+    for check in checks:
+        if check.name == "market_price_bound_supported":
+            found = True
+            payload = check.model_dump(mode="json", by_alias=False)
+            payload["status"] = CheckStatus.FAIL.value
+            payload["reason_code"] = PlanningReason.MARKET_PRICE_BOUND_INCONSISTENT.value
+            payload["time"] = now
+            payload["expires_at"] = now
+            payload["source"] = "quote_revalidation"
+            updated.append(ValidationCheck.model_validate(payload))
+        else:
+            updated.append(check)
+    if not found:
+        raise PlanningMaterialChangedError()
+    return tuple(updated)
+
+
+def _checklist_with_checks(
+    checklist: ManualChecklist,
+    checks: tuple[ValidationCheck, ...],
+) -> ManualChecklist:
+    payload = checklist.model_dump(mode="json", by_alias=False)
+    payload["checks"] = [check.model_dump(mode="json", by_alias=False) for check in checks]
+    payload["blocking_checks"] = [
+        check.name for check in checks if check.required and check.status is not CheckStatus.PASS
+    ]
+    return ManualChecklist.model_validate(payload)
 
 
 __all__ = [

@@ -128,8 +128,10 @@ class ExecutionFeedback(AgentModel):
 def calculate_net_profit(
     feedback: ExecutionFeedback,
     direction: StrategyDirection,
+    *,
+    contract_multiplier: Decimal = Decimal("1"),
 ) -> Decimal | None:
-    if feedback.executed is not True:
+    if feedback.executed is not True or contract_multiplier <= 0:
         return None
     required = (
         feedback.entry_quantity,
@@ -156,9 +158,13 @@ def calculate_net_profit(
     with localcontext() as context:
         context.prec = CALCULATION_PRECISION
         if direction is StrategyDirection.LONG:
-            gross = (feedback.exit_price - feedback.entry_price) * exit_quantity
+            gross = (
+                (feedback.exit_price - feedback.entry_price) * exit_quantity * contract_multiplier
+            )
         else:
-            gross = (feedback.entry_price - feedback.exit_price) * exit_quantity
+            gross = (
+                (feedback.entry_price - feedback.exit_price) * exit_quantity * contract_multiplier
+            )
         net = (
             gross
             - feedback.entry_fee

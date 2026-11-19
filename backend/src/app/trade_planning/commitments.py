@@ -24,6 +24,7 @@ from app.trade_planning.contracts import PlanCommitmentState
 class CommitmentResolutionKind(StrEnum):
     UNEXECUTED_NO_ORDERS = "unexecuted_no_orders"
     CARRIED_BY_DECLARED_EXPOSURE = "carried_by_declared_exposure"
+    CLOSED_AFTER_EXECUTION = "closed_after_execution"
 
 
 class PlanningCommitmentError(AgentContractError):
@@ -40,9 +41,11 @@ class CommitmentResolution(AgentModel):
     kind: CommitmentResolutionKind
     user_statement: str = Field(min_length=1, max_length=2000)
     reported_unexecuted: bool | None = None
+    reported_fully_closed: bool | None = None
     reported_no_open_orders: bool | None = None
     checked_exchange_state: bool | None = None
     new_profile_ref: VersionRef | None = None
+    execution_feedback_id: UUID | None = None
 
     @field_validator("user_statement")
     @classmethod
@@ -63,20 +66,37 @@ class CommitmentResolution(AgentModel):
                 and self.checked_exchange_state is True
             ):
                 raise ValueError("未执行释放必须确认未执行、无挂单且已核对交易所状态")
-            if self.new_profile_ref is not None:
-                raise ValueError("未执行释放不能同时引用承接资料")
-        else:
+            if (
+                self.new_profile_ref is not None
+                or self.execution_feedback_id is not None
+                or self.reported_fully_closed is not None
+            ):
+                raise ValueError("未执行释放不能同时引用承接资料/执行反馈")
+        elif self.kind is CommitmentResolutionKind.CARRIED_BY_DECLARED_EXPOSURE:
             if self.new_profile_ref is None:
                 raise ValueError("承接占用必须引用覆盖实际仓位/挂单的新资料")
             if any(
                 value is not None
                 for value in (
                     self.reported_unexecuted,
+                    self.reported_fully_closed,
                     self.reported_no_open_orders,
                     self.checked_exchange_state,
+                    self.execution_feedback_id,
                 )
             ):
-                raise ValueError("承接占用不能混用未执行/无挂单声明")
+                raise ValueError("承接占用不能混用未执行/执行反馈声明")
+        else:
+            if not (
+                self.reported_fully_closed is True
+                and self.reported_no_open_orders is True
+                and self.checked_exchange_state is True
+            ):
+                raise ValueError("已执行平仓必须确认完整平仓、无挂单且已核对交易所状态")
+            if self.execution_feedback_id is None:
+                raise ValueError("已执行平仓必须引用完整闭合的执行反馈")
+            if self.reported_unexecuted is not None or self.new_profile_ref is not None:
+                raise ValueError("已执行平仓不能混用未执行/承接资料")
         return self
 
 

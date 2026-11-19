@@ -48,6 +48,7 @@ from app.infrastructure.persistence.models.planning_inputs import (
 from app.shared.agent_types import (
     ArtifactRef,
     JsonObject,
+    VersionRef,
     parse_decimal_text,
     serialize_decimal_text,
     sha256_json,
@@ -76,6 +77,7 @@ from app.trade_planning.feedback import (
 from app.trade_planning.inputs import (
     CostAssumptions,
     PlanningProfileSnapshot,
+    PlanningRefs,
     PlanningRiskPolicy,
     VenueRuleSnapshot,
 )
@@ -169,6 +171,21 @@ class SqlAlchemyManualPlanRepository:
                     await session.flush()
                 else:
                     _verify_plan_row(row, fence.workspace_id, plan)
+                previous = await session.scalar(
+                    select(ManualPlanVersionRecord)
+                    .where(ManualPlanVersionRecord.plan_id == plan.plan_id)
+                    .order_by(ManualPlanVersionRecord.version.desc())
+                    .limit(1)
+                )
+                if previous is not None:
+                    previous_plan, _, _ = _stored_payload(previous.document)
+                    if previous_plan.model_dump(mode="json", by_alias=False) != plan.model_dump(
+                        mode="json", by_alias=False
+                    ):
+                        raise ManualPlanConflictError(
+                            "同一 plan_id 的计划正文不可变",
+                            code="manual_plan_body_immutable",
+                        )
                 document, digest = _document(plan, checklist, checks)
                 existing = await session.scalar(
                     select(ManualPlanVersionRecord).where(
@@ -299,6 +316,7 @@ class SqlAlchemyManualPlanRepository:
         version: ManualPlanVersionRecord,
     ) -> ManualPlanView:
         plan, checklist, checks = _stored_payload(version.document)
+        await _verify_check_rows(session, version.id, checks)
         if (
             version.plan_id != plan_row.id
             or plan.plan_id != plan_row.id
@@ -326,6 +344,12 @@ class SqlAlchemyManualPlanRepository:
             None if commitment_row is None else await _commitment_from_row(session, commitment_row)
         )
         now = self._now()
+        latest_version = await session.scalar(
+            select(func.max(ManualPlanVersionRecord.version)).where(
+                ManualPlanVersionRecord.plan_id == plan.plan_id
+            )
+        )
+        current_refs = await _current_refs(session, plan_row.workspace_id, plan)
         readiness = derive_readiness(
             plan,
             checks,
@@ -333,7 +357,16 @@ class SqlAlchemyManualPlanRepository:
             pool_generation=ownership.generation,
             adoption=adoption,
             commitment=commitment,
+            current_refs=current_refs,
         )
+        if version.version != latest_version:
+            # 历史版本只供追溯；最新核验失败后旧绿色标记不得继续可实施。
+            readiness = PlanReadiness.EXPIRED
+        elif current_refs is None and readiness in {
+            PlanReadiness.READY_FOR_REVIEW,
+            PlanReadiness.READY_FOR_MANUAL_EXECUTION,
+        }:
+            readiness = PlanReadiness.NEEDS_REVALIDATION
         checked_at = max(
             (check.time for check in checks if check.time is not None),
             default=None,
@@ -360,7 +393,6 @@ class SqlAlchemyManualPlanRepository:
     ) -> PlanningFeedbackReceipt:
         payload = cast(JsonObject, feedback.model_dump(mode="json", by_alias=False))
         request_sha = sha256_json(cast(JsonValue, payload))
-        now = self._now()
         try:
             async with self._factory() as session, session.begin():
                 replay = await session.scalar(
@@ -405,6 +437,23 @@ class SqlAlchemyManualPlanRepository:
                 )
                 if pool is None:
                     raise ManualPlanNotFoundError("反馈关联的资金池不存在")
+                now = self._now()
+                replay_locked = await session.scalar(
+                    select(ManualPlanFeedbackRecord).where(
+                        ManualPlanFeedbackRecord.workspace_id == workspace_id,
+                        ManualPlanFeedbackRecord.request_id == feedback.request_id,
+                    )
+                )
+                if replay_locked is not None:
+                    if (
+                        replay_locked.request_sha256 != request_sha
+                        or replay_locked.plan_version_id != version.id
+                    ):
+                        raise ManualPlanConflictError(
+                            "同一反馈请求键对应不同内容",
+                            code="manual_plan_request_conflict",
+                        )
+                    return _feedback_receipt(replay_locked, version.sha256)
                 if pool.generation != feedback.expected_pool_generation:
                     raise ManualPlanConflictError(
                         "资金池代次已变化，请重新读取计划",
@@ -420,13 +469,40 @@ class SqlAlchemyManualPlanRepository:
                         "只有已采纳计划可以记录执行反馈",
                         code="plan_not_adopted",
                     )
+                # 已按“未执行且无挂单”释放后，迟到的已执行/未知执行反馈必须重新占用；
+                # 不能保留释放槽却回执“剩余风险保留”。若已有其他占用，拒绝该反馈。
+                if (
+                    commitment.state == PlanCommitmentState.RELEASED_UNEXECUTED.value
+                    and feedback.executed is not False
+                ):
+                    other = await session.scalar(
+                        select(ManualPlanCommitmentRecord).where(
+                            ManualPlanCommitmentRecord.pool_id == pool.id,
+                            ManualPlanCommitmentRecord.plan_id != plan_row.id,
+                            ManualPlanCommitmentRecord.state.in_(_OCCUPYING_STATES),
+                        )
+                    )
+                    if other is not None:
+                        raise ManualPlanConflictError(
+                            "资金池已有其他占用，迟到反馈不能重新占用",
+                            code="plan_commitment_conflict",
+                        )
+                    commitment.state = PlanCommitmentState.UNRESOLVED.value
+                    commitment.resolved_at = None
+                    commitment.resolution_id = None
+                    commitment.resolution_kind = None
+                    commitment.updated_at = now
                 plan, _, _ = _stored_payload(version.document)
                 if version.plan_id != plan.plan_id:
                     raise ManualPlanConflictError(
                         "反馈计划版本归属不一致",
                         code="manual_plan_integrity_violation",
                     )
-                net_profit = calculate_net_profit(feedback, plan.candidate.direction)
+                net_profit = calculate_net_profit(
+                    feedback,
+                    plan.candidate.direction,
+                    contract_multiplier=plan.contract_multiplier,
+                )
                 partial = feedback.is_partial
                 remaining = _remaining_risk(feedback, net_profit)
                 new_generation = pool.generation + 1
@@ -524,7 +600,6 @@ class SqlAlchemyManualPlanRepository:
     ) -> CommitmentResolutionReceipt:
         payload = cast(JsonObject, resolution.model_dump(mode="json", by_alias=False))
         request_sha = sha256_json(cast(JsonValue, payload))
-        now = self._now()
         try:
             async with self._factory() as session, session.begin():
                 replay = await session.scalar(
@@ -563,6 +638,23 @@ class SqlAlchemyManualPlanRepository:
                 )
                 if pool is None:
                     raise ManualPlanNotFoundError("占用处理关联的资金池不存在")
+                now = self._now()
+                replay_locked = await session.scalar(
+                    select(ManualPlanCommitmentResolutionRecord).where(
+                        ManualPlanCommitmentResolutionRecord.workspace_id == workspace_id,
+                        ManualPlanCommitmentResolutionRecord.request_id == resolution.request_id,
+                    )
+                )
+                if replay_locked is not None:
+                    if (
+                        replay_locked.request_sha256 != request_sha
+                        or replay_locked.kind != resolution.kind.value
+                    ):
+                        raise ManualPlanConflictError(
+                            "同一占用处理请求键对应不同内容",
+                            code="manual_plan_request_conflict",
+                        )
+                    return _resolution_receipt(replay_locked)
                 if pool.generation != resolution.expected_pool_generation:
                     raise ManualPlanConflictError(
                         "资金池代次已变化，请重新读取计划",
@@ -607,6 +699,13 @@ class SqlAlchemyManualPlanRepository:
                         plan_notional=plan.notional,
                         now=now,
                     )
+                elif resolution.kind is CommitmentResolutionKind.CLOSED_AFTER_EXECUTION:
+                    await _validate_closed_feedback(
+                        session,
+                        workspace_id=workspace_id,
+                        plan_id=plan_row.id,
+                        feedback_id=resolution.execution_feedback_id,
+                    )
                 new_generation = pool.generation + 1
                 resolution_id = uuid4()
                 session.add(
@@ -627,18 +726,25 @@ class SqlAlchemyManualPlanRepository:
                         new_profile_sha256=(
                             None if new_profile_ref is None else new_profile_ref.sha256
                         ),
+                        execution_feedback_id=(
+                            resolution.execution_feedback_id
+                            if resolution.kind is CommitmentResolutionKind.CLOSED_AFTER_EXECUTION
+                            else None
+                        ),
                         created_at=now,
                     )
                 )
                 await session.flush()
-                commitment.state = (
-                    PlanCommitmentState.RELEASED_UNEXECUTED.value
-                    if resolution.kind is CommitmentResolutionKind.UNEXECUTED_NO_ORDERS
-                    else PlanCommitmentState.RESOLVED_TO_DECLARATION.value
-                )
+                if resolution.kind is CommitmentResolutionKind.UNEXECUTED_NO_ORDERS:
+                    commitment.state = PlanCommitmentState.RELEASED_UNEXECUTED.value
+                elif resolution.kind is CommitmentResolutionKind.CARRIED_BY_DECLARED_EXPOSURE:
+                    commitment.state = PlanCommitmentState.RESOLVED_TO_DECLARATION.value
+                else:
+                    commitment.state = PlanCommitmentState.RESOLVED_AFTER_EXECUTION.value
                 commitment.resolved_at = now
                 commitment.updated_at = now
                 commitment.resolution_id = resolution_id
+                commitment.resolution_kind = resolution.kind.value
                 pool.generation = new_generation
                 pool.updated_at = now
                 return CommitmentResolutionReceipt(
@@ -720,13 +826,14 @@ async def apply_plan_adoption(
                 code="manual_plan_integrity_violation",
             )
         plan, checklist, checks = _stored_payload(version.document)
+        await _verify_check_rows(session, version.id, checks)
         _validate_content(plan, checklist, checks)
         if version.plan_id != plan.plan_id:
             raise ManualPlanConflictError(
                 "计划版本归属不一致",
                 code="manual_plan_integrity_violation",
             )
-    except ManualPlanConflictError:
+    except (ManualPlanConflictError, ManualPlanStorageError):
         return AdoptionApplication("plan_material_mismatch", None, interaction_id)
     plan_row = await session.scalar(
         select(ManualPlanRecord)
@@ -777,6 +884,9 @@ async def apply_plan_adoption(
         or interaction.expires_at <= database_now
     ):
         return AdoptionApplication("plan_interaction_invalid", plan.plan_id, interaction_id)
+    if not _material_refs_include(interaction.material_refs, proposal.plan_ref):
+        # 语义哈希相同不代表用户审阅了该不可变版本；AP-01 必须绑定精确 plan_ref。
+        return AdoptionApplication("plan_version_not_approved", plan.plan_id, interaction_id)
     feedback = await session.scalar(
         select(AgentInteractionFeedbackRecord)
         .where(
@@ -793,6 +903,9 @@ async def apply_plan_adoption(
     ):
         return AdoptionApplication("plan_interaction_invalid", plan.plan_id, interaction_id)
     if pool.generation != plan.pool_generation:
+        return AdoptionApplication("plan_revalidation_required", plan.plan_id, interaction_id)
+    current_refs = await _current_refs(session, workspace_id, plan)
+    if current_refs is None or current_refs != plan.refs:
         return AdoptionApplication("plan_revalidation_required", plan.plan_id, interaction_id)
     latest_version = await session.scalar(
         select(func.max(ManualPlanVersionRecord.version)).where(
@@ -887,6 +1000,43 @@ def _document(
         "checks": [cast(JsonValue, check.model_dump(mode="json")) for check in checks],
     }
     return payload, sha256_json(cast(JsonValue, payload))
+
+
+async def _verify_check_rows(
+    session: AsyncSession,
+    version_id: UUID,
+    checks: tuple[ValidationCheck, ...],
+) -> None:
+    rows = list(
+        (
+            await session.scalars(
+                select(ManualPlanCheckRecord)
+                .where(ManualPlanCheckRecord.plan_version_id == version_id)
+                .order_by(ManualPlanCheckRecord.name)
+            )
+        ).all()
+    )
+    if len(rows) != len(checks):
+        raise ManualPlanStorageError("手动计划检查行数量与文档不一致")
+    by_name = {row.name: row for row in rows}
+    if set(by_name) != {check.name for check in checks}:
+        raise ManualPlanStorageError("手动计划检查行名称与文档不一致")
+    try:
+        for check in checks:
+            row = by_name[check.name]
+            if (
+                row.required != check.required
+                or row.status != check.status.value
+                or row.basis != check.basis.value
+                or row.source != check.source
+                or row.time != check.time
+                or row.material_hash != check.material_hash
+                or row.expires_at != check.expires_at
+                or row.reason_code != check.reason_code
+            ):
+                raise ManualPlanStorageError("手动计划检查行内容与文档不一致")
+    except (ValueError, TypeError) as error:
+        raise ManualPlanStorageError("手动计划检查行内容不合法") from error
 
 
 def _stored_payload(
@@ -1017,6 +1167,77 @@ async def _require_live_fence(session: AsyncSession, fence: RunFence) -> None:
         or segment.lease_expires_at <= database_now
     ):
         raise ManualPlanFenceError()
+
+
+async def _current_refs(
+    session: AsyncSession,
+    workspace_id: UUID,
+    plan: ManualTradePlan,
+) -> PlanningRefs | None:
+    pool = await session.scalar(
+        select(PlanningPoolRecord).where(
+            PlanningPoolRecord.id == plan.pool_id,
+            PlanningPoolRecord.workspace_id == workspace_id,
+        )
+    )
+    if pool is None:
+        return None
+    profile = await session.scalar(
+        select(PlanningProfileRecord)
+        .where(
+            PlanningProfileRecord.workspace_id == workspace_id,
+            PlanningProfileRecord.pool_id == plan.pool_id,
+        )
+        .order_by(
+            PlanningProfileRecord.pool_generation.desc(),
+            PlanningProfileRecord.created_at.desc(),
+            PlanningProfileRecord.id.desc(),
+        )
+        .limit(1)
+    )
+    policy = await session.scalar(
+        select(PlanningRiskPolicyRecord)
+        .where(
+            PlanningRiskPolicyRecord.workspace_id == workspace_id,
+            PlanningRiskPolicyRecord.pool_id == plan.pool_id,
+        )
+        .order_by(
+            PlanningRiskPolicyRecord.pool_generation.desc(),
+            PlanningRiskPolicyRecord.created_at.desc(),
+            PlanningRiskPolicyRecord.id.desc(),
+        )
+        .limit(1)
+    )
+    rules = await session.scalar(
+        select(PlanningVenueRuleRecord)
+        .where(
+            PlanningVenueRuleRecord.workspace_id == workspace_id,
+            PlanningVenueRuleRecord.venue == plan.product.venue,
+            PlanningVenueRuleRecord.symbol == plan.product.symbol,
+        )
+        .order_by(
+            PlanningVenueRuleRecord.pool_generation.desc(),
+            PlanningVenueRuleRecord.created_at.desc(),
+            PlanningVenueRuleRecord.id.desc(),
+        )
+        .limit(1)
+    )
+    if profile is None or policy is None or rules is None:
+        return None
+    try:
+        profile_snapshot = PlanningProfileSnapshot.model_validate(profile.document)
+    except ValidationError:
+        return None
+    if profile_snapshot.costs_ref is None:
+        return None
+    return PlanningRefs(
+        profile=VersionRef(version_id=profile.id, sha256=profile.sha256),
+        policy=VersionRef(version_id=policy.id, sha256=policy.sha256),
+        venue_rules=VersionRef(version_id=rules.id, sha256=rules.sha256),
+        costs=profile_snapshot.costs_ref,
+        pool_id=pool.id,
+        pool_generation=pool.generation,
+    )
 
 
 async def _verify_source_versions(
@@ -1159,11 +1380,12 @@ def _resolution_receipt(
     row: ManualPlanCommitmentResolutionRecord,
 ) -> CommitmentResolutionReceipt:
     kind = CommitmentResolutionKind(row.kind)
-    state = (
-        PlanCommitmentState.RELEASED_UNEXECUTED
-        if kind is CommitmentResolutionKind.UNEXECUTED_NO_ORDERS
-        else PlanCommitmentState.RESOLVED_TO_DECLARATION
-    )
+    if kind is CommitmentResolutionKind.UNEXECUTED_NO_ORDERS:
+        state = PlanCommitmentState.RELEASED_UNEXECUTED
+    elif kind is CommitmentResolutionKind.CARRIED_BY_DECLARED_EXPOSURE:
+        state = PlanCommitmentState.RESOLVED_TO_DECLARATION
+    else:
+        state = PlanCommitmentState.RESOLVED_AFTER_EXECUTION
     return CommitmentResolutionReceipt(
         request_id=row.request_id,
         plan_id=row.plan_id,
@@ -1187,6 +1409,54 @@ def _remaining_risk(feedback: ExecutionFeedback, net_profit: Decimal | None) -> 
     ):
         return False
     return True
+
+
+async def _validate_closed_feedback(
+    session: AsyncSession,
+    *,
+    workspace_id: UUID,
+    plan_id: UUID,
+    feedback_id: UUID | None,
+) -> None:
+    if feedback_id is None:
+        raise ManualPlanConflictError(
+            "已执行平仓缺少执行反馈",
+            code="plan_closed_feedback_incomplete",
+        )
+    row = await session.scalar(
+        select(ManualPlanFeedbackRecord).where(
+            ManualPlanFeedbackRecord.id == feedback_id,
+            ManualPlanFeedbackRecord.workspace_id == workspace_id,
+            ManualPlanFeedbackRecord.plan_id == plan_id,
+        )
+    )
+    if row is None:
+        raise ManualPlanConflictError(
+            "已执行平仓引用的反馈不存在",
+            code="plan_closed_feedback_incomplete",
+        )
+    try:
+        feedback = ExecutionFeedback.model_validate(row.document)
+    except (ValidationError, ValueError, TypeError) as error:
+        raise ManualPlanConflictError(
+            "已执行平仓反馈正文不合法",
+            code="plan_closed_feedback_incomplete",
+        ) from error
+    if (
+        row.executed is not True
+        or row.partial_fill
+        or row.remaining_risk_retained
+        or feedback.executed is not True
+        or feedback.entry_quantity is None
+        or feedback.exit_quantity is None
+        or feedback.exit_quantity != feedback.entry_quantity
+        or feedback.exit_price is None
+        or feedback.exit_at is None
+    ):
+        raise ManualPlanConflictError(
+            "执行反馈不是完整闭合样本",
+            code="plan_closed_feedback_incomplete",
+        )
 
 
 async def _validate_carryover(
@@ -1281,6 +1551,18 @@ async def _validate_carryover(
             "承接资料不是当前最新版本",
             code="plan_carryover_incomplete",
         )
+
+
+def _material_refs_include(values: object, plan_ref: ArtifactRef) -> bool:
+    if not isinstance(values, list):
+        return False
+    for item in cast(list[object], values):
+        try:
+            if ArtifactRef.model_validate(item) == plan_ref:
+                return True
+        except (ValidationError, ValueError, TypeError):
+            continue
+    return False
 
 
 __all__ = [

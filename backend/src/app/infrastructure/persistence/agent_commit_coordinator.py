@@ -550,6 +550,18 @@ class SqlAlchemyAgentCommitCoordinator:
                     SegmentOutcomeKind.COMPLETED,
                     SegmentOutcomeKind.DEGRADED,
                 }:
+                    # 终态审计前缀必须可写；否则先结束任务，不能留下已采纳占用的半状态。
+                    audit_ready, audit_reason = await _audit_terminal_ready(session, segment.id)
+                    if not audit_ready:
+                        await _fail_terminal(
+                            session,
+                            run=run,
+                            segment=segment,
+                            now=database_now,
+                            reason=audit_reason,
+                            write_audit=False,
+                        )
+                        return _committed(run.state_version)
                     # 只有已完成片段可携带计划采纳提案；先在池锁/任务锁内核对用户批准、
                     # 材料、时效和单池占用，再与业务终态同事务写入采纳/占用。
                     proposal = effective.plan_proposal
@@ -616,19 +628,9 @@ class SqlAlchemyAgentCommitCoordinator:
                         audit_error_type=audit_error_type,
                     )
                     if audit_result != "written":
-                        await _fail_terminal(
-                            session,
-                            run=run,
-                            segment=segment,
-                            now=database_now,
-                            reason=(
-                                "audit_prefix_missing"
-                                if audit_result == "not_started"
-                                else "audit_terminal_conflict"
-                            ),
-                            write_audit=False,
-                        )
-                        return _committed(run.state_version)
+                        # 前缀已在锁内预检；这里仍失败说明并发/存储异常，整笔回滚，
+                        # 不能留下业务终态或已采纳占用。
+                        raise AgentRunError("integrity_violation")
                     status = (
                         RunStatus.COMPLETED
                         if effective.kind is SegmentOutcomeKind.COMPLETED
@@ -730,19 +732,9 @@ class SqlAlchemyAgentCommitCoordinator:
                         audit_error_type=audit_error_type,
                     )
                     if audit_result != "written":
-                        await _fail_terminal(
-                            session,
-                            run=run,
-                            segment=segment,
-                            now=database_now,
-                            reason=(
-                                "audit_prefix_missing"
-                                if audit_result == "not_started"
-                                else "audit_terminal_conflict"
-                            ),
-                            write_audit=False,
-                        )
-                        return _committed(run.state_version)
+                        # 前缀已在锁内预检；这里仍失败说明并发/存储异常，整笔回滚，
+                        # 不能留下业务终态或已采纳占用。
+                        raise AgentRunError("integrity_violation")
                     interaction.status = InteractionStatus.PENDING.value
                     interaction.state_version += 1
                     interaction.published_at = database_now
@@ -1148,6 +1140,33 @@ def _finish_segment(
     segment.safe_reason = safe_reason
     segment.finished_at = now
     segment.lease_expires_at = None
+
+
+async def _audit_terminal_ready(
+    session: AsyncSession,
+    segment_id: UUID,
+) -> tuple[bool, str]:
+    harness_run = await session.get(HarnessAuditRunRecord, segment_id)
+    if harness_run is None:
+        return False, "audit_prefix_missing"
+    started = await session.scalar(
+        select(HarnessAuditEventRecord.sequence).where(
+            HarnessAuditEventRecord.run_id == segment_id,
+            HarnessAuditEventRecord.sequence == _AUDIT_STARTED_SEQUENCE,
+            HarnessAuditEventRecord.event_kind == HarnessAuditEventKind.WORKFLOW_STARTED.value,
+        )
+    )
+    if started is None:
+        return False, "audit_prefix_missing"
+    existing = await session.scalar(
+        select(HarnessAuditEventRecord.sequence).where(
+            HarnessAuditEventRecord.run_id == segment_id,
+            HarnessAuditEventRecord.sequence == _AUDIT_TERMINAL_SEQUENCE,
+        )
+    )
+    if existing is not None:
+        return False, "audit_terminal_conflict"
+    return True, ""
 
 
 async def _audit_outcome(

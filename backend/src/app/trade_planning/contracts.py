@@ -159,6 +159,7 @@ class PlanCommitmentState(StrEnum):
     UNRESOLVED = "unresolved"
     RESOLVED_TO_DECLARATION = "resolved_to_declaration"
     RELEASED_UNEXECUTED = "released_unexecuted"
+    RESOLVED_AFTER_EXECUTION = "resolved_after_execution"
 
 
 # 检查名称是 T13/T14 消费的公共集合；新增/删除必须同步 risk_checks、清单完整性和
@@ -580,6 +581,7 @@ def plan_material_sha256(
     refs: PlanningRefs,
     order_operation: OrderOperation,
     max_adverse_price: Decimal | None,
+    contract_multiplier: Decimal,
     calculation_version: str = "manual_sizing_v1",
 ) -> str:
     payload: JsonObject = {
@@ -590,6 +592,7 @@ def plan_material_sha256(
         "maxAdversePrice": (
             None if max_adverse_price is None else serialize_decimal_text(max_adverse_price)
         ),
+        "contractMultiplier": serialize_decimal_text(contract_multiplier),
         "calculationVersion": calculation_version,
     }
     return sha256_json(payload)
@@ -610,6 +613,7 @@ class ManualTradePlan(AgentModel):
     order_type: str = Field(pattern=r"^[A-Z][A-Z_]{1,31}$")
     time_in_force: str | None = Field(default=None, pattern=r"^[A-Z][A-Z_]{1,15}$")
     quantity_unit: QuantityUnit
+    contract_multiplier: DecimalText
     quantity: DecimalText
     notional: DecimalText
     initial_margin: DecimalText
@@ -658,6 +662,8 @@ class ManualTradePlan(AgentModel):
             raise ValueError("限价计划不能携带市价最大不利成交价")
         if self.material_hash != self.compute_material_hash():
             raise ValueError("计划材料指纹与内容不一致")
+        if self.contract_multiplier <= 0:
+            raise ValueError("合约乘数必须大于零")
         for name in (
             "quantity",
             "notional",
@@ -684,6 +690,7 @@ class ManualTradePlan(AgentModel):
             refs=self.refs,
             order_operation=self.order_operation,
             max_adverse_price=self.max_adverse_price,
+            contract_multiplier=self.contract_multiplier,
             calculation_version=self.calculation_version,
         )
 
@@ -746,12 +753,14 @@ class ManualTradePlan(AgentModel):
                 refs=request.refs,
                 order_operation=request.order_operation,
                 max_adverse_price=max_adverse,
+                contract_multiplier=request.rules.contract_multiplier,
                 calculation_version=size.calculation_version,
             ),
             order_operation=request.order_operation,
             order_type=checklist.order_type,
             time_in_force=checklist.time_in_force,
             quantity_unit=checklist.quantity_unit,
+            contract_multiplier=request.rules.contract_multiplier,
             quantity=size.quantity,
             notional=size.notional,
             initial_margin=size.initial_margin,

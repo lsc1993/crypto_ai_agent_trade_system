@@ -10,6 +10,7 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     Integer,
     String,
@@ -174,12 +175,29 @@ class ManualPlanCommitmentRecord(Base):
         ),
         CheckConstraint("pool_generation >= 0", name="ck_manual_plan_commitment_generation"),
         CheckConstraint(
-            "(state IN ('active','unresolved') AND resolved_at IS NULL) OR "
-            "(state IN ('resolved_to_declaration','released_unexecuted') "
-            "AND resolved_at IS NOT NULL)",
+            "(state IN ('active','unresolved') AND resolved_at IS NULL "
+            "AND resolution_id IS NULL AND resolution_kind IS NULL) OR "
+            "(state = 'released_unexecuted' AND resolved_at IS NOT NULL "
+            "AND resolution_id IS NOT NULL AND resolution_kind = 'unexecuted_no_orders') OR "
+            "(state = 'resolved_to_declaration' AND resolved_at IS NOT NULL "
+            "AND resolution_id IS NOT NULL "
+            "AND resolution_kind = 'carried_by_declared_exposure') OR "
+            "(state = 'resolved_after_execution' AND resolved_at IS NOT NULL "
+            "AND resolution_id IS NOT NULL AND resolution_kind = 'closed_after_execution')",
             name="ck_manual_plan_commitment_shape",
         ),
         UniqueConstraint("plan_id", name="uq_manual_plan_commitments_plan"),
+        ForeignKeyConstraint(
+            ["resolution_id", "resolution_kind", "id", "plan_id", "pool_id"],
+            [
+                "manual_plan_commitment_resolutions.id",
+                "manual_plan_commitment_resolutions.kind",
+                "manual_plan_commitment_resolutions.commitment_id",
+                "manual_plan_commitment_resolutions.plan_id",
+                "manual_plan_commitment_resolutions.pool_id",
+            ],
+            name="fk_manual_plan_commitments_resolution_link",
+        ),
         Index(
             "ux_manual_plan_commitments_occupied",
             "pool_id",
@@ -207,11 +225,8 @@ class ManualPlanCommitmentRecord(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    resolution_id: Mapped[UUID | None] = mapped_column(
-        ForeignKey(
-            "manual_plan_commitment_resolutions.id", name="fk_manual_plan_commitment_resolution"
-        )
-    )
+    resolution_id: Mapped[UUID | None] = mapped_column(PostgreSQLUUID(as_uuid=True))
+    resolution_kind: Mapped[str | None] = mapped_column(String(32))
 
 
 # 用户报告的执行反馈；source_type 固定 user_reported，net_profit 为空表示未知/不完整。
@@ -286,6 +301,14 @@ class ManualPlanCommitmentResolutionRecord(Base):
             "request_id",
             name="uq_manual_plan_resolution_request",
         ),
+        UniqueConstraint(
+            "id",
+            "kind",
+            "commitment_id",
+            "plan_id",
+            "pool_id",
+            name="uq_manual_plan_resolutions_link",
+        ),
         Index(
             "ix_manual_plan_resolutions_plan_created",
             "workspace_id",
@@ -314,6 +337,9 @@ class ManualPlanCommitmentResolutionRecord(Base):
     pool_generation: Mapped[int] = mapped_column(Integer, nullable=False)
     new_profile_version_id: Mapped[UUID | None] = mapped_column(PostgreSQLUUID(as_uuid=True))
     new_profile_sha256: Mapped[str | None] = mapped_column(String(64))
+    execution_feedback_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("manual_plan_feedback.id", name="fk_manual_plan_resolutions_feedback")
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 

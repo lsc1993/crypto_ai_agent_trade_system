@@ -1,0 +1,666 @@
+# 复现并回归 T13 正式审查的版本绑定、审计失败、旧政策、迟到反馈和占用依据隔离问题。
+# 只使用合成计划/资料和真实测试 PostgreSQL；不访问模型、私有账户或交易执行。
+from __future__ import annotations
+
+import asyncio
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from uuid import UUID, uuid4
+
+import pytest
+from sqlalchemy import select, update
+from sqlalchemy.exc import DBAPIError
+
+from app.agent_runs.contracts import RunStatus
+from app.agent_runs.decisions import ControlAction
+from app.agent_runs.interactions import (
+    InteractionDecision,
+    InteractionDraft,
+    InteractionResponse,
+    InteractionStatus,
+)
+from app.agent_runs.segments import (
+    CompletionDecisionKind,
+    ExecutionContext,
+    PlanAdoptionProposal,
+    SegmentOutcome,
+    SegmentOutcomeKind,
+)
+from app.infrastructure.persistence.agent_commit_coordinator import (
+    SqlAlchemyAgentCommitCoordinator,
+)
+from app.infrastructure.persistence.agent_interaction_repository import (
+    SqlAlchemyAgentInteractionRepository,
+)
+from app.infrastructure.persistence.agent_run_repository import SqlAlchemyAgentRunRepository
+from app.infrastructure.persistence.manual_plan_repository import (
+    SqlAlchemyManualPlanRepository,
+)
+from app.infrastructure.persistence.models.agent_runs import AgentRunRecord
+from app.infrastructure.persistence.models.manual_plans import (
+    ManualPlanCheckRecord,
+    ManualPlanCommitmentRecord,
+    ManualPlanCommitmentResolutionRecord,
+)
+from app.infrastructure.persistence.planning_input_repository import (
+    SqlAlchemyPlanningInputRepository,
+)
+from app.shared.agent_types import ArtifactRef
+from app.trade_planning.checklist import build_manual_checklist
+from app.trade_planning.commitments import (
+    CommitmentResolution,
+    CommitmentResolutionKind,
+)
+from app.trade_planning.contracts import PlanCommitmentState, PlanReadiness
+from app.trade_planning.feedback import ExecutionFeedback
+from app.trade_planning.input_service import PlanningInputService
+from app.trade_planning.inputs import PlanningRiskPolicyDraft
+from app.trade_planning.ports import ManualPlanConflictError, ManualPlanStorageError
+from app.trade_planning.sizing import calculate_size
+from tests.conftest import MigratedDatabase
+from tests.persistence.manual_plan_support import (
+    PlanFixture,
+    build_fixture,
+    enqueue_and_claim,
+    seed_planning_rows,
+    write_audit_prefix,
+)
+from tests.trade_planning.planning_fixtures import NOW, build_request
+
+
+def _coordinator(database: MigratedDatabase) -> SqlAlchemyAgentCommitCoordinator:
+    return SqlAlchemyAgentCommitCoordinator(
+        database.session_factory,
+        clock=lambda: datetime.now(UTC),
+    )
+
+
+def _plans(database: MigratedDatabase) -> SqlAlchemyManualPlanRepository:
+    return SqlAlchemyManualPlanRepository(database.session_factory, clock=lambda: NOW)
+
+
+async def _error_code(database: MigratedDatabase, run_id: UUID) -> str | None:
+    async with database.session_factory() as session:
+        return await session.scalar(
+            select(AgentRunRecord.error_code).where(AgentRunRecord.id == run_id)
+        )
+
+
+async def _stage(
+    database: MigratedDatabase,
+    context: ExecutionContext,
+    fixture: PlanFixture,
+) -> ArtifactRef:
+    return await _plans(database).stage(
+        context.fence,
+        fixture.plan,
+        fixture.checklist,
+        fixture.checks,
+    )
+
+
+async def _prepare_pending(
+    database: MigratedDatabase,
+    coordinator: SqlAlchemyAgentCommitCoordinator,
+    run_id: UUID,
+    context: ExecutionContext,
+    fixture: PlanFixture,
+    plan_ref: ArtifactRef,
+) -> UUID:
+    interactions = SqlAlchemyAgentInteractionRepository(database.session_factory)
+    interaction = await interactions.prepare(
+        context.fence,
+        InteractionDraft(
+            request_id=uuid4(),
+            action=ControlAction.ADOPT_MANUAL_PLAN,
+            material_hash=fixture.plan.material_hash,
+            expires_at=datetime.now(UTC) + timedelta(hours=1),
+            material_refs=(plan_ref,),
+            safe_reason="plan_ready",
+        ),
+    )
+    await write_audit_prefix(coordinator, context, fixture)
+    decision = await coordinator.commit(
+        context.fence,
+        SegmentOutcome(
+            kind=SegmentOutcomeKind.WAIT_APPROVAL,
+            preparing_interaction_id=interaction.interaction_id,
+        ),
+    )
+    assert decision.kind is CompletionDecisionKind.COMMITTED
+    pending = await interactions.list_interactions(context.fence.workspace_id, run_id)
+    assert pending[-1].status is InteractionStatus.PENDING
+    return interaction.interaction_id
+
+
+async def _approve(
+    database: MigratedDatabase,
+    workspace_id: UUID,
+    run_id: UUID,
+    interaction_id: UUID,
+) -> None:
+    interactions = SqlAlchemyAgentInteractionRepository(database.session_factory)
+    pending = await interactions.list_interactions(workspace_id, run_id)
+    item = next(item for item in pending if item.interaction_id == interaction_id)
+    receipt = await interactions.respond(
+        workspace_id,
+        run_id,
+        InteractionResponse(
+            request_id=uuid4(),
+            interaction_id=interaction_id,
+            expected_state_version=item.state_version,
+            reviewed_payload_hash=item.material_hash,
+            decision=InteractionDecision.APPROVE,
+        ),
+    )
+    assert receipt.receipt_state == "recorded"
+
+
+def _proposal(
+    fixture: PlanFixture,
+    plan_ref: ArtifactRef,
+    interaction_id: UUID,
+) -> PlanAdoptionProposal:
+    return PlanAdoptionProposal(
+        plan_ref=plan_ref,
+        interaction_id=interaction_id,
+        material_hash=fixture.plan.material_hash,
+        pool_id=fixture.plan.pool_id,
+        pool_generation=fixture.plan.pool_generation,
+    )
+
+
+def _feedback(
+    plan_ref: ArtifactRef,
+    *,
+    executed: bool | None = True,
+    entry_quantity: Decimal | None = Decimal("1"),
+    entry_price: Decimal | None = Decimal("100"),
+    entry_fee: Decimal | None = Decimal("0.1"),
+    exit_quantity: Decimal | None = Decimal("1"),
+    exit_price: Decimal | None = Decimal("110"),
+    exit_fee: Decimal | None = Decimal("0.1"),
+    expected_generation: int = 1,
+) -> ExecutionFeedback:
+    return ExecutionFeedback(
+        request_id=uuid4(),
+        plan_ref=plan_ref,
+        expected_pool_generation=expected_generation,
+        executed=executed,
+        entry_quantity=entry_quantity,
+        entry_price=entry_price,
+        entry_fee=entry_fee,
+        exit_quantity=exit_quantity,
+        exit_price=exit_price,
+        exit_fee=exit_fee,
+        funding_fee=Decimal("0.05"),
+        other_fee=Decimal("0.05"),
+        entry_at=NOW if executed is True else None,
+        exit_at=(NOW + timedelta(hours=1)) if executed is True else None,
+        deviations=(),
+    )
+
+
+async def _adopt_plan(
+    database: MigratedDatabase,
+    workspace: UUID,
+    fixture: PlanFixture,
+    *,
+    seed: bool = True,
+) -> tuple[UUID, ArtifactRef, PlanFixture]:
+    factory = database.session_factory
+    if seed:
+        async with factory() as session, session.begin():
+            await seed_planning_rows(session, workspace_id=workspace, fixture=fixture)
+    runs = SqlAlchemyAgentRunRepository(factory)
+    coordinator = _coordinator(database)
+    created, context = await enqueue_and_claim(runs, coordinator, workspace, fixture)
+    plan_ref = await _stage(database, context, fixture)
+    interaction_id = await _prepare_pending(
+        database, coordinator, created.run_id, context, fixture, plan_ref
+    )
+    await _approve(database, workspace, created.run_id, interaction_id)
+    resumed = await coordinator.claim(uuid4())
+    assert resumed is not None and resumed.fence.run_id == created.run_id
+    await write_audit_prefix(coordinator, resumed, fixture)
+    decision = await coordinator.commit(
+        resumed.fence,
+        SegmentOutcome(
+            kind=SegmentOutcomeKind.COMPLETED,
+            artifact_refs=(plan_ref,),
+            plan_proposal=_proposal(fixture, plan_ref, interaction_id),
+        ),
+    )
+    assert decision.kind is CompletionDecisionKind.COMMITTED
+    return created.run_id, plan_ref, fixture
+
+
+@pytest.mark.asyncio
+async def test_approval_binds_exact_plan_version_not_only_semantic_hash(
+    migrated_database: MigratedDatabase,
+) -> None:
+    factory = migrated_database.session_factory
+    workspace = uuid4()
+    fixture = build_fixture()
+    async with factory() as session, session.begin():
+        await seed_planning_rows(session, workspace_id=workspace, fixture=fixture)
+    runs = SqlAlchemyAgentRunRepository(factory)
+    coordinator = _coordinator(migrated_database)
+    created, context = await enqueue_and_claim(runs, coordinator, workspace, fixture)
+    approved_ref = await _stage(migrated_database, context, fixture)
+    interaction_id = await _prepare_pending(
+        migrated_database, coordinator, created.run_id, context, fixture, approved_ref
+    )
+    await _approve(migrated_database, workspace, created.run_id, interaction_id)
+    resumed = await coordinator.claim(uuid4())
+    assert resumed is not None
+    await write_audit_prefix(coordinator, resumed, fixture)
+
+    modified_checks = tuple(
+        check.model_copy(update={"expires_at": check.expires_at + timedelta(seconds=30)})
+        if check.name == "quote_current" and check.expires_at is not None
+        else check
+        for check in fixture.checks
+    )
+    modified_checklist = build_manual_checklist(
+        fixture.request, calculate_size(fixture.request), modified_checks
+    )
+    unreviewed_ref = await _stage(
+        migrated_database,
+        resumed,
+        PlanFixture(
+            request=fixture.request,
+            plan=fixture.plan,
+            checklist=modified_checklist,
+            checks=modified_checks,
+        ),
+    )
+    assert unreviewed_ref != approved_ref
+
+    decision = await coordinator.commit(
+        resumed.fence,
+        SegmentOutcome(
+            kind=SegmentOutcomeKind.COMPLETED,
+            artifact_refs=(unreviewed_ref,),
+            plan_proposal=_proposal(fixture, unreviewed_ref, interaction_id),
+        ),
+    )
+
+    assert decision.kind is CompletionDecisionKind.COMMITTED
+    saved = await runs.get(workspace, created.run_id)
+    assert saved is not None and saved.status is RunStatus.DEGRADED
+    assert await _error_code(migrated_database, created.run_id) == "plan_version_not_approved"
+    view = await _plans(migrated_database).read(workspace, fixture.plan.plan_id)
+    assert view is not None and view.adoption is None and view.commitment is None
+
+
+@pytest.mark.asyncio
+async def test_missing_terminal_audit_prefix_does_not_commit_adoption(
+    migrated_database: MigratedDatabase,
+) -> None:
+    factory = migrated_database.session_factory
+    workspace = uuid4()
+    fixture = build_fixture()
+    async with factory() as session, session.begin():
+        await seed_planning_rows(session, workspace_id=workspace, fixture=fixture)
+    runs = SqlAlchemyAgentRunRepository(factory)
+    coordinator = _coordinator(migrated_database)
+    created, context = await enqueue_and_claim(runs, coordinator, workspace, fixture)
+    plan_ref = await _stage(migrated_database, context, fixture)
+    interaction_id = await _prepare_pending(
+        migrated_database, coordinator, created.run_id, context, fixture, plan_ref
+    )
+    await _approve(migrated_database, workspace, created.run_id, interaction_id)
+    resumed = await coordinator.claim(uuid4())
+    assert resumed is not None
+
+    decision = await coordinator.commit(
+        resumed.fence,
+        SegmentOutcome(
+            kind=SegmentOutcomeKind.COMPLETED,
+            artifact_refs=(plan_ref,),
+            plan_proposal=_proposal(fixture, plan_ref, interaction_id),
+        ),
+    )
+
+    assert decision.kind is CompletionDecisionKind.COMMITTED
+    saved = await runs.get(workspace, created.run_id)
+    assert saved is not None and saved.status is RunStatus.FAILED
+    assert await _error_code(migrated_database, created.run_id) == "audit_prefix_missing"
+    view = await _plans(migrated_database).read(workspace, fixture.plan.plan_id)
+    assert view is not None
+    assert view.adoption is None and view.commitment is None
+    assert view.readiness is not PlanReadiness.READY_FOR_MANUAL_EXECUTION
+
+
+@pytest.mark.asyncio
+async def test_stale_policy_with_current_generation_cannot_adopt(
+    migrated_database: MigratedDatabase,
+) -> None:
+    factory = migrated_database.session_factory
+    workspace = uuid4()
+    base = build_fixture()
+    async with factory() as session, session.begin():
+        await seed_planning_rows(session, workspace_id=workspace, fixture=base)
+    inputs = SqlAlchemyPlanningInputRepository(factory, clock=lambda: NOW)
+    await PlanningInputService(inputs, clock=lambda: NOW).create_policy(
+        workspace,
+        PlanningRiskPolicyDraft.model_validate(
+            base.request.policy.model_dump(
+                mode="json",
+                by_alias=False,
+                exclude={"ref", "pool_id", "pool_generation", "declared_at", "source"},
+            )
+            | {"max_quantity": "0.1"}
+        ),
+        request_id=uuid4(),
+        expected_generation=base.plan.pool_generation,
+    )
+    stale_fixture = build_fixture(request=build_request(refs_generation=2))
+    runs = SqlAlchemyAgentRunRepository(factory)
+    coordinator = _coordinator(migrated_database)
+    created, context = await enqueue_and_claim(runs, coordinator, workspace, stale_fixture)
+    plan_ref = await _stage(migrated_database, context, stale_fixture)
+    interaction_id = await _prepare_pending(
+        migrated_database, coordinator, created.run_id, context, stale_fixture, plan_ref
+    )
+    await _approve(migrated_database, workspace, created.run_id, interaction_id)
+    resumed = await coordinator.claim(uuid4())
+    assert resumed is not None
+    await write_audit_prefix(coordinator, resumed, stale_fixture)
+
+    decision = await coordinator.commit(
+        resumed.fence,
+        SegmentOutcome(
+            kind=SegmentOutcomeKind.COMPLETED,
+            artifact_refs=(plan_ref,),
+            plan_proposal=_proposal(stale_fixture, plan_ref, interaction_id),
+        ),
+    )
+
+    assert decision.kind is CompletionDecisionKind.COMMITTED
+    saved = await runs.get(workspace, created.run_id)
+    assert saved is not None and saved.status is RunStatus.DEGRADED
+    assert await _error_code(migrated_database, created.run_id) == "plan_revalidation_required"
+    view = await _plans(migrated_database).read(workspace, stale_fixture.plan.plan_id)
+    assert view is not None and view.adoption is None
+    assert view.readiness is PlanReadiness.NEEDS_REVALIDATION
+
+
+@pytest.mark.asyncio
+async def test_late_executed_feedback_reoccupies_released_slot(
+    migrated_database: MigratedDatabase,
+) -> None:
+    workspace = uuid4()
+    _, plan_ref, fixture = await _adopt_plan(migrated_database, workspace, build_fixture())
+    repository = _plans(migrated_database)
+    await repository.resolve_commitment(
+        workspace,
+        CommitmentResolution(
+            request_id=uuid4(),
+            plan_ref=plan_ref,
+            expected_pool_generation=1,
+            kind=CommitmentResolutionKind.UNEXECUTED_NO_ORDERS,
+            user_statement="先前声明未执行且无挂单",
+            reported_unexecuted=True,
+            reported_no_open_orders=True,
+            checked_exchange_state=True,
+        ),
+    )
+    released = await repository.read(workspace, fixture.plan.plan_id)
+    assert released is not None and released.commitment is not None
+    assert released.commitment.state is PlanCommitmentState.RELEASED_UNEXECUTED
+
+    receipt = await repository.record_feedback(
+        workspace,
+        _feedback(
+            plan_ref,
+            expected_generation=2,
+            exit_quantity=None,
+            exit_price=None,
+            exit_fee=None,
+        ),
+    )
+
+    assert receipt.remaining_risk_retained is True
+    assert receipt.net_profit is None
+    view = await repository.read(workspace, fixture.plan.plan_id)
+    assert view is not None and view.commitment is not None
+    assert view.commitment.state is PlanCommitmentState.UNRESOLVED
+    assert view.readiness is PlanReadiness.EXPIRED
+
+
+@pytest.mark.asyncio
+async def test_commitment_cannot_reference_another_plans_resolution(
+    migrated_database: MigratedDatabase,
+) -> None:
+    factory = migrated_database.session_factory
+    workspace = uuid4()
+    _, plan_a_ref, fixture_a = await _adopt_plan(migrated_database, workspace, build_fixture())
+    repository = _plans(migrated_database)
+    await repository.resolve_commitment(
+        workspace,
+        CommitmentResolution(
+            request_id=uuid4(),
+            plan_ref=plan_a_ref,
+            expected_pool_generation=1,
+            kind=CommitmentResolutionKind.UNEXECUTED_NO_ORDERS,
+            user_statement="计划 A 未执行且无挂单",
+            reported_unexecuted=True,
+            reported_no_open_orders=True,
+            checked_exchange_state=True,
+        ),
+    )
+    async with factory() as session:
+        resolution_a = await session.scalar(
+            select(ManualPlanCommitmentResolutionRecord).where(
+                ManualPlanCommitmentResolutionRecord.plan_id == fixture_a.plan.plan_id
+            )
+        )
+    assert resolution_a is not None
+    fixture_b = build_fixture(request=build_request(refs_generation=2))
+    await _adopt_plan(migrated_database, workspace, fixture_b, seed=False)
+
+    with pytest.raises(DBAPIError):
+        async with factory() as session, session.begin():
+            await session.execute(
+                update(ManualPlanCommitmentRecord)
+                .where(ManualPlanCommitmentRecord.plan_id == fixture_b.plan.plan_id)
+                .values(
+                    state="released_unexecuted",
+                    resolved_at=NOW,
+                    resolution_id=resolution_a.id,
+                )
+            )
+
+
+@pytest.mark.asyncio
+async def test_stage_rejects_changed_plan_body_for_same_plan_id(
+    migrated_database: MigratedDatabase,
+) -> None:
+    factory = migrated_database.session_factory
+    workspace = uuid4()
+    fixture = build_fixture()
+    async with factory() as session, session.begin():
+        await seed_planning_rows(session, workspace_id=workspace, fixture=fixture)
+    runs = SqlAlchemyAgentRunRepository(factory)
+    coordinator = _coordinator(migrated_database)
+    _, context = await enqueue_and_claim(runs, coordinator, workspace, fixture)
+    await _stage(migrated_database, context, fixture)
+    altered = PlanFixture(
+        request=fixture.request,
+        plan=fixture.plan.model_copy(update={"quantity": Decimal("2.9")}),
+        checklist=fixture.checklist.model_copy(update={"quantity": Decimal("2.9")}),
+        checks=fixture.checks,
+    )
+
+    with pytest.raises(ManualPlanConflictError) as error:
+        await _stage(migrated_database, context, altered)
+    assert error.value.code == "manual_plan_body_immutable"
+
+
+@pytest.mark.asyncio
+async def test_concurrent_same_feedback_returns_first_receipt(
+    migrated_database: MigratedDatabase,
+) -> None:
+    workspace = uuid4()
+    _, plan_ref, _ = await _adopt_plan(migrated_database, workspace, build_fixture())
+    repository = _plans(migrated_database)
+    feedback = _feedback(plan_ref)
+
+    first, second = await asyncio.gather(
+        repository.record_feedback(workspace, feedback),
+        repository.record_feedback(workspace, feedback),
+    )
+
+    assert first.feedback_id == second.feedback_id
+    assert first.pool_generation == second.pool_generation == 2
+
+
+@pytest.mark.asyncio
+async def test_concurrent_same_resolution_returns_first_receipt(
+    migrated_database: MigratedDatabase,
+) -> None:
+    workspace = uuid4()
+    _, plan_ref, _ = await _adopt_plan(migrated_database, workspace, build_fixture())
+    repository = _plans(migrated_database)
+    resolution = CommitmentResolution(
+        request_id=uuid4(),
+        plan_ref=plan_ref,
+        expected_pool_generation=1,
+        kind=CommitmentResolutionKind.UNEXECUTED_NO_ORDERS,
+        user_statement="并发声明未执行且无挂单",
+        reported_unexecuted=True,
+        reported_no_open_orders=True,
+        checked_exchange_state=True,
+    )
+
+    first, second = await asyncio.gather(
+        repository.resolve_commitment(workspace, resolution),
+        repository.resolve_commitment(workspace, resolution),
+    )
+
+    assert first.commitment_id == second.commitment_id
+    assert first.pool_generation == second.pool_generation == 2
+
+
+@pytest.mark.asyncio
+async def test_complete_execution_can_close_occupancy_with_auditable_feedback(
+    migrated_database: MigratedDatabase,
+) -> None:
+    workspace = uuid4()
+    _, plan_ref, fixture = await _adopt_plan(migrated_database, workspace, build_fixture())
+    repository = _plans(migrated_database)
+    feedback_receipt = await repository.record_feedback(
+        workspace,
+        _feedback(plan_ref, expected_generation=1),
+    )
+    assert feedback_receipt.net_profit is not None
+    assert feedback_receipt.remaining_risk_retained is False
+
+    receipt = await repository.resolve_commitment(
+        workspace,
+        CommitmentResolution(
+            request_id=uuid4(),
+            plan_ref=plan_ref,
+            expected_pool_generation=2,
+            kind=CommitmentResolutionKind.CLOSED_AFTER_EXECUTION,
+            user_statement="已在交易所确认完整平仓且无相关挂单",
+            reported_fully_closed=True,
+            reported_no_open_orders=True,
+            checked_exchange_state=True,
+            execution_feedback_id=feedback_receipt.feedback_id,
+        ),
+    )
+
+    assert receipt.state is PlanCommitmentState.RESOLVED_AFTER_EXECUTION
+    assert receipt.pool_generation == 3
+    old_view = await repository.read(workspace, fixture.plan.plan_id)
+    assert old_view is not None and old_view.commitment is not None
+    assert old_view.commitment.state is PlanCommitmentState.RESOLVED_AFTER_EXECUTION
+    assert old_view.readiness is PlanReadiness.EXPIRED
+
+    next_fixture = build_fixture(request=build_request(refs_generation=3))
+    await _adopt_plan(migrated_database, workspace, next_fixture, seed=False)
+    next_view = await repository.read(workspace, next_fixture.plan.plan_id)
+    assert next_view is not None and next_view.commitment is not None
+    assert next_view.commitment.state is PlanCommitmentState.ACTIVE
+
+
+@pytest.mark.asyncio
+async def test_closed_occupancy_rejects_partial_feedback(
+    migrated_database: MigratedDatabase,
+) -> None:
+    workspace = uuid4()
+    _, plan_ref, _ = await _adopt_plan(migrated_database, workspace, build_fixture())
+    repository = _plans(migrated_database)
+    feedback_receipt = await repository.record_feedback(
+        workspace,
+        _feedback(plan_ref, expected_generation=1, exit_quantity=Decimal("0.4")),
+    )
+    with pytest.raises(ManualPlanConflictError) as error:
+        await repository.resolve_commitment(
+            workspace,
+            CommitmentResolution(
+                request_id=uuid4(),
+                plan_ref=plan_ref,
+                expected_pool_generation=2,
+                kind=CommitmentResolutionKind.CLOSED_AFTER_EXECUTION,
+                user_statement="部分成交不能作为完整平仓",
+                reported_fully_closed=True,
+                reported_no_open_orders=True,
+                checked_exchange_state=True,
+                execution_feedback_id=feedback_receipt.feedback_id,
+            ),
+        )
+    assert error.value.code == "plan_closed_feedback_incomplete"
+
+
+@pytest.mark.asyncio
+async def test_resolved_commitment_requires_resolution_reference(
+    migrated_database: MigratedDatabase,
+) -> None:
+    factory = migrated_database.session_factory
+    workspace = uuid4()
+    _, _, fixture = await _adopt_plan(migrated_database, workspace, build_fixture())
+
+    with pytest.raises(DBAPIError):
+        async with factory() as session, session.begin():
+            await session.execute(
+                update(ManualPlanCommitmentRecord)
+                .where(ManualPlanCommitmentRecord.plan_id == fixture.plan.plan_id)
+                .values(state="released_unexecuted", resolved_at=NOW)
+            )
+
+
+@pytest.mark.asyncio
+async def test_read_rejects_extra_check_rows_not_present_in_document(
+    migrated_database: MigratedDatabase,
+) -> None:
+    factory = migrated_database.session_factory
+    workspace = uuid4()
+    _, plan_ref, fixture = await _adopt_plan(migrated_database, workspace, build_fixture())
+    async with factory() as session, session.begin():
+        first = await session.scalar(
+            select(ManualPlanCheckRecord)
+            .where(ManualPlanCheckRecord.plan_version_id == plan_ref.artifact_id)
+            .limit(1)
+        )
+        assert first is not None
+        session.add(
+            ManualPlanCheckRecord(
+                plan_version_id=plan_ref.artifact_id,
+                name="unexpected_check",
+                required=first.required,
+                status=first.status,
+                basis=first.basis,
+                source=first.source,
+                time=first.time,
+                material_hash=first.material_hash,
+                expires_at=first.expires_at,
+                reason_code=first.reason_code,
+            )
+        )
+
+    with pytest.raises(ManualPlanStorageError):
+        await _plans(migrated_database).read(workspace, fixture.plan.plan_id)

@@ -18,8 +18,11 @@ down_revision: str | None = "0027_agent_segments"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
-_COMMITMENT_STATES = "'active','unresolved','resolved_to_declaration','released_unexecuted'"
-_RESOLUTION_KINDS = "'unexecuted_no_orders','carried_by_declared_exposure'"
+_COMMITMENT_STATES = (
+    "'active','unresolved','resolved_to_declaration','released_unexecuted',"
+    "'resolved_after_execution'"
+)
+_RESOLUTION_KINDS = "'unexecuted_no_orders','carried_by_declared_exposure','closed_after_execution'"
 _CHECK_STATUSES = "'pass','fail','unknown'"
 
 
@@ -196,6 +199,7 @@ def upgrade() -> None:
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("resolved_at", sa.DateTime(timezone=True)),
         sa.Column("resolution_id", postgresql.UUID(as_uuid=True)),
+        sa.Column("resolution_kind", sa.String(32)),
         sa.CheckConstraint(
             f"state IN ({_COMMITMENT_STATES})", name="ck_manual_plan_commitment_state"
         ),
@@ -205,9 +209,15 @@ def upgrade() -> None:
         ),
         sa.CheckConstraint("pool_generation >= 0", name="ck_manual_plan_commitment_generation"),
         sa.CheckConstraint(
-            "(state IN ('active','unresolved') AND resolved_at IS NULL) OR "
-            "(state IN ('resolved_to_declaration','released_unexecuted') "
-            "AND resolved_at IS NOT NULL)",
+            "(state IN ('active','unresolved') AND resolved_at IS NULL "
+            "AND resolution_id IS NULL AND resolution_kind IS NULL) OR "
+            "(state = 'released_unexecuted' AND resolved_at IS NOT NULL "
+            "AND resolution_id IS NOT NULL AND resolution_kind = 'unexecuted_no_orders') OR "
+            "(state = 'resolved_to_declaration' AND resolved_at IS NOT NULL "
+            "AND resolution_id IS NOT NULL "
+            "AND resolution_kind = 'carried_by_declared_exposure') OR "
+            "(state = 'resolved_after_execution' AND resolved_at IS NOT NULL "
+            "AND resolution_id IS NOT NULL AND resolution_kind = 'closed_after_execution')",
             name="ck_manual_plan_commitment_shape",
         ),
         sa.UniqueConstraint("plan_id", name="uq_manual_plan_commitments_plan"),
@@ -252,6 +262,7 @@ def upgrade() -> None:
         sa.Column("pool_generation", sa.Integer(), nullable=False),
         sa.Column("new_profile_version_id", postgresql.UUID(as_uuid=True)),
         sa.Column("new_profile_sha256", sa.String(64)),
+        sa.Column("execution_feedback_id", postgresql.UUID(as_uuid=True)),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
         sa.CheckConstraint(f"kind IN ({_RESOLUTION_KINDS})", name="ck_manual_plan_resolution_kind"),
         sa.CheckConstraint("pool_generation >= 0", name="ck_manual_plan_resolution_generation"),
@@ -264,8 +275,12 @@ def upgrade() -> None:
             name="ck_manual_plan_resolution_profile_sha",
         ),
         sa.CheckConstraint(
-            "(kind = 'unexecuted_no_orders' AND new_profile_version_id IS NULL) OR "
-            "(kind = 'carried_by_declared_exposure' AND new_profile_version_id IS NOT NULL)",
+            "(kind = 'unexecuted_no_orders' AND new_profile_version_id IS NULL "
+            "AND execution_feedback_id IS NULL) OR "
+            "(kind = 'carried_by_declared_exposure' AND new_profile_version_id IS NOT NULL "
+            "AND execution_feedback_id IS NULL) OR "
+            "(kind = 'closed_after_execution' AND new_profile_version_id IS NULL "
+            "AND execution_feedback_id IS NOT NULL)",
             name="ck_manual_plan_resolution_shape",
         ),
         sa.UniqueConstraint(
@@ -337,6 +352,13 @@ def upgrade() -> None:
         "manual_plan_feedback",
         ["workspace_id", "plan_id", "created_at"],
     )
+    op.create_foreign_key(
+        "fk_manual_plan_resolutions_feedback",
+        "manual_plan_commitment_resolutions",
+        "manual_plan_feedback",
+        ["execution_feedback_id"],
+        ["id"],
+    )
 
     # 计划、版本、检查、采纳、反馈和占用处理是冻结审核事实；只允许追加。
     op.execute(
@@ -378,25 +400,39 @@ def upgrade() -> None:
             IF TG_OP = 'DELETE' THEN
                 RAISE EXCEPTION 'manual plan commitment is immutable';
             END IF;
-            IF (to_jsonb(OLD) - 'state' - 'updated_at' - 'resolved_at' - 'resolution_id')
+            IF (to_jsonb(OLD) - 'state' - 'updated_at' - 'resolved_at' - 'resolution_id'
+                              - 'resolution_kind')
                IS DISTINCT FROM
-               (to_jsonb(NEW) - 'state' - 'updated_at' - 'resolved_at' - 'resolution_id') THEN
+               (to_jsonb(NEW) - 'state' - 'updated_at' - 'resolved_at' - 'resolution_id'
+                              - 'resolution_kind') THEN
                 RAISE EXCEPTION 'manual plan commitment identity is immutable';
+            END IF;
+            -- 迟到执行反馈可以从未执行释放回到 unresolved 重新占用；
+            -- 不重新出现 resolved 依据，必须清空 resolution/resolved 时间。
+            IF OLD.state = 'released_unexecuted' AND NEW.state = 'unresolved' THEN
+                IF NEW.resolved_at IS NOT NULL OR NEW.resolution_id IS NOT NULL
+                   OR NEW.resolution_kind IS NOT NULL THEN
+                    RAISE EXCEPTION 'reopened commitment shape is invalid';
+                END IF;
+                RETURN NEW;
             END IF;
             IF OLD.state NOT IN ('active', 'unresolved') THEN
                 RAISE EXCEPTION 'resolved commitment cannot be reopened';
             END IF;
             IF NEW.state NOT IN (
-                'unresolved', 'resolved_to_declaration', 'released_unexecuted'
+                'unresolved', 'resolved_to_declaration', 'released_unexecuted',
+                'resolved_after_execution'
             ) THEN
                 RAISE EXCEPTION 'commitment must resolve forward';
             END IF;
             IF NEW.state = 'unresolved' THEN
                 IF OLD.state <> 'active' OR NEW.resolved_at IS NOT NULL
-                   OR NEW.resolution_id IS NOT NULL THEN
+                   OR NEW.resolution_id IS NOT NULL
+                   OR NEW.resolution_kind IS NOT NULL THEN
                     RAISE EXCEPTION 'unresolved commitment shape is invalid';
                 END IF;
-            ELSIF NEW.resolution_id IS NULL OR NEW.resolved_at IS NULL THEN
+            ELSIF NEW.resolution_id IS NULL OR NEW.resolved_at IS NULL
+                  OR NEW.resolution_kind IS NULL THEN
                 RAISE EXCEPTION 'resolved commitment requires resolution';
             END IF;
             RETURN NEW;
@@ -410,6 +446,20 @@ def upgrade() -> None:
         BEFORE UPDATE OR DELETE ON manual_plan_commitments
         FOR EACH ROW EXECUTE FUNCTION validate_manual_plan_commitment_update();
         """
+    )
+    # 占用处理记录必须属于同一 commitment/plan/pool；用复合外键强制绑定，
+    # 不能拿另一占用的处理记录作为本占用的释放依据。
+    op.create_unique_constraint(
+        "uq_manual_plan_resolutions_link",
+        "manual_plan_commitment_resolutions",
+        ["id", "kind", "commitment_id", "plan_id", "pool_id"],
+    )
+    op.create_foreign_key(
+        "fk_manual_plan_commitments_resolution_link",
+        "manual_plan_commitments",
+        "manual_plan_commitment_resolutions",
+        ["resolution_id", "resolution_kind", "id", "plan_id", "pool_id"],
+        ["id", "kind", "commitment_id", "plan_id", "pool_id"],
     )
 
 

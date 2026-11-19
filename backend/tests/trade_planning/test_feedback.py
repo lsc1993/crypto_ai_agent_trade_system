@@ -60,6 +60,16 @@ def test_complete_closed_short_trade_uses_inverse_price_direction() -> None:
     assert calculate_net_profit(feedback, StrategyDirection.LONG) == Decimal("-10.30")
 
 
+def test_net_profit_includes_contract_multiplier() -> None:
+    feedback = _feedback()
+
+    assert calculate_net_profit(
+        feedback,
+        StrategyDirection.LONG,
+        contract_multiplier=Decimal("10"),
+    ) == Decimal("99.70")
+
+
 def test_incomplete_closed_trade_net_profit_is_none() -> None:
     missing_exit = _feedback(exit_quantity=None, exit_price=None, exit_fee=None)
 

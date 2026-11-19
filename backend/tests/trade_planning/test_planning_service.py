@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import timedelta
 from decimal import Decimal
@@ -38,9 +39,9 @@ from app.trade_planning.inputs import (
     PlanningRiskPolicy,
     VenueRuleSnapshot,
 )
+from app.trade_planning.readiness import derive_readiness
 from app.trade_planning.service import (
     ManualPlanningService,
-    PlanningMaterialChangedError,
     PlanningServiceError,
 )
 from tests.trade_planning.planning_fixtures import (
@@ -105,7 +106,17 @@ class StaticInputRepository:
         return self.costs if ref == self.costs.ref else None
 
     async def resolve_current(self, workspace_id: UUID) -> CurrentPlanningInputs | None:
-        return None
+        return CurrentPlanningInputs(
+            pool=PlanningPool(
+                pool_id=self.profile.pool_id,
+                workspace_id=workspace_id,
+                generation=self.generation,
+            ),
+            profile=self.profile,
+            policy=self.policy,
+            venue_rules=self.rules,
+            costs=self.costs,
+        )
 
 
 @dataclass
@@ -144,6 +155,7 @@ class InMemoryPlanRepository:
     )
     adoption: PlanAdoption | None = None
     commitment: PlanCommitment | None = None
+    after_stage: Callable[[], None] | None = None
 
     async def stage(
         self,
@@ -169,7 +181,14 @@ class InMemoryPlanRepository:
             checks=checks,
             adoption=self.adoption,
             commitment=self.commitment,
-            readiness=PlanReadiness.READY_FOR_REVIEW,
+            readiness=derive_readiness(
+                plan,
+                checks,
+                now=NOW,
+                pool_generation=plan.pool_generation,
+                adoption=self.adoption,
+                commitment=self.commitment,
+            ),
             server_now=NOW,
             pool_generation=plan.pool_generation,
             checked_at=max(
@@ -179,6 +198,8 @@ class InMemoryPlanRepository:
             expires_at=plan.expires_at,
         )
         self.versions.append(view)
+        if self.after_stage is not None:
+            self.after_stage()
         return ref
 
     async def read(self, workspace_id: UUID, plan_id: UUID) -> ManualPlanView | None:
@@ -186,9 +207,7 @@ class InMemoryPlanRepository:
         matches = [view for view in self.versions if view.plan.plan_id == plan_id]
         if not matches:
             return None
-        return matches[-1].model_copy(
-            update={"adoption": self.adoption, "commitment": self.commitment}
-        )
+        return self._refresh(matches[-1])
 
     async def read_version(
         self, workspace_id: UUID, plan_ref: ArtifactRef
@@ -197,7 +216,24 @@ class InMemoryPlanRepository:
         view = next((view for view in self.versions if view.plan_ref == plan_ref), None)
         if view is None:
             return None
-        return view.model_copy(update={"adoption": self.adoption, "commitment": self.commitment})
+        return self._refresh(view)
+
+    def _refresh(self, view: ManualPlanView) -> ManualPlanView:
+        return view.model_copy(
+            update={
+                "adoption": self.adoption,
+                "commitment": self.commitment,
+                "readiness": derive_readiness(
+                    view.plan,
+                    view.checks,
+                    now=NOW,
+                    pool_generation=view.plan.pool_generation,
+                    adoption=self.adoption,
+                    commitment=self.commitment,
+                ),
+                "server_now": NOW,
+            }
+        )
 
 
 def _inputs() -> tuple[StaticInputRepository, Any]:
@@ -419,8 +455,11 @@ async def test_market_revalidation_rejects_changed_adverse_price_bound() -> None
         clock=lambda: NOW + timedelta(seconds=10),
     )
 
-    with pytest.raises(PlanningMaterialChangedError):
-        await revalidating.revalidate(context, built.plan_ref)
+    result = await revalidating.revalidate(context, built.plan_ref)
+
+    assert result.readiness is PlanReadiness.BLOCKED
+    assert result.plan_ref != built.plan_ref
+    assert result.plan.material_hash == built.plan.material_hash
 
 
 @pytest.mark.asyncio
@@ -461,3 +500,60 @@ async def test_revalidate_rejects_context_for_another_strategy() -> None:
     with pytest.raises(PlanningServiceError) as error:
         await service.revalidate(other_context, built.plan_ref)
     assert error.value.code == "planning_strategy_mismatch"
+
+
+@pytest.mark.asyncio
+async def test_revalidate_returns_state_from_post_stage_authoritative_view() -> None:
+    inputs, request = _inputs()
+    service, plans = _service(inputs, request)
+    context = _context()
+    built = await service.build(context, str(request.candidate.candidate_id), request.refs)
+    adoption = PlanAdoption(
+        plan_id=built.plan.plan_id,
+        plan_ref=built.plan_ref,
+        material_hash=built.plan.material_hash,
+        pool_id=built.plan.pool_id,
+        pool_generation=built.plan.pool_generation,
+        interaction_id=uuid4(),
+        run_id=context.fence.run_id,
+        revision=1,
+        adopted_at=NOW,
+    )
+    commitment = PlanCommitment(
+        commitment_id=uuid4(),
+        plan_id=built.plan.plan_id,
+        plan_ref=built.plan_ref,
+        pool_id=built.plan.pool_id,
+        pool_generation=built.plan.pool_generation,
+        state=PlanCommitmentState.ACTIVE,
+        basis="user_approved",
+        created_at=NOW,
+        updated_at=NOW,
+        resolved_at=None,
+    )
+    plans.adoption = adoption
+    plans.commitment = commitment
+    fresh_quote = request.quote.model_copy(
+        update={
+            "artifact": ArtifactRef(artifact_id=uuid4(), sha256="7" * 64),
+            "observed_at": NOW + timedelta(seconds=1),
+            "expires_at": NOW + timedelta(seconds=61),
+        }
+    )
+    revalidating = ManualPlanningService(
+        input_repository=inputs,
+        candidate_source=FixedCandidateSource(request.candidate),
+        quote_source=FixedQuoteSource(fresh_quote),
+        plan_repository=plans,
+        clock=lambda: NOW + timedelta(seconds=2),
+    )
+
+    def mark_unresolved() -> None:
+        plans.commitment = commitment.model_copy(update={"state": PlanCommitmentState.UNRESOLVED})
+
+    plans.after_stage = mark_unresolved
+    result = await revalidating.revalidate(context, built.plan_ref)
+
+    assert result.readiness is PlanReadiness.EXPIRED
+    assert result.commitment is not None
+    assert result.commitment.state is PlanCommitmentState.UNRESOLVED
