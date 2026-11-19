@@ -178,13 +178,21 @@ class SqlAlchemyManualPlanRepository:
                     .limit(1)
                 )
                 if previous is not None:
-                    previous_plan, _, _ = _stored_payload(previous.document)
+                    previous_plan, previous_checklist, _ = _stored_payload(previous.document)
                     if previous_plan.model_dump(mode="json", by_alias=False) != plan.model_dump(
                         mode="json", by_alias=False
                     ):
                         raise ManualPlanConflictError(
                             "同一 plan_id 的计划正文不可变",
                             code="manual_plan_body_immutable",
+                        )
+                    excluded = {"material_hash", "checks", "blocking_checks"}
+                    if previous_checklist.model_dump(
+                        mode="json", by_alias=False, exclude=excluded
+                    ) != checklist.model_dump(mode="json", by_alias=False, exclude=excluded):
+                        raise ManualPlanConflictError(
+                            "同一 plan_id 的人工操作参数不可变",
+                            code="manual_plan_checklist_immutable",
                         )
                 document, digest = _document(plan, checklist, checks)
                 existing = await session.scalar(
@@ -469,29 +477,6 @@ class SqlAlchemyManualPlanRepository:
                         "只有已采纳计划可以记录执行反馈",
                         code="plan_not_adopted",
                     )
-                # 已按“未执行且无挂单”释放后，迟到的已执行/未知执行反馈必须重新占用；
-                # 不能保留释放槽却回执“剩余风险保留”。若已有其他占用，拒绝该反馈。
-                if (
-                    commitment.state == PlanCommitmentState.RELEASED_UNEXECUTED.value
-                    and feedback.executed is not False
-                ):
-                    other = await session.scalar(
-                        select(ManualPlanCommitmentRecord).where(
-                            ManualPlanCommitmentRecord.pool_id == pool.id,
-                            ManualPlanCommitmentRecord.plan_id != plan_row.id,
-                            ManualPlanCommitmentRecord.state.in_(_OCCUPYING_STATES),
-                        )
-                    )
-                    if other is not None:
-                        raise ManualPlanConflictError(
-                            "资金池已有其他占用，迟到反馈不能重新占用",
-                            code="plan_commitment_conflict",
-                        )
-                    commitment.state = PlanCommitmentState.UNRESOLVED.value
-                    commitment.resolved_at = None
-                    commitment.resolution_id = None
-                    commitment.resolution_kind = None
-                    commitment.updated_at = now
                 plan, _, _ = _stored_payload(version.document)
                 if version.plan_id != plan.plan_id:
                     raise ManualPlanConflictError(
@@ -505,14 +490,52 @@ class SqlAlchemyManualPlanRepository:
                 )
                 partial = feedback.is_partial
                 remaining = _remaining_risk(feedback, net_profit)
+                # 已释放/已平仓后的矛盾反馈：空槽时重占用；已有其他占用时把该占用
+                # 置为 unresolved，保留审计并阻断其继续显示可实施，不能伪造“已保留风险”。
+                if (
+                    commitment.state
+                    in {
+                        PlanCommitmentState.RELEASED_UNEXECUTED.value,
+                        PlanCommitmentState.RESOLVED_AFTER_EXECUTION.value,
+                    }
+                    and feedback.executed is not False
+                    and (
+                        commitment.state == PlanCommitmentState.RELEASED_UNEXECUTED.value
+                        or remaining
+                    )
+                ):
+                    other = await session.scalar(
+                        select(ManualPlanCommitmentRecord)
+                        .where(
+                            ManualPlanCommitmentRecord.pool_id == pool.id,
+                            ManualPlanCommitmentRecord.plan_id != plan_row.id,
+                            ManualPlanCommitmentRecord.state.in_(_OCCUPYING_STATES),
+                        )
+                        .with_for_update()
+                    )
+                    if other is None:
+                        commitment.state = PlanCommitmentState.UNRESOLVED.value
+                        commitment.resolved_at = None
+                        commitment.resolution_id = None
+                        commitment.resolution_kind = None
+                        commitment.updated_at = now
+                    elif other.state == PlanCommitmentState.ACTIVE.value:
+                        other.state = PlanCommitmentState.UNRESOLVED.value
+                        other.updated_at = now
                 new_generation = pool.generation + 1
                 feedback_id = uuid4()
+                previous_sequence = await session.scalar(
+                    select(func.max(ManualPlanFeedbackRecord.sequence)).where(
+                        ManualPlanFeedbackRecord.plan_id == plan_row.id
+                    )
+                )
                 session.add(
                     ManualPlanFeedbackRecord(
                         id=feedback_id,
                         workspace_id=workspace_id,
                         plan_id=plan_row.id,
                         plan_version_id=version.id,
+                        sequence=(previous_sequence or 0) + 1,
                         request_id=feedback.request_id,
                         request_sha256=request_sha,
                         expected_pool_generation=feedback.expected_pool_generation,
@@ -582,7 +605,7 @@ class SqlAlchemyManualPlanRepository:
                                 ManualPlanFeedbackRecord.workspace_id == workspace_id,
                                 ManualPlanFeedbackRecord.plan_id == plan_id,
                             )
-                            .order_by(ManualPlanFeedbackRecord.created_at)
+                            .order_by(ManualPlanFeedbackRecord.sequence)
                         )
                     ).all()
                 )
@@ -1430,9 +1453,18 @@ async def _validate_closed_feedback(
             ManualPlanFeedbackRecord.plan_id == plan_id,
         )
     )
-    if row is None:
+    latest = await session.scalar(
+        select(ManualPlanFeedbackRecord)
+        .where(
+            ManualPlanFeedbackRecord.workspace_id == workspace_id,
+            ManualPlanFeedbackRecord.plan_id == plan_id,
+        )
+        .order_by(ManualPlanFeedbackRecord.sequence.desc())
+        .limit(1)
+    )
+    if row is None or latest is None or latest.id != row.id:
         raise ManualPlanConflictError(
-            "已执行平仓引用的反馈不存在",
+            "已执行平仓引用的反馈不是最新记录",
             code="plan_closed_feedback_incomplete",
         )
     try:

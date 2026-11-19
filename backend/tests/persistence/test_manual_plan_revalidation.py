@@ -375,3 +375,47 @@ async def test_market_revalidation_persists_blocked_result_when_bound_changes(
     assert latest.readiness is PlanReadiness.BLOCKED
     historical = await _plans(migrated_database).read_version(workspace, plan_ref)
     assert historical is not None and historical.readiness is PlanReadiness.EXPIRED
+
+
+@pytest.mark.asyncio
+async def test_market_quote_crossing_approved_bound_persists_blocked_version(
+    migrated_database: MigratedDatabase,
+) -> None:
+    from decimal import Decimal
+
+    workspace = uuid4()
+    fixture = build_fixture(
+        request=build_request(
+            order_operation=OrderOperation.MARKET,
+            quote_overrides={"max_adverse_price": Decimal("100")},
+        )
+    )
+    _, plan_ref = await _adopt(migrated_database, workspace, fixture)
+    changed_quote = fixture.request.quote.model_copy(
+        update={
+            "artifact": ArtifactRef(artifact_id=uuid4(), sha256="c" * 64),
+            "price": Decimal("101"),
+            "observed_at": NOW + timedelta(seconds=1),
+            "expires_at": NOW + timedelta(seconds=61),
+            "max_adverse_price": Decimal("100"),
+        }
+    )
+    context = await _running_context(migrated_database, workspace, fixture)
+    service = await _revalidating_service(
+        migrated_database,
+        fixture,
+        now=NOW + timedelta(seconds=2),
+        quote=changed_quote,
+    )
+
+    result = await service.revalidate(context, plan_ref)
+
+    assert result.readiness is PlanReadiness.BLOCKED
+    assert result.plan.quantity == fixture.plan.quantity
+    assert result.plan_ref != plan_ref
+    latest = await _plans(migrated_database).read(workspace, fixture.plan.plan_id)
+    assert latest is not None
+    assert latest.plan_ref == result.plan_ref
+    assert latest.readiness is PlanReadiness.BLOCKED
+    historical = await _plans(migrated_database).read_version(workspace, plan_ref)
+    assert historical is not None and historical.readiness is PlanReadiness.EXPIRED

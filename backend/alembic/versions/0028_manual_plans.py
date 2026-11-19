@@ -212,12 +212,14 @@ def upgrade() -> None:
             "(state IN ('active','unresolved') AND resolved_at IS NULL "
             "AND resolution_id IS NULL AND resolution_kind IS NULL) OR "
             "(state = 'released_unexecuted' AND resolved_at IS NOT NULL "
-            "AND resolution_id IS NOT NULL AND resolution_kind = 'unexecuted_no_orders') OR "
+            "AND resolution_id IS NOT NULL AND resolution_kind IS NOT NULL "
+            "AND resolution_kind = 'unexecuted_no_orders') OR "
             "(state = 'resolved_to_declaration' AND resolved_at IS NOT NULL "
-            "AND resolution_id IS NOT NULL "
+            "AND resolution_id IS NOT NULL AND resolution_kind IS NOT NULL "
             "AND resolution_kind = 'carried_by_declared_exposure') OR "
             "(state = 'resolved_after_execution' AND resolved_at IS NOT NULL "
-            "AND resolution_id IS NOT NULL AND resolution_kind = 'closed_after_execution')",
+            "AND resolution_id IS NOT NULL AND resolution_kind IS NOT NULL "
+            "AND resolution_kind = 'closed_after_execution')",
             name="ck_manual_plan_commitment_shape",
         ),
         sa.UniqueConstraint("plan_id", name="uq_manual_plan_commitments_plan"),
@@ -318,6 +320,7 @@ def upgrade() -> None:
             sa.ForeignKey("manual_plan_versions.id", name="fk_manual_plan_feedback_version"),
             nullable=False,
         ),
+        sa.Column("sequence", sa.Integer(), nullable=False),
         sa.Column("request_id", postgresql.UUID(as_uuid=True), nullable=False),
         sa.Column("request_sha256", sa.String(64), nullable=False),
         sa.Column("expected_pool_generation", sa.Integer(), nullable=False),
@@ -346,6 +349,18 @@ def upgrade() -> None:
             "request_id",
             name="uq_manual_plan_feedback_request",
         ),
+        sa.UniqueConstraint(
+            "id",
+            "plan_id",
+            "workspace_id",
+            name="uq_manual_plan_feedback_link",
+        ),
+        sa.UniqueConstraint(
+            "plan_id",
+            "sequence",
+            name="uq_manual_plan_feedback_sequence",
+        ),
+        sa.CheckConstraint("sequence >= 1", name="ck_manual_plan_feedback_sequence"),
     )
     op.create_index(
         "ix_manual_plan_feedback_plan_created",
@@ -356,8 +371,8 @@ def upgrade() -> None:
         "fk_manual_plan_resolutions_feedback",
         "manual_plan_commitment_resolutions",
         "manual_plan_feedback",
-        ["execution_feedback_id"],
-        ["id"],
+        ["execution_feedback_id", "plan_id", "workspace_id"],
+        ["id", "plan_id", "workspace_id"],
     )
 
     # 计划、版本、检查、采纳、反馈和占用处理是冻结审核事实；只允许追加。
@@ -409,7 +424,8 @@ def upgrade() -> None:
             END IF;
             -- 迟到执行反馈可以从未执行释放回到 unresolved 重新占用；
             -- 不重新出现 resolved 依据，必须清空 resolution/resolved 时间。
-            IF OLD.state = 'released_unexecuted' AND NEW.state = 'unresolved' THEN
+            IF OLD.state IN ('released_unexecuted', 'resolved_after_execution')
+               AND NEW.state = 'unresolved' THEN
                 IF NEW.resolved_at IS NOT NULL OR NEW.resolution_id IS NOT NULL
                    OR NEW.resolution_kind IS NOT NULL THEN
                     RAISE EXCEPTION 'reopened commitment shape is invalid';

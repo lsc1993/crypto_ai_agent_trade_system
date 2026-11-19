@@ -23,8 +23,11 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from app.infrastructure.persistence.base import Base
 
-_COMMITMENT_STATES = "'active','unresolved','resolved_to_declaration','released_unexecuted'"
-_RESOLUTION_KINDS = "'unexecuted_no_orders','carried_by_declared_exposure'"
+_COMMITMENT_STATES = (
+    "'active','unresolved','resolved_to_declaration','released_unexecuted',"
+    "'resolved_after_execution'"
+)
+_RESOLUTION_KINDS = "'unexecuted_no_orders','carried_by_declared_exposure','closed_after_execution'"
 _CHECK_STATUSES = "'pass','fail','unknown'"
 
 
@@ -178,12 +181,14 @@ class ManualPlanCommitmentRecord(Base):
             "(state IN ('active','unresolved') AND resolved_at IS NULL "
             "AND resolution_id IS NULL AND resolution_kind IS NULL) OR "
             "(state = 'released_unexecuted' AND resolved_at IS NOT NULL "
-            "AND resolution_id IS NOT NULL AND resolution_kind = 'unexecuted_no_orders') OR "
+            "AND resolution_id IS NOT NULL AND resolution_kind IS NOT NULL "
+            "AND resolution_kind = 'unexecuted_no_orders') OR "
             "(state = 'resolved_to_declaration' AND resolved_at IS NOT NULL "
-            "AND resolution_id IS NOT NULL "
+            "AND resolution_id IS NOT NULL AND resolution_kind IS NOT NULL "
             "AND resolution_kind = 'carried_by_declared_exposure') OR "
             "(state = 'resolved_after_execution' AND resolved_at IS NOT NULL "
-            "AND resolution_id IS NOT NULL AND resolution_kind = 'closed_after_execution')",
+            "AND resolution_id IS NOT NULL AND resolution_kind IS NOT NULL "
+            "AND resolution_kind = 'closed_after_execution')",
             name="ck_manual_plan_commitment_shape",
         ),
         UniqueConstraint("plan_id", name="uq_manual_plan_commitments_plan"),
@@ -247,6 +252,18 @@ class ManualPlanFeedbackRecord(Base):
             "request_id",
             name="uq_manual_plan_feedback_request",
         ),
+        UniqueConstraint(
+            "id",
+            "plan_id",
+            "workspace_id",
+            name="uq_manual_plan_feedback_link",
+        ),
+        UniqueConstraint(
+            "plan_id",
+            "sequence",
+            name="uq_manual_plan_feedback_sequence",
+        ),
+        CheckConstraint("sequence >= 1", name="ck_manual_plan_feedback_sequence"),
         Index(
             "ix_manual_plan_feedback_plan_created",
             "workspace_id",
@@ -264,6 +281,7 @@ class ManualPlanFeedbackRecord(Base):
         ForeignKey("manual_plan_versions.id", name="fk_manual_plan_feedback_version"),
         nullable=False,
     )
+    sequence: Mapped[int] = mapped_column(Integer, nullable=False)
     request_id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), nullable=False)
     request_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
     expected_pool_generation: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -292,8 +310,12 @@ class ManualPlanCommitmentResolutionRecord(Base):
             name="ck_manual_plan_resolution_profile_sha",
         ),
         CheckConstraint(
-            "(kind = 'unexecuted_no_orders' AND new_profile_version_id IS NULL) OR "
-            "(kind = 'carried_by_declared_exposure' AND new_profile_version_id IS NOT NULL)",
+            "(kind = 'unexecuted_no_orders' AND new_profile_version_id IS NULL "
+            "AND execution_feedback_id IS NULL) OR "
+            "(kind = 'carried_by_declared_exposure' AND new_profile_version_id IS NOT NULL "
+            "AND execution_feedback_id IS NULL) OR "
+            "(kind = 'closed_after_execution' AND new_profile_version_id IS NULL "
+            "AND execution_feedback_id IS NOT NULL)",
             name="ck_manual_plan_resolution_shape",
         ),
         UniqueConstraint(
@@ -308,6 +330,15 @@ class ManualPlanCommitmentResolutionRecord(Base):
             "plan_id",
             "pool_id",
             name="uq_manual_plan_resolutions_link",
+        ),
+        ForeignKeyConstraint(
+            ["execution_feedback_id", "plan_id", "workspace_id"],
+            [
+                "manual_plan_feedback.id",
+                "manual_plan_feedback.plan_id",
+                "manual_plan_feedback.workspace_id",
+            ],
+            name="fk_manual_plan_resolutions_feedback",
         ),
         Index(
             "ix_manual_plan_resolutions_plan_created",
@@ -337,9 +368,7 @@ class ManualPlanCommitmentResolutionRecord(Base):
     pool_generation: Mapped[int] = mapped_column(Integer, nullable=False)
     new_profile_version_id: Mapped[UUID | None] = mapped_column(PostgreSQLUUID(as_uuid=True))
     new_profile_sha256: Mapped[str | None] = mapped_column(String(64))
-    execution_feedback_id: Mapped[UUID | None] = mapped_column(
-        ForeignKey("manual_plan_feedback.id", name="fk_manual_plan_resolutions_feedback")
-    )
+    execution_feedback_id: Mapped[UUID | None] = mapped_column(PostgreSQLUUID(as_uuid=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
