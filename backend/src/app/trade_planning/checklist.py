@@ -22,8 +22,10 @@ from app.trade_planning.order_rules import order_type_for
 
 
 # 固定操作步骤；required=True 表示用户实施前必须核对，不等于系统已核实交易所账户。
-def _items(request: PlanningRequest) -> tuple[ManualChecklistItem, ...]:
-    market = request.order_operation is OrderOperation.MARKET
+def expected_checklist_items(
+    order_operation: OrderOperation,
+) -> tuple[ManualChecklistItem, ...]:
+    market = order_operation is OrderOperation.MARKET
     entry_code = "place_market_entry_manually" if market else "place_entry_order_manually"
     return (
         ManualChecklistItem(
@@ -71,7 +73,7 @@ def _items(request: PlanningRequest) -> tuple[ManualChecklistItem, ...]:
 
 # 异常分支覆盖未成交、部分成交、跳价、超时、到期和成本/规则变化；
 # 全部要求用户自行操作，系统不代替用户挂单、撤单或调整交易所参数。
-def _exception_branches() -> tuple[ManualExceptionBranch, ...]:
+def expected_exception_branches() -> tuple[ManualExceptionBranch, ...]:
     return (
         ManualExceptionBranch(code="entry_not_filled"),
         ManualExceptionBranch(code="entry_partially_filled", recalculate_required=True),
@@ -129,11 +131,15 @@ def build_manual_checklist(
         stop_loss=size.stop_price if size.stop_price is not None else zero,
         target=size.target_price if size.target_price is not None else zero,
         expires_at=size.expires_at,
-        items=_items(request),
-        exception_branches=_exception_branches(),
+        items=expected_checklist_items(request.order_operation),
+        exception_branches=expected_exception_branches(),
         blocking_checks=blocking,
         checks=checks,
     )
 
 
-__all__ = ["build_manual_checklist"]
+__all__ = [
+    "build_manual_checklist",
+    "expected_checklist_items",
+    "expected_exception_branches",
+]

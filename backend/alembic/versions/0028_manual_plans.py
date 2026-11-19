@@ -200,6 +200,7 @@ def upgrade() -> None:
         sa.Column("resolved_at", sa.DateTime(timezone=True)),
         sa.Column("resolution_id", postgresql.UUID(as_uuid=True)),
         sa.Column("resolution_kind", sa.String(32)),
+        sa.Column("risk_hold", sa.Boolean(), nullable=False, server_default=sa.text("false")),
         sa.CheckConstraint(
             f"state IN ({_COMMITMENT_STATES})", name="ck_manual_plan_commitment_state"
         ),
@@ -416,19 +417,37 @@ def upgrade() -> None:
                 RAISE EXCEPTION 'manual plan commitment is immutable';
             END IF;
             IF (to_jsonb(OLD) - 'state' - 'updated_at' - 'resolved_at' - 'resolution_id'
-                              - 'resolution_kind')
+                              - 'resolution_kind' - 'risk_hold')
                IS DISTINCT FROM
                (to_jsonb(NEW) - 'state' - 'updated_at' - 'resolved_at' - 'resolution_id'
-                              - 'resolution_kind') THEN
+                              - 'resolution_kind' - 'risk_hold') THEN
                 RAISE EXCEPTION 'manual plan commitment identity is immutable';
             END IF;
             -- 迟到执行反馈可以从未执行释放回到 unresolved 重新占用；
             -- 不重新出现 resolved 依据，必须清空 resolution/resolved 时间。
+            IF OLD.state = 'unresolved' AND NEW.state = 'unresolved' THEN
+                IF NEW.risk_hold IS NOT TRUE
+                   OR NEW.resolved_at IS NOT NULL OR NEW.resolution_id IS NOT NULL
+                   OR NEW.resolution_kind IS NOT NULL THEN
+                    RAISE EXCEPTION 'unresolved same-state update only marks risk hold';
+                END IF;
+                RETURN NEW;
+            END IF;
             IF OLD.state IN ('released_unexecuted', 'resolved_after_execution') THEN
+                IF NEW.state = OLD.state THEN
+                    -- 仅允许记录未协调风险标记，处理依据和终态时间不变。
+                    IF NEW.risk_hold IS NOT TRUE
+                       OR NEW.resolved_at IS DISTINCT FROM OLD.resolved_at
+                       OR NEW.resolution_id IS DISTINCT FROM OLD.resolution_id
+                       OR NEW.resolution_kind IS DISTINCT FROM OLD.resolution_kind THEN
+                        RAISE EXCEPTION 'same-state update only marks risk hold';
+                    END IF;
+                    RETURN NEW;
+                END IF;
                 IF NEW.state = 'unresolved' THEN
                     IF NEW.resolved_at IS NOT NULL OR NEW.resolution_id IS NOT NULL
-                       OR NEW.resolution_kind IS NOT NULL THEN
-                        RAISE EXCEPTION 'reopened commitment shape is invalid';
+                       OR NEW.resolution_kind IS NOT NULL OR NEW.risk_hold IS NOT TRUE THEN
+                        RAISE EXCEPTION 'reopened commitment requires unreconciled risk';
                     END IF;
                     RETURN NEW;
                 ELSIF NEW.state IN ('resolved_after_execution', 'resolved_to_declaration') THEN

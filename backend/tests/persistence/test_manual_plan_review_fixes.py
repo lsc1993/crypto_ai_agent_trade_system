@@ -54,7 +54,7 @@ from app.trade_planning.commitments import (
 from app.trade_planning.contracts import PlanCommitmentState, PlanReadiness
 from app.trade_planning.feedback import ExecutionFeedback
 from app.trade_planning.input_service import PlanningInputService
-from app.trade_planning.inputs import PlanningRiskPolicyDraft
+from app.trade_planning.inputs import PlanningProfileDraft, PlanningRiskPolicyDraft
 from app.trade_planning.ports import ManualPlanConflictError, ManualPlanStorageError
 from app.trade_planning.sizing import calculate_size
 from tests.conftest import MigratedDatabase
@@ -1000,3 +1000,301 @@ async def test_unreconciled_risk_survives_other_plan_release_until_closed(
     view_c = await repository.read(workspace, fixture_c.plan.plan_id)
     assert view_c is not None and view_c.commitment is not None
     assert view_c.commitment.state is PlanCommitmentState.ACTIVE
+
+
+@pytest.mark.asyncio
+async def test_release_checks_all_historical_risk_holds(
+    migrated_database: MigratedDatabase,
+) -> None:
+    workspace = uuid4()
+    repository = _plans(migrated_database)
+    _, plan_a_ref, _ = await _adopt_plan(migrated_database, workspace, build_fixture())
+    await repository.resolve_commitment(
+        workspace,
+        CommitmentResolution(
+            request_id=uuid4(),
+            plan_ref=plan_a_ref,
+            expected_pool_generation=1,
+            kind=CommitmentResolutionKind.UNEXECUTED_NO_ORDERS,
+            user_statement="A 未执行且无挂单",
+            reported_unexecuted=True,
+            reported_no_open_orders=True,
+            checked_exchange_state=True,
+        ),
+    )
+    fixture_c = build_fixture(request=build_request(refs_generation=2))
+    _, plan_c_ref, _ = await _adopt_plan(migrated_database, workspace, fixture_c, seed=False)
+    await repository.resolve_commitment(
+        workspace,
+        CommitmentResolution(
+            request_id=uuid4(),
+            plan_ref=plan_c_ref,
+            expected_pool_generation=2,
+            kind=CommitmentResolutionKind.UNEXECUTED_NO_ORDERS,
+            user_statement="C 未执行且无挂单",
+            reported_unexecuted=True,
+            reported_no_open_orders=True,
+            checked_exchange_state=True,
+        ),
+    )
+    fixture_b = build_fixture(request=build_request(refs_generation=3))
+    _, plan_b_ref, _ = await _adopt_plan(migrated_database, workspace, fixture_b, seed=False)
+    await repository.record_feedback(
+        workspace,
+        _feedback(plan_a_ref, expected_generation=3, exit_quantity=Decimal("0.4")),
+    )
+
+    with pytest.raises(ManualPlanConflictError) as error:
+        await repository.resolve_commitment(
+            workspace,
+            CommitmentResolution(
+                request_id=uuid4(),
+                plan_ref=plan_b_ref,
+                expected_pool_generation=4,
+                kind=CommitmentResolutionKind.UNEXECUTED_NO_ORDERS,
+                user_statement="B 未执行且无挂单",
+                reported_unexecuted=True,
+                reported_no_open_orders=True,
+                checked_exchange_state=True,
+            ),
+        )
+    assert error.value.code == "plan_risk_unreconciled"
+
+
+@pytest.mark.asyncio
+async def test_complete_feedback_does_not_clear_uncoordinated_risk(
+    migrated_database: MigratedDatabase,
+) -> None:
+    workspace = uuid4()
+    repository = _plans(migrated_database)
+    _, plan_a_ref, _ = await _adopt_plan(migrated_database, workspace, build_fixture())
+    await repository.resolve_commitment(
+        workspace,
+        CommitmentResolution(
+            request_id=uuid4(),
+            plan_ref=plan_a_ref,
+            expected_pool_generation=1,
+            kind=CommitmentResolutionKind.UNEXECUTED_NO_ORDERS,
+            user_statement="A 未执行且无挂单",
+            reported_unexecuted=True,
+            reported_no_open_orders=True,
+            checked_exchange_state=True,
+        ),
+    )
+    fixture_b = build_fixture(request=build_request(refs_generation=2))
+    _, plan_b_ref, _ = await _adopt_plan(migrated_database, workspace, fixture_b, seed=False)
+    await repository.record_feedback(
+        workspace,
+        _feedback(plan_a_ref, expected_generation=2, exit_quantity=Decimal("0.4")),
+    )
+    await repository.record_feedback(workspace, _feedback(plan_a_ref, expected_generation=3))
+
+    with pytest.raises(ManualPlanConflictError) as error:
+        await repository.resolve_commitment(
+            workspace,
+            CommitmentResolution(
+                request_id=uuid4(),
+                plan_ref=plan_b_ref,
+                expected_pool_generation=4,
+                kind=CommitmentResolutionKind.UNEXECUTED_NO_ORDERS,
+                user_statement="B 未执行且无挂单",
+                reported_unexecuted=True,
+                reported_no_open_orders=True,
+                checked_exchange_state=True,
+            ),
+        )
+    assert error.value.code == "plan_risk_unreconciled"
+
+
+@pytest.mark.asyncio
+async def test_first_stage_rejects_missing_protective_stop_step(
+    migrated_database: MigratedDatabase,
+) -> None:
+    factory = migrated_database.session_factory
+    workspace = uuid4()
+    fixture = build_fixture()
+    async with factory() as session, session.begin():
+        await seed_planning_rows(session, workspace_id=workspace, fixture=fixture)
+    runs = SqlAlchemyAgentRunRepository(factory)
+    coordinator = _coordinator(migrated_database)
+    _, context = await enqueue_and_claim(runs, coordinator, workspace, fixture)
+    items = tuple(
+        item for item in fixture.checklist.items if item.code != "place_protective_stop_manually"
+    )
+    altered = PlanFixture(
+        request=fixture.request,
+        plan=fixture.plan,
+        checklist=fixture.checklist.model_copy(update={"items": items}),
+        checks=fixture.checks,
+    )
+
+    with pytest.raises(ManualPlanConflictError) as error:
+        await _stage(migrated_database, context, altered)
+    assert error.value.code == "manual_plan_integrity_violation"
+
+
+@pytest.mark.asyncio
+async def test_duplicate_closed_resolution_does_not_advance_generation(
+    migrated_database: MigratedDatabase,
+) -> None:
+    workspace = uuid4()
+    _, plan_a_ref, _ = await _adopt_plan(migrated_database, workspace, build_fixture())
+    repository = _plans(migrated_database)
+    complete = await repository.record_feedback(
+        workspace, _feedback(plan_a_ref, expected_generation=1)
+    )
+    resolution = CommitmentResolution(
+        request_id=uuid4(),
+        plan_ref=plan_a_ref,
+        expected_pool_generation=2,
+        kind=CommitmentResolutionKind.CLOSED_AFTER_EXECUTION,
+        user_statement="A 完整平仓且无挂单",
+        reported_fully_closed=True,
+        reported_no_open_orders=True,
+        checked_exchange_state=True,
+        execution_feedback_id=complete.feedback_id,
+    )
+    await repository.resolve_commitment(workspace, resolution)
+    duplicate = resolution.model_copy(update={"request_id": uuid4(), "expected_pool_generation": 3})
+
+    with pytest.raises(ManualPlanConflictError) as error:
+        await repository.resolve_commitment(workspace, duplicate)
+    assert error.value.code == "plan_commitment_resolved"
+
+
+@pytest.mark.asyncio
+async def test_released_commitment_cannot_reopen_without_risk_hold(
+    migrated_database: MigratedDatabase,
+) -> None:
+    factory = migrated_database.session_factory
+    workspace = uuid4()
+    _, plan_ref, fixture = await _adopt_plan(migrated_database, workspace, build_fixture())
+    repository = _plans(migrated_database)
+    await repository.resolve_commitment(
+        workspace,
+        CommitmentResolution(
+            request_id=uuid4(),
+            plan_ref=plan_ref,
+            expected_pool_generation=1,
+            kind=CommitmentResolutionKind.UNEXECUTED_NO_ORDERS,
+            user_statement="未执行且无挂单",
+            reported_unexecuted=True,
+            reported_no_open_orders=True,
+            checked_exchange_state=True,
+        ),
+    )
+
+    with pytest.raises(DBAPIError):
+        async with factory() as session, session.begin():
+            await session.execute(
+                update(ManualPlanCommitmentRecord)
+                .where(ManualPlanCommitmentRecord.plan_id == fixture.plan.plan_id)
+                .values(
+                    state="unresolved",
+                    resolved_at=None,
+                    resolution_id=None,
+                    resolution_kind=None,
+                    risk_hold=False,
+                )
+            )
+
+
+@pytest.mark.asyncio
+async def test_multiple_risk_holds_carry_one_by_one_without_double_counting(
+    migrated_database: MigratedDatabase,
+) -> None:
+    from tests.trade_planning.planning_fixtures import (
+        cost_defaults,
+        margin_defaults,
+        profile_defaults,
+    )
+
+    workspace = uuid4()
+    repository = _plans(migrated_database)
+    _, plan_a_ref, _ = await _adopt_plan(migrated_database, workspace, build_fixture())
+    await repository.resolve_commitment(
+        workspace,
+        CommitmentResolution(
+            request_id=uuid4(),
+            plan_ref=plan_a_ref,
+            expected_pool_generation=1,
+            kind=CommitmentResolutionKind.UNEXECUTED_NO_ORDERS,
+            user_statement="A 未执行且无挂单",
+            reported_unexecuted=True,
+            reported_no_open_orders=True,
+            checked_exchange_state=True,
+        ),
+    )
+    fixture_b = build_fixture(request=build_request(refs_generation=2))
+    _, plan_b_ref, _ = await _adopt_plan(migrated_database, workspace, fixture_b, seed=False)
+    await repository.resolve_commitment(
+        workspace,
+        CommitmentResolution(
+            request_id=uuid4(),
+            plan_ref=plan_b_ref,
+            expected_pool_generation=2,
+            kind=CommitmentResolutionKind.UNEXECUTED_NO_ORDERS,
+            user_statement="B 未执行且无挂单",
+            reported_unexecuted=True,
+            reported_no_open_orders=True,
+            checked_exchange_state=True,
+        ),
+    )
+    fixture_c = build_fixture(request=build_request(refs_generation=3))
+    await _adopt_plan(migrated_database, workspace, fixture_c, seed=False)
+    await repository.record_feedback(
+        workspace,
+        _feedback(plan_a_ref, expected_generation=3, exit_quantity=Decimal("0.4")),
+    )
+    await repository.record_feedback(
+        workspace,
+        _feedback(plan_b_ref, expected_generation=4, exit_quantity=Decimal("0.4")),
+    )
+
+    payload = profile_defaults()
+    payload.update(
+        {
+            "existing_position_notional": "200",
+            "existing_position_margin": "100",
+            "existing_position_risk": "5",
+        }
+    )
+    payload["costs"] = cost_defaults()
+    payload["margin_evidence"] = margin_defaults()
+    profile = await PlanningInputService(
+        SqlAlchemyPlanningInputRepository(
+            migrated_database.session_factory,
+            clock=lambda: NOW,
+        ),
+        clock=lambda: NOW,
+    ).create_profile(
+        workspace,
+        PlanningProfileDraft.model_validate(payload),
+        request_id=uuid4(),
+        expected_generation=5,
+    )
+    await repository.resolve_commitment(
+        workspace,
+        CommitmentResolution(
+            request_id=uuid4(),
+            plan_ref=plan_a_ref,
+            expected_pool_generation=6,
+            kind=CommitmentResolutionKind.CARRIED_BY_DECLARED_EXPOSURE,
+            user_statement="200 名义占用承接 A",
+            new_profile_ref=profile.ref,
+        ),
+    )
+
+    with pytest.raises(ManualPlanConflictError) as error:
+        await repository.resolve_commitment(
+            workspace,
+            CommitmentResolution(
+                request_id=uuid4(),
+                plan_ref=plan_b_ref,
+                expected_pool_generation=7,
+                kind=CommitmentResolutionKind.CARRIED_BY_DECLARED_EXPOSURE,
+                user_statement="同一 200 名义占用不能再次承接 B",
+                new_profile_ref=profile.ref,
+            ),
+        )
+    assert error.value.code == "plan_carryover_incomplete"

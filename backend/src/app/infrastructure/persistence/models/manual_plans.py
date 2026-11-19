@@ -232,6 +232,7 @@ class ManualPlanCommitmentRecord(Base):
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     resolution_id: Mapped[UUID | None] = mapped_column(PostgreSQLUUID(as_uuid=True))
     resolution_kind: Mapped[str | None] = mapped_column(String(32))
+    risk_hold: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
 
 
 # 用户报告的执行反馈；source_type 固定 user_reported，net_profit 为空表示未知/不完整。
