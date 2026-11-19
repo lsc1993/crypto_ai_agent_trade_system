@@ -1068,7 +1068,7 @@ T07 提交边界未变：未修改 worker/审计协调器；活动时间在返�
 
 ### T13 首轮正式审查修复
 
-首轮报告 `T13-review-result.md` 对 `e7092f2` 判定 `changes_requested`，包含 F1–F11 与占用契约缺口。修复提交 `a4f04d4`（`e7092f2..a4f04d4`，13 个后端文件，+1427/-118）：
+首轮报告 `T13-review-result.md` 对 `e7092f2` 判定 `changes_requested`，包含 F1–F11 与占用契约缺口。修复提交 `a4f04d4`（`e7092f2..a4f04d4`，13 个后端文件，+1426/-117）：
 
 - F1：AP-01 冻结的 `material_refs` 必须精确包含提案 plan_ref；同语义新版本不再可替换已批准版本。
 - F2：coordinator 在采纳前预检终态审计前缀；缺失时先 failed，不写采纳/占用/应用事件；审计异常回滚。
