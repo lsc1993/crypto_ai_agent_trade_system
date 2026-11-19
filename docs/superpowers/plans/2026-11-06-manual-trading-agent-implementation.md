@@ -348,7 +348,7 @@
   assert approved_with_failed_check.readiness == "blocked"
   assert incomplete_closed_trade.net_profit is None
   ```
-  实际新增 50 项 T13 测试（readiness 13、feedback 9、service 8、SQL 占用/反馈/采纳 18、SQL 重验 2），包含 `test_midnight_requires_new_daily_risk_declaration` 与同池并发采纳只一个 active/unresolved；SQL 使用 T12 合成夹具和真实 PostgreSQL。
+  实际新增 50 项 T13 测试（readiness 12、feedback 9、service 8、SQL 占用/反馈/采纳 19、SQL 重验 2），包含 `test_midnight_requires_new_daily_risk_declaration` 与同池并发采纳只一个 active/unresolved；SQL 使用 T12 合成夹具和真实 PostgreSQL。
 - [x] **Step 2：运行 `uv run --locked --no-sync pytest tests/trade_planning/test_readiness.py tests/trade_planning/test_feedback.py tests/persistence/test_manual_plan_commitments.py tests/persistence/test_manual_plan_revalidation.py -q`，确认红。**
   首次运行 19 failed / 9 passed（缺契约类型、计划服务、readiness/反馈和 SQL 实现），退出码 1；未通过跳过或 Mock 取得绿色。Service 测试另以 `test_planning_service.py` 覆盖精确输入/重验/模型投影。
 - [x] **Step 3：实现 C7 提案与本地模型投影，T07 coordinator 内原子应用采纳、池锁/代次、占用和事件。** 采用有效期与核验有效期分离，重验只追加记录；旧终态不重开。修改重大参数/资料按新版本审阅；未实质改变的有效授权可用于重验，不靠刷新延长计划。未知执行不自动释放，已实施旧计划不能当新入场复用。
