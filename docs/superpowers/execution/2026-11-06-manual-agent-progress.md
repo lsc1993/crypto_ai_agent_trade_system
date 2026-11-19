@@ -2,7 +2,7 @@
 
 - 记录日期：2026-11-19
 - 文档基线：需求 v2.0、架构 v2.0、实施计划 v1.1、实施契约 v1.1、跨模型交接 v1.1、开发模型提示词 v1.0。
-- 状态口径：`implemented` 表示代码、文档和自测已落地；`verified` 表示本轮必需验证完成；`approved` 只能记录用户传回的原审查助手正式结论。T00–T05 的 `verified` 与 `approved` 已按用户传回的正式审查结论记录；T06 已完成实现、F1 修复、聚焦/SQL/阶段/静态检查和后端 full，自测为 `verified`；用户于 2026-11-12 传回原审查助手正式通过结论（`reviewed_tip=dea9848`），当前为 `approved`。T07 首轮正式审查 R1/P1 不通过（worker 取消后执行器未停止）；R1 修复后原审查助手于 2026-11-12 复审通过（`reviewed_tip=ec3e8e5`），当前为 `verified`/`approved`。T08 已实现冻结证据、动态上下文、内部 manifest 持久化与公开行情证据适配器；首轮正式审查 `changes_requested`（R1–R4），修复后聚焦 55、D3 阶段 422、后端 full 1300 passed，自测为 `verified`；2026-11-16 用户传回原审查助手复审通过，当前为 `approved`（`reviewed_tip=08532dc`）。T09 已实现 C6 工具契约、不可变目录、逐次网关与六个只读研究工具；首轮正式审查提出 1 P1 + 4 P2，修复 tip `063e8a3` 后开发聚焦 108、交互式 87、阶段 307、quick 后端 1127 passed；审查阶段独立 PostgreSQL 验证 C5/片段/恢复 33、SQL 网关 14、后端 full 1366 passed。2026-11-17 用户传回原审查助手正式通过结论（`reviewed_tip=063e8a3`），当前为 `verified`/`approved`。T10 首轮 `690d726` 判定 `changes_requested`；R1/R2 修复到 `b5509ac` 后用户于同日传回复审通过结论（`reviewed_tip=b5509ac`），当前为 `verified`/`approved`。T11 已实现模块级原生 Tool Calling、C5 预算包装、T09 工具观察回路、准备态人工等待与 `AnalysisArtifactStager` 协议；首轮 `changes_requested` 3 项及二次复审 R1/R2 剩余问题均已修复，原审查助手于 2026-11-17 复审通过（`reviewed_tip=7c1f336`、`reviewed_tree=dacff63`），当前为 `verified`/`approved`；不自动进入 T12。T12 已由原审查助手复审通过（`reviewed_tip=9a55aad`、`reviewed_tree=ddb94ce`）并合并到 `main`。T13 首轮正式审查对 `e7092f2` 判定 `changes_requested`（F1–F11 及占用契约缺口）；第三次复审又对 `b3104ca` 判定 S1–S3 `changes_requested`；修复 tip `0decefe` 保留 A 的未协调风险直到明确闭环、首版即校验清单与计划价格/步骤一致、市价 blocked 版本绑定本次报价证据。自测 `verified`，当前 `review_status=awaiting_review`（`implementation tip=0decefe`）；未取得正式审查结论前不进入 T14。
+- 状态口径：`implemented` 表示代码、文档和自测已落地；`verified` 表示本轮必需验证完成；`approved` 只能记录用户传回的原审查助手正式结论。T00–T05 的 `verified` 与 `approved` 已按用户传回的正式审查结论记录；T06 已完成实现、F1 修复、聚焦/SQL/阶段/静态检查和后端 full，自测为 `verified`；用户于 2026-11-12 传回原审查助手正式通过结论（`reviewed_tip=dea9848`），当前为 `approved`。T07 首轮正式审查 R1/P1 不通过（worker 取消后执行器未停止）；R1 修复后原审查助手于 2026-11-12 复审通过（`reviewed_tip=ec3e8e5`），当前为 `verified`/`approved`。T08 已实现冻结证据、动态上下文、内部 manifest 持久化与公开行情证据适配器；首轮正式审查 `changes_requested`（R1–R4），修复后聚焦 55、D3 阶段 422、后端 full 1300 passed，自测为 `verified`；2026-11-16 用户传回原审查助手复审通过，当前为 `approved`（`reviewed_tip=08532dc`）。T09 已实现 C6 工具契约、不可变目录、逐次网关与六个只读研究工具；首轮正式审查提出 1 P1 + 4 P2，修复 tip `063e8a3` 后开发聚焦 108、交互式 87、阶段 307、quick 后端 1127 passed；审查阶段独立 PostgreSQL 验证 C5/片段/恢复 33、SQL 网关 14、后端 full 1366 passed。2026-11-17 用户传回原审查助手正式通过结论（`reviewed_tip=063e8a3`），当前为 `verified`/`approved`。T10 首轮 `690d726` 判定 `changes_requested`；R1/R2 修复到 `b5509ac` 后用户于同日传回复审通过结论（`reviewed_tip=b5509ac`），当前为 `verified`/`approved`。T11 已实现模块级原生 Tool Calling、C5 预算包装、T09 工具观察回路、准备态人工等待与 `AnalysisArtifactStager` 协议；首轮 `changes_requested` 3 项及二次复审 R1/R2 剩余问题均已修复，原审查助手于 2026-11-17 复审通过（`reviewed_tip=7c1f336`、`reviewed_tree=dacff63`），当前为 `verified`/`approved`；不自动进入 T12。T12 已由原审查助手复审通过（`reviewed_tip=9a55aad`、`reviewed_tree=ddb94ce`）并合并到 `main`。T13 首轮正式审查对 `e7092f2` 判定 `changes_requested`（F1–F11 及占用契约缺口）；第四次复审又对 `0decefe` 判定 U1–U5 `changes_requested`；修复 tip `5f0a36a` 增加全池 risk_hold、正式协调前不因补反馈清除、按 profile 承接额度累计、首版步骤/异常分支校验、重复依据不推进代次。自测 `verified`，当前 `review_status=awaiting_review`（`implementation tip=5f0a36a`）；未取得正式审查结论前不进入 T14。
 - 审查口径：`review_status` 由开发执行者维护；`approved` 只能由用户传回原审查助手的正式结论，不能自行填写。T07/T08 已批准；T09 首轮审查的 1 P1 + 4 P2 已修复，用户于 2026-11-17 传回正式通过结论（`reviewed_tip=063e8a3`），当前为 `approved`。T10 首轮正式审查对象 `690d726` 结论为 `changes_requested`（R1/P1 参数化 Content-Type 绕过上限、R2/P2 非 ASCII 鉴权头 500）；R1/R2 修复到 `b5509ac` 后，用户于 2026-11-17 传回原审查助手正式通过结论（`reviewed_tip=b5509ac`），当前 `verified`/`approved`。T11 的 `review_status` 为 `approved`（2026-11-17 用户传回原审查助手正式通过结论；`reviewed_tip=7c1f336`、`reviewed_tree=dacff63`）；开发自测不替代正式审查。
 
 ## 当前/历史工作区（T11；T13 见下方 T13 节）
@@ -1050,11 +1050,12 @@ T07 提交边界未变：未修改 worker/审计协调器；活动时间在返�
 | 首轮 implementation tip | `e7092f218d5b65dd76fddcafc2c1aa249d8265df`（首轮审查 `changes_requested`） |
 | 首轮修复 tip | `a4f04d4b3fa7f575c5c54c744fcf312cd14b39fb`（第二次复审 `changes_requested`） |
 | 第二次修复 tip | `b3104ca55eb3d504dc5669754a4cdcf5799d177a`（第三次复审 `changes_requested`） |
-| 本轮修复 implementation tip | `0decefe83f502f5a4b899cf4fff1038de81ee5d9`（`fix: retain T13 risk holds and bind blocked evidence`） |
+| 第三次修复 tip | `0decefe83f502f5a4b899cf4fff1038de81ee5d9`（第四次复审 `changes_requested`） |
+| 本轮修复 implementation tip | `5f0a36aaae47a390f1306266ff257ef5c35a59e3`（`fix: harden T13 risk holds and checklist steps`） |
 | 改动 | 18 个文件，+5890/-7：C7 计划/状态/投影类型，规划服务、readiness、反馈/占用契约，不可变计划 SQL 仓储，coordinator AP-01 原子采纳，`0028_manual_plans`，T12 夹具的规则时刻覆盖，50 项 T13 测试 |
 | 公共接口 | `ManualPlanningService.build/revalidate`；`derive_readiness`；`FeedbackService.record/list`；`CommitmentService.resolve`；`ManualPlanRepository.stage/read/read_version`；`apply_plan_adoption`；`PlanReadiness`/`ManualTradePlan`/`PlanningResult`/`ManualPlanView`/`PlanAdoption`/`PlanCommitment`/`ExecutionFeedback`/`CommitmentResolution` |
 | 依赖/迁移 | 无新增依赖；新增 `0028_manual_plans`（计划/版本/检查/采纳/占用/反馈/处理表、部分唯一索引、不可变与单向占用触发器）；迁移 head `0028_manual_plans`；未迁移业务库 |
-| 验证 | 本轮 T13 聚焦 76 passed（单元 31、SQL 45）；阶段 327 passed；独立 PostgreSQL 后端 full 1589 passed / 0 failed / 0 skipped；Ruff/格式/Pyright/架构门禁/迁移链通过 |
+| 验证 | 本轮 T13 聚焦 82 passed（单元 31、SQL 51）；阶段 333 passed；独立 PostgreSQL 后端 full 1595 passed / 0 failed / 0 skipped（timeout 1800）；Ruff/格式/Pyright/架构门禁/迁移链通过 |
 | 证据 | `.tmp/quality/t13-review-full-backend.json`、`.tmp/pytest/t13-review-unit`、`.tmp/pytest/t13-review-sql`、`.tmp/pytest/t13-review-stage`；审查请求 `docs/superpowers/reviews/manual-agent/T13-review-request.md` |
 | 未验证 | HTTP/SSE、浏览器 e2e、前端、生产 lifespan/worker/MCP 装配、真实模型语义质量、现行公开规则持续可用性、真实用户资料、业务库迁移、实盘成交或收益 |
 | 遗留 | 等待用户转交原审查助手正式审查；审查通过且必需验证完成后才放行 T14 |
@@ -1110,15 +1111,27 @@ T07 提交边界未变：未修改 worker/审计协调器；活动时间在返�
 
 本轮验证：T13 聚焦 76 passed（单元 31、SQL 45）、阶段 327、独立 PostgreSQL full 1589 passed；静态/门禁通过。
 
+### T13 第四次复审 U1–U5 修复
+
+第四次复审报告 `T13-rereview-0decefe.md` 对 `0decefe` 判定 `changes_requested`。修复提交 `5f0a36a`（`0decefe..5f0a36a`，5 个后端文件，+432/-54）：
+
+- U1：占用增加持久 `risk_hold`；B 的 unexecuted 处理查询全池所有风险标记，不再取任意单行。
+- U2：完整反馈不会清除风险；只有正式 closed/carried 协调才清 risk_hold。
+- U3：carried 可按同一 profile 逐一承接，累计已承接计划名义额，拒绝重复使用同一承接额度。
+- U4：首版即核对固定操作步骤、核对属性、required 和异常分支。
+- U5：相同 closed/carried 依据不能再用新请求键推进代次；DB 同状态/重开触发器要求 risk_hold。
+
+本轮验证：T13 聚焦 82 passed、阶段 333、独立 PostgreSQL full 1595 passed（`--timeout 1800`；默认 900 秒曾 timeout）。
+
 ### T13 测试证据
 
 | 检查 | 目录 | 命令 | 结果 |
 | --- | --- | --- | --- |
 | 预期红 | `D:/project_git/t13/backend` | `uv run --locked --no-sync pytest tests/trade_planning/test_readiness.py tests/trade_planning/test_feedback.py tests/trade_planning/test_planning_service.py -q --basetemp=../.tmp/pytest/t13-red-1` | 19 failed / 9 passed，退出 1（缺实现） |
 | T13 单元 | `D:/project_git/t13/backend` | `uv run --locked --no-sync pytest tests/trade_planning/test_readiness.py tests/trade_planning/test_feedback.py tests/trade_planning/test_planning_service.py -q --basetemp=../.tmp/pytest/t13-r2-focused` | 31 passed，退出 0 |
-| T13 SQL | `D:/project_git/t13/backend` | `TEST_DATABASE_URL` 进程注入；`uv run --locked --no-sync pytest tests/persistence/test_manual_plan_commitments.py tests/persistence/test_manual_plan_revalidation.py tests/persistence/test_manual_plan_review_fixes.py -q --basetemp=../.tmp/pytest/t13-s123` | 45 passed，退出 0 |
-| 阶段（T01/T03/T06/T07/迁移/安全） | `D:/project_git/t13/backend` | `TEST_DATABASE_URL` 进程注入；`uv run --locked --no-sync pytest tests/trade_planning tests/research/strategies tests/persistence/test_strategy_catalog.py tests/persistence/test_planning_inputs.py tests/persistence/test_agent_segments.py tests/persistence/test_agent_interactions.py tests/persistence/test_agent_segment_recovery.py tests/persistence/test_manual_plan_commitments.py tests/persistence/test_manual_plan_revalidation.py tests/persistence/test_manual_plan_review_fixes.py tests/persistence/test_migrations.py tests/security -q --basetemp=../.tmp/pytest/t13-s123-stage` | 327 passed，退出 0 |
-| 独立 PostgreSQL full | `D:/project_git/t13` | `TEST_DATABASE_URL` 进程注入；`uv run --project backend --locked --no-sync python scripts/verify.py full --component backend --report .tmp/quality/t13-r3-full-backend.json` | `verification=passed`；1589 collected / 1589 passed / 0 failed / 0 skipped / 0 collection errors；退出 0 |
+| T13 SQL | `D:/project_git/t13/backend` | `TEST_DATABASE_URL` 进程注入；`uv run --locked --no-sync pytest tests/persistence/test_manual_plan_commitments.py tests/persistence/test_manual_plan_revalidation.py tests/persistence/test_manual_plan_review_fixes.py -q --basetemp=../.tmp/pytest/t13-u-focused` | 51 passed，退出 0 |
+| 阶段（T01/T03/T06/T07/迁移/安全） | `D:/project_git/t13/backend` | `TEST_DATABASE_URL` 进程注入；`uv run --locked --no-sync pytest tests/trade_planning tests/research/strategies tests/persistence/test_strategy_catalog.py tests/persistence/test_planning_inputs.py tests/persistence/test_agent_segments.py tests/persistence/test_agent_interactions.py tests/persistence/test_agent_segment_recovery.py tests/persistence/test_manual_plan_commitments.py tests/persistence/test_manual_plan_revalidation.py tests/persistence/test_manual_plan_review_fixes.py tests/persistence/test_migrations.py tests/security -q --basetemp=../.tmp/pytest/t13-u-stage` | 333 passed，退出 0 |
+| 独立 PostgreSQL full | `D:/project_git/t13` | `TEST_DATABASE_URL` 进程注入；`uv run --project backend --locked --no-sync python scripts/verify.py full --component backend --timeout 1800 --report .tmp/quality/t13-u-full-backend-2.json` | `verification=passed`；1595 collected / 1595 passed / 0 failed / 0 skipped / 0 collection errors；退出 0 |
 | 静态/门禁 | `D:/project_git/t13/backend` | `ruff check .`；`ruff format --check .`；`pyright`；`python -m scripts.check_architecture`；`alembic heads` | 全通过；Pyright 0 errors；architecture `status=passed`、`files_scanned=98`、`findings=[]`；head `0028_manual_plans` |
 
 ### T13 环境与审查请求
@@ -1127,7 +1140,7 @@ T07 提交边界未变：未修改 worker/审计协调器；活动时间在返�
 - 使用独立 `.venv`（`uv sync --locked`）；专用 PostgreSQL 17 临时容器 `t13-test-postgres`，本机回环端口、固定测试库 `crypto_research_test` / 受限角色 `crypto_research_test_runner`，通过项目 `scripts.check_test_database` 只读身份预检；`TEST_DATABASE_URL` 只在测试进程注入，未指向业务库；验证后回收容器。
 - 未修改 `.env`、凭证或业务配置；未调用真实模型、真实 MCP、私有账户或交易执行；所有财务/规则/费率均为合成资料。
 - 本轮未执行前端 lint/typecheck/Vitest/build、浏览器 e2e、HTTP/SSE 或生产 lifespan；原因是 T13 只交付后端规划/采纳/占用模块，未接入 T14 API/前端/装配。
-- 审查请求：首轮 `T13-review-request.md`；报告 `T13-review-result.md`；第一次复审 `T13-rereview-request.md`/`T13-rereview-a4f04d4.md`；第二次 `T13-rereview-request-b3104ca.md`/`T13-rereview-b3104ca.md`；第三次 `T13-rereview-request-0decefe.md`。当前 `review_status=awaiting_review`，不得自行标记正式审查通过或进入 T14。
+- 审查请求：首轮 `T13-review-request.md`；报告 `T13-review-result.md`；第一次复审 `T13-rereview-request.md`/`T13-rereview-a4f04d4.md`；第二次 `T13-rereview-request-b3104ca.md`/`T13-rereview-b3104ca.md`；第三次 `T13-rereview-request-0decefe.md`/`T13-rereview-0decefe.md`；第四次 `T13-rereview-request-5f0a36a.md`。当前 `review_status=awaiting_review`，不得自行标记正式审查通过或进入 T14。
 
 ## 后续接续规则
 
