@@ -1,8 +1,9 @@
-# 定义 T12 确定性手动交易规划的纯契约：规划请求、报价、数量结果、逐项检查和
-# 人工实施清单。所有类型都是不可变 Pydantic 模型，输入是已完成解析的 C3 资料、
-# T01 价格候选和公开规则；不查询数据库、不调用模型、不生成 TradeIntent 或订单。
-# 财务值只进入受限规划域；检查与清单只保存来源引用、状态和指纹，不把账户或凭证
-# 写入日志。数量、费用、保证金使用 Decimal，时间统一为 UTC。
+# 定义 T12/T13 确定性手动交易规划的纯契约：规划请求、报价、数量结果、逐项检查、
+# 人工实施清单、不可变计划、可实施状态、采纳/占用投影与模型安全投影。所有类型都是
+# 不可变 Pydantic 模型，输入是已完成解析的 C3 资料、T01 价格候选和公开规则；
+# 不查询数据库、不调用模型、不生成 TradeIntent 或订单。
+# 财务值只进入受限规划域；检查、计划引用和模型投影只保存状态、来源和指纹，
+# 不把账户或凭证写入日志。数量、费用、保证金使用 Decimal，时间统一为 UTC。
 from __future__ import annotations
 
 import re
@@ -10,6 +11,7 @@ from datetime import datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, localcontext
 from enum import StrEnum
 from typing import Literal, Self, cast
+from uuid import UUID
 
 from pydantic import Field, JsonValue, field_validator, model_validator
 
@@ -20,6 +22,7 @@ from app.shared.agent_types import (
     ArtifactRef,
     DecimalText,
     JsonObject,
+    ProductKey,
     UtcDateTime,
     VersionRef,
     is_sha256,
@@ -136,6 +139,26 @@ class ChecklistVerification(StrEnum):
     PROGRAM_VERIFIED = "program_verified"
     USER_DECLARED = "user_declared"
     MANUAL_CONFIRMATION_REQUIRED = "manual_confirmation_required"
+
+
+# 计划可实施状态；由 readiness 纯函数按服务器时刻、代次、采纳与占用派生，
+# 不是数据库中的永久 true 字段，也不能由模型输出直接设置。
+class PlanReadiness(StrEnum):
+    DRAFT = "draft"
+    NEEDS_INPUTS = "needs_inputs"
+    BLOCKED = "blocked"
+    READY_FOR_REVIEW = "ready_for_review"
+    READY_FOR_MANUAL_EXECUTION = "ready_for_manual_execution"
+    NEEDS_REVALIDATION = "needs_revalidation"
+    EXPIRED = "expired"
+
+
+# 占用状态：active/unresolved 占用同一资金池唯一槽；resolved/released 是不可重开的终态。
+class PlanCommitmentState(StrEnum):
+    ACTIVE = "active"
+    UNRESOLVED = "unresolved"
+    RESOLVED_TO_DECLARATION = "resolved_to_declaration"
+    RELEASED_UNEXECUTED = "released_unexecuted"
 
 
 # 检查名称是 T13/T14 消费的公共集合；新增/删除必须同步 risk_checks、清单完整性和
@@ -548,6 +571,373 @@ class ManualChecklist(AgentModel):
         return self
 
 
+# 计划语义指纹：只绑定候选、策略、精确资料版本、操作和市价最大不利价，不绑定报价
+# 观测/失效时刻。限价计划重验可以换新报价而不改变已审计划；市价上界属于语义材料。
+def plan_material_sha256(
+    *,
+    candidate: PriceCandidate,
+    strategy_ref: VersionRef,
+    refs: PlanningRefs,
+    order_operation: OrderOperation,
+    max_adverse_price: Decimal | None,
+    calculation_version: str = "manual_sizing_v1",
+) -> str:
+    payload: JsonObject = {
+        "candidate": cast(JsonValue, candidate.model_dump(mode="json", by_alias=False)),
+        "strategyRef": cast(JsonValue, strategy_ref.model_dump(mode="json", by_alias=False)),
+        "refs": cast(JsonValue, refs.model_dump(mode="json", by_alias=False)),
+        "orderOperation": order_operation.value,
+        "maxAdversePrice": (
+            None if max_adverse_price is None else serialize_decimal_text(max_adverse_price)
+        ),
+        "calculationVersion": calculation_version,
+    }
+    return sha256_json(payload)
+
+
+# 不可变手动计划：保存已计算的完整财务/价格/风险字段，供所属工作台受限读取。
+# 模型只接收 ModelPlanProjection，不接收本类型的数量、金额、保证金或风险值。
+class ManualTradePlan(AgentModel):
+    plan_id: UUID
+    pool_id: UUID
+    pool_generation: int = Field(ge=0)
+    product: ProductKey
+    strategy_ref: VersionRef
+    candidate: PriceCandidate
+    refs: PlanningRefs
+    material_hash: str
+    order_operation: OrderOperation
+    order_type: str = Field(pattern=r"^[A-Z][A-Z_]{1,31}$")
+    time_in_force: str | None = Field(default=None, pattern=r"^[A-Z][A-Z_]{1,15}$")
+    quantity_unit: QuantityUnit
+    quantity: DecimalText
+    notional: DecimalText
+    initial_margin: DecimalText
+    stop_path_loss: DecimalText
+    target_net_reward: DecimalText
+    net_reward_risk_ratio: DecimalText | None
+    entry_price: DecimalText | None
+    stop_price: DecimalText | None
+    target_price: DecimalText | None
+    entry_lower: DecimalText
+    trigger: DecimalText
+    entry_upper: DecimalText
+    stop_exit_quantity: DecimalText
+    target_exit_quantity: DecimalText
+    quantity_step: DecimalText
+    price_tick: DecimalText
+    max_adverse_price: DecimalText | None = None
+    calculation_version: Literal["manual_sizing_v1"] = "manual_sizing_v1"
+    evaluated_at: UtcDateTime
+    expires_at: UtcDateTime
+
+    @field_validator("material_hash")
+    @classmethod
+    def validate_material_hash(cls, value: str) -> str:
+        if not is_sha256(value):
+            raise ValueError("计划材料指纹必须是 64 位小写十六进制")
+        return value
+
+    @field_validator("evaluated_at", "expires_at")
+    @classmethod
+    def validate_times(cls, value: datetime) -> datetime:
+        return require_utc(value)
+
+    @model_validator(mode="after")
+    def validate_plan(self) -> Self:
+        if self.refs.pool_id != self.pool_id:
+            raise ValueError("计划资金池与引用不一致")
+        if self.refs.pool_generation != self.pool_generation:
+            raise ValueError("计划代次与引用不一致")
+        if self.candidate.strategy_ref != self.strategy_ref:
+            raise ValueError("计划候选与策略版本不一致")
+        if self.order_operation is OrderOperation.MARKET:
+            if self.max_adverse_price is None:
+                raise ValueError("市价计划必须携带最大不利成交价")
+        elif self.max_adverse_price is not None:
+            raise ValueError("限价计划不能携带市价最大不利成交价")
+        if self.material_hash != self.compute_material_hash():
+            raise ValueError("计划材料指纹与内容不一致")
+        for name in (
+            "quantity",
+            "notional",
+            "initial_margin",
+            "stop_path_loss",
+            "target_net_reward",
+            "stop_exit_quantity",
+            "target_exit_quantity",
+            "quantity_step",
+            "price_tick",
+            "entry_lower",
+            "trigger",
+            "entry_upper",
+        ):
+            if cast(Decimal, getattr(self, name)) < 0:
+                raise ValueError(f"计划字段 {name} 不能为负")
+        return self
+
+    # 重新计算语义指纹；数据库读取、重验和协调器采纳都用它核对计划未被拼接。
+    def compute_material_hash(self) -> str:
+        return plan_material_sha256(
+            candidate=self.candidate,
+            strategy_ref=self.strategy_ref,
+            refs=self.refs,
+            order_operation=self.order_operation,
+            max_adverse_price=self.max_adverse_price,
+            calculation_version=self.calculation_version,
+        )
+
+    # 由 T12 纯计算结果构造计划；拒绝材料不一致的数量或清单，避免拼接不同请求。
+    @classmethod
+    def build(
+        cls,
+        *,
+        plan_id: UUID,
+        request: PlanningRequest,
+        size: SizingResult,
+        checklist: ManualChecklist,
+        evaluated_at: datetime,
+    ) -> ManualTradePlan:
+        material_hash = request.material_sha256()
+        if size.material_hash != material_hash:
+            raise PlanningCalculationError(
+                "数量结果不属于当前规划材料",
+                code=PlanningReason.SIZING_MATERIAL_MISMATCH.value,
+            )
+        if checklist.material_hash != material_hash:
+            raise PlanningCalculationError(
+                "人工清单不属于当前规划材料",
+                code=PlanningReason.SIZING_MATERIAL_MISMATCH.value,
+            )
+        if checklist.expires_at != size.expires_at:
+            raise PlanningCalculationError(
+                "人工清单有效期与数量结果不一致",
+                code=PlanningReason.CALCULATION_FAILED.value,
+            )
+        for name in (
+            "quantity",
+            "notional",
+            "initial_margin",
+            "stop_path_loss",
+            "target_net_reward",
+        ):
+            if getattr(checklist, name) != getattr(size, name):
+                raise PlanningCalculationError(
+                    f"人工清单字段 {name} 与数量结果不一致",
+                    code=PlanningReason.CALCULATION_FAILED.value,
+                )
+        max_adverse = (
+            request.quote.max_adverse_price
+            if request.order_operation is OrderOperation.MARKET
+            else None
+        )
+        candidate = request.candidate
+        return cls(
+            plan_id=plan_id,
+            pool_id=request.refs.pool_id,
+            pool_generation=request.refs.pool_generation,
+            product=request.profile.product,
+            strategy_ref=request.strategy_ref,
+            candidate=candidate,
+            refs=request.refs,
+            material_hash=plan_material_sha256(
+                candidate=candidate,
+                strategy_ref=request.strategy_ref,
+                refs=request.refs,
+                order_operation=request.order_operation,
+                max_adverse_price=max_adverse,
+                calculation_version=size.calculation_version,
+            ),
+            order_operation=request.order_operation,
+            order_type=checklist.order_type,
+            time_in_force=checklist.time_in_force,
+            quantity_unit=checklist.quantity_unit,
+            quantity=size.quantity,
+            notional=size.notional,
+            initial_margin=size.initial_margin,
+            stop_path_loss=size.stop_path_loss,
+            target_net_reward=size.target_net_reward,
+            net_reward_risk_ratio=size.net_reward_risk_ratio,
+            entry_price=size.entry_price,
+            stop_price=size.stop_price,
+            target_price=size.target_price,
+            entry_lower=(
+                size.entry_lower if size.entry_lower is not None else candidate.entry_lower
+            ),
+            trigger=size.trigger if size.trigger is not None else candidate.trigger,
+            entry_upper=(
+                size.entry_upper if size.entry_upper is not None else candidate.entry_upper
+            ),
+            stop_exit_quantity=size.stop_exit_quantity,
+            target_exit_quantity=size.target_exit_quantity,
+            quantity_step=size.quantity_step,
+            price_tick=size.price_tick,
+            max_adverse_price=max_adverse,
+            calculation_version=size.calculation_version,
+            evaluated_at=evaluated_at,
+            expires_at=size.expires_at,
+        )
+
+
+# 采纳记录绑定计划版本、审核材料、资金池代次和交互；不可变，重验不重新采纳。
+class PlanAdoption(AgentModel):
+    plan_id: UUID
+    plan_ref: ArtifactRef
+    material_hash: str
+    pool_id: UUID
+    pool_generation: int = Field(ge=0)
+    interaction_id: UUID
+    run_id: UUID
+    revision: int = Field(ge=1)
+    adopted_at: UtcDateTime
+
+    @field_validator("material_hash")
+    @classmethod
+    def validate_material_hash(cls, value: str) -> str:
+        if not is_sha256(value):
+            raise ValueError("采纳材料指纹必须是 64 位小写十六进制")
+        return value
+
+    @field_validator("adopted_at")
+    @classmethod
+    def validate_time(cls, value: datetime) -> datetime:
+        return require_utc(value)
+
+    @model_validator(mode="after")
+    def validate_adoption(self) -> Self:
+        if self.plan_ref.artifact_id.int == 0:
+            raise ValueError("采纳引用不能使用全零标识")
+        return self
+
+
+# 本地资金池占用记录；不是 TradeIntent 或交易所订单，只用于防止同池重复待实施计划。
+class PlanCommitment(AgentModel):
+    commitment_id: UUID
+    plan_id: UUID
+    plan_ref: ArtifactRef
+    pool_id: UUID
+    pool_generation: int = Field(ge=0)
+    state: PlanCommitmentState
+    basis: str = Field(pattern=r"^[a-z][a-z0-9_]{0,63}$")
+    created_at: UtcDateTime
+    updated_at: UtcDateTime
+    resolved_at: UtcDateTime | None = None
+
+    @field_validator("created_at", "updated_at", "resolved_at")
+    @classmethod
+    def validate_times(cls, value: datetime | None) -> datetime | None:
+        return None if value is None else require_utc(value)
+
+    @model_validator(mode="after")
+    def validate_state(self) -> Self:
+        occupying = self.state in {
+            PlanCommitmentState.ACTIVE,
+            PlanCommitmentState.UNRESOLVED,
+        }
+        if occupying and self.resolved_at is not None:
+            raise ValueError("占用中的承诺不能已有解决时间")
+        if not occupying and self.resolved_at is None:
+            raise ValueError("已解决承诺必须携带解决时间")
+        if self.updated_at < self.created_at:
+            raise ValueError("承诺更新时间不能早于创建时间")
+        return self
+
+
+# 模型安全投影只含引用、检查和状态；不复制数量、金额、保证金、费率或财务输入。
+class ModelCheckProjection(AgentModel):
+    name: str = Field(pattern=_CHECK_NAME_PATTERN)
+    required: bool
+    status: CheckStatus
+    reason_code: str | None = Field(default=None, pattern=_CODE_PATTERN.pattern)
+
+
+class ModelPlanProjection(AgentModel):
+    plan_id: UUID
+    plan_ref: ArtifactRef
+    strategy_ref: VersionRef
+    candidate_id: UUID
+    product: ProductKey
+    direction: StrategyDirection
+    order_operation: OrderOperation
+    readiness: PlanReadiness
+    checks: tuple[ModelCheckProjection, ...]
+    expires_at: UtcDateTime
+
+    @field_validator("expires_at")
+    @classmethod
+    def validate_expiry(cls, value: datetime) -> datetime:
+        return require_utc(value)
+
+    @model_validator(mode="after")
+    def validate_checks(self) -> Self:
+        if tuple(check.name for check in self.checks) != PLANNING_CHECK_NAMES:
+            raise ValueError("模型投影必须携带完整、固定顺序的检查集合")
+        return self
+
+
+# 规划服务返回完整受限计划和模型安全投影；采纳/占用只读投影，不在此生效。
+class PlanningResult(AgentModel):
+    plan: ManualTradePlan
+    plan_ref: ArtifactRef
+    checks: tuple[ValidationCheck, ...]
+    checklist: ManualChecklist
+    readiness: PlanReadiness
+    model_projection: ModelPlanProjection
+    adoption: PlanAdoption | None = None
+    commitment: PlanCommitment | None = None
+    server_now: UtcDateTime
+
+    @field_validator("server_now")
+    @classmethod
+    def validate_server_now(cls, value: datetime) -> datetime:
+        return require_utc(value)
+
+    @model_validator(mode="after")
+    def validate_result(self) -> Self:
+        if self.model_projection.plan_ref != self.plan_ref:
+            raise ValueError("模型投影引用与计划不一致")
+        if self.model_projection.plan_id != self.plan.plan_id:
+            raise ValueError("模型投影计划标识与计划不一致")
+        if self.model_projection.readiness is not self.readiness:
+            raise ValueError("模型投影状态与规划结果不一致")
+        if self.checklist.checks != self.checks:
+            raise ValueError("规划结果清单与逐项检查不一致")
+        if self.adoption is not None and self.adoption.plan_id != self.plan.plan_id:
+            raise ValueError("采纳记录与计划不一致")
+        if self.commitment is not None and self.commitment.plan_id != self.plan.plan_id:
+            raise ValueError("占用记录与计划不一致")
+        return self
+
+
+# 授权完整计划视图：只经所属工作台受控读取返回，带服务器时刻与派生状态。
+# 不包含私有账户、交易所凭证、可提交订单或自动执行入口。
+class ManualPlanView(AgentModel):
+    plan: ManualTradePlan
+    plan_ref: ArtifactRef
+    checklist: ManualChecklist
+    checks: tuple[ValidationCheck, ...]
+    adoption: PlanAdoption | None
+    commitment: PlanCommitment | None
+    readiness: PlanReadiness
+    server_now: UtcDateTime
+    pool_generation: int = Field(ge=0)
+    checked_at: UtcDateTime | None
+    expires_at: UtcDateTime
+
+    @field_validator("server_now", "checked_at", "expires_at")
+    @classmethod
+    def validate_times(cls, value: datetime | None) -> datetime | None:
+        return None if value is None else require_utc(value)
+
+    @model_validator(mode="after")
+    def validate_view(self) -> Self:
+        if self.checklist.checks != self.checks:
+            raise ValueError("计划视图清单与逐项检查不一致")
+        if self.expires_at != self.plan.expires_at:
+            raise ValueError("计划视图有效期与计划不一致")
+        return self
+
+
 __all__ = [
     "CALCULATION_PRECISION",
     "PLANNING_CHECK_NAMES",
@@ -557,6 +947,15 @@ __all__ = [
     "CheckStatus",
     "ChecklistVerification",
     "ManualChecklist",
+    "ManualPlanView",
+    "ManualTradePlan",
+    "ModelCheckProjection",
+    "ModelPlanProjection",
+    "PlanAdoption",
+    "PlanCommitment",
+    "PlanCommitmentState",
+    "PlanReadiness",
+    "PlanningResult",
     "ManualChecklistItem",
     "ManualExceptionBranch",
     "OrderOperation",
@@ -568,5 +967,6 @@ __all__ = [
     "SizingResult",
     "SizingStatus",
     "ValidationCheck",
+    "plan_material_sha256",
     "quantize_decimal",
 ]

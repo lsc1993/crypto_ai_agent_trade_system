@@ -1,0 +1,418 @@
+# 建立 T13 本地手动计划 schema：不可变计划/检查版本、采纳、单池占用、执行反馈和
+# 占用处理记录。本迁移只新增前向表、约束、部分唯一索引和不可变触发器；
+# 不迁移业务库、不写入用户财务资料、不扩展订单/账户/交易权限。
+# 计划、版本、检查、采纳、反馈和占用处理均不可改写；占用只允许 active/unresolved
+# 向 resolved_to_declaration/released_unexecuted 单向推进。回退会删除本地审核历史，
+# 因此明确拒绝。
+"""Immutable manual plans, adoptions, pool commitments and execution feedback."""
+
+from collections.abc import Sequence
+
+import sqlalchemy as sa
+from sqlalchemy.dialects import postgresql
+
+from alembic import op
+
+revision: str = "0028_manual_plans"
+down_revision: str | None = "0027_agent_segments"
+branch_labels: str | Sequence[str] | None = None
+depends_on: str | Sequence[str] | None = None
+
+_COMMITMENT_STATES = "'active','unresolved','resolved_to_declaration','released_unexecuted'"
+_RESOLUTION_KINDS = "'unexecuted_no_orders','carried_by_declared_exposure'"
+_CHECK_STATUSES = "'pass','fail','unknown'"
+
+
+def upgrade() -> None:
+    op.create_table(
+        "manual_plans",
+        sa.Column("id", postgresql.UUID(as_uuid=True), primary_key=True),
+        sa.Column("workspace_id", postgresql.UUID(as_uuid=True), nullable=False),
+        sa.Column(
+            "pool_id",
+            postgresql.UUID(as_uuid=True),
+            sa.ForeignKey("planning_pools.id", name="fk_manual_plans_pool"),
+            nullable=False,
+        ),
+        sa.Column("pool_generation", sa.Integer(), nullable=False),
+        sa.Column("venue", sa.String(32), nullable=False),
+        sa.Column("symbol", sa.String(32), nullable=False),
+        sa.Column("settlement", sa.String(16), nullable=False),
+        sa.Column("kind", sa.String(32), nullable=False),
+        sa.Column("strategy_version_id", postgresql.UUID(as_uuid=True), nullable=False),
+        sa.Column("strategy_sha256", sa.String(64), nullable=False),
+        sa.Column("material_hash", sa.String(64), nullable=False),
+        sa.Column("candidate_id", postgresql.UUID(as_uuid=True), nullable=False),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.CheckConstraint("pool_generation >= 0", name="ck_manual_plan_generation"),
+        sa.CheckConstraint(
+            "char_length(strategy_sha256) = 64",
+            name="ck_manual_plan_strategy_sha",
+        ),
+        sa.CheckConstraint(
+            "char_length(material_hash) = 64",
+            name="ck_manual_plan_material_sha",
+        ),
+    )
+    op.create_index(
+        "ix_manual_plans_workspace_created",
+        "manual_plans",
+        ["workspace_id", "created_at"],
+    )
+    op.create_index("ix_manual_plans_pool", "manual_plans", ["pool_id", "created_at"])
+
+    op.create_table(
+        "manual_plan_versions",
+        sa.Column("id", postgresql.UUID(as_uuid=True), primary_key=True),
+        sa.Column(
+            "plan_id",
+            postgresql.UUID(as_uuid=True),
+            sa.ForeignKey("manual_plans.id", name="fk_manual_plan_versions_plan"),
+            nullable=False,
+        ),
+        sa.Column("workspace_id", postgresql.UUID(as_uuid=True), nullable=False),
+        sa.Column("version", sa.Integer(), nullable=False),
+        sa.Column("document", postgresql.JSONB(), nullable=False),
+        sa.Column("sha256", sa.String(64), nullable=False),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.CheckConstraint("version >= 1", name="ck_manual_plan_version_number"),
+        sa.CheckConstraint("char_length(sha256) = 64", name="ck_manual_plan_version_sha"),
+        sa.CheckConstraint("jsonb_typeof(document) = 'object'", name="ck_manual_plan_version_doc"),
+        sa.UniqueConstraint("plan_id", "version", name="uq_manual_plan_versions_plan_version"),
+        sa.UniqueConstraint("plan_id", "sha256", name="uq_manual_plan_versions_plan_sha"),
+    )
+    op.create_index(
+        "ix_manual_plan_versions_workspace_created",
+        "manual_plan_versions",
+        ["workspace_id", "created_at"],
+    )
+
+    op.create_table(
+        "manual_plan_checks",
+        sa.Column(
+            "plan_version_id",
+            postgresql.UUID(as_uuid=True),
+            sa.ForeignKey("manual_plan_versions.id", name="fk_manual_plan_checks_version"),
+            primary_key=True,
+        ),
+        sa.Column("name", sa.String(64), primary_key=True),
+        sa.Column("required", sa.Boolean(), nullable=False),
+        sa.Column("status", sa.String(16), nullable=False),
+        sa.Column("basis", sa.String(32), nullable=False),
+        sa.Column("source", sa.String(120), nullable=False),
+        sa.Column("time", sa.DateTime(timezone=True)),
+        sa.Column("material_hash", sa.String(64), nullable=False),
+        sa.Column("expires_at", sa.DateTime(timezone=True)),
+        sa.Column("reason_code", sa.String(64)),
+        sa.CheckConstraint(f"status IN ({_CHECK_STATUSES})", name="ck_manual_plan_check_status"),
+        sa.CheckConstraint(
+            "basis IN ('deterministic_calculation','public_source','user_declared')",
+            name="ck_manual_plan_check_basis",
+        ),
+        sa.CheckConstraint(
+            "char_length(material_hash) = 64",
+            name="ck_manual_plan_check_material_sha",
+        ),
+        sa.CheckConstraint(
+            "reason_code IS NULL OR reason_code ~ '^[a-z][a-z0-9_]{0,63}$'",
+            name="ck_manual_plan_check_reason",
+        ),
+    )
+
+    op.create_table(
+        "manual_plan_adoptions",
+        sa.Column(
+            "plan_id",
+            postgresql.UUID(as_uuid=True),
+            sa.ForeignKey("manual_plans.id", name="fk_manual_plan_adoptions_plan"),
+            primary_key=True,
+        ),
+        sa.Column(
+            "plan_version_id",
+            postgresql.UUID(as_uuid=True),
+            sa.ForeignKey("manual_plan_versions.id", name="fk_manual_plan_adoptions_version"),
+            nullable=False,
+        ),
+        sa.Column("workspace_id", postgresql.UUID(as_uuid=True), nullable=False),
+        sa.Column(
+            "pool_id",
+            postgresql.UUID(as_uuid=True),
+            sa.ForeignKey("planning_pools.id", name="fk_manual_plan_adoptions_pool"),
+            nullable=False,
+        ),
+        sa.Column("pool_generation", sa.Integer(), nullable=False),
+        sa.Column(
+            "interaction_id",
+            postgresql.UUID(as_uuid=True),
+            sa.ForeignKey("agent_interactions.id", name="fk_manual_plan_adoptions_interaction"),
+            nullable=False,
+        ),
+        sa.Column(
+            "run_id",
+            postgresql.UUID(as_uuid=True),
+            sa.ForeignKey("agent_runs.id", name="fk_manual_plan_adoptions_run"),
+            nullable=False,
+        ),
+        sa.Column("revision", sa.Integer(), nullable=False),
+        sa.Column("material_hash", sa.String(64), nullable=False),
+        sa.Column("adopted_at", sa.DateTime(timezone=True), nullable=False),
+        sa.CheckConstraint("revision >= 1", name="ck_manual_plan_adoption_revision"),
+        sa.CheckConstraint("pool_generation >= 0", name="ck_manual_plan_adoption_generation"),
+        sa.CheckConstraint(
+            "char_length(material_hash) = 64",
+            name="ck_manual_plan_adoption_material_sha",
+        ),
+        sa.UniqueConstraint("interaction_id", name="uq_manual_plan_adoptions_interaction"),
+    )
+
+    # 先建立 commitments 而不声明 resolution FK，避免与 resolutions 的循环外键；
+    # 随后在 resolutions 建表后追加约束。
+    op.create_table(
+        "manual_plan_commitments",
+        sa.Column("id", postgresql.UUID(as_uuid=True), primary_key=True),
+        sa.Column("workspace_id", postgresql.UUID(as_uuid=True), nullable=False),
+        sa.Column(
+            "pool_id",
+            postgresql.UUID(as_uuid=True),
+            sa.ForeignKey("planning_pools.id", name="fk_manual_plan_commitments_pool"),
+            nullable=False,
+        ),
+        sa.Column(
+            "plan_id",
+            postgresql.UUID(as_uuid=True),
+            sa.ForeignKey("manual_plans.id", name="fk_manual_plan_commitments_plan"),
+            nullable=False,
+        ),
+        sa.Column(
+            "plan_version_id",
+            postgresql.UUID(as_uuid=True),
+            sa.ForeignKey("manual_plan_versions.id", name="fk_manual_plan_commitments_version"),
+            nullable=False,
+        ),
+        sa.Column("pool_generation", sa.Integer(), nullable=False),
+        sa.Column("state", sa.String(32), nullable=False),
+        sa.Column("basis", sa.String(64), nullable=False),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("resolved_at", sa.DateTime(timezone=True)),
+        sa.Column("resolution_id", postgresql.UUID(as_uuid=True)),
+        sa.CheckConstraint(
+            f"state IN ({_COMMITMENT_STATES})", name="ck_manual_plan_commitment_state"
+        ),
+        sa.CheckConstraint(
+            "basis ~ '^[a-z][a-z0-9_]{0,63}$'",
+            name="ck_manual_plan_commitment_basis",
+        ),
+        sa.CheckConstraint("pool_generation >= 0", name="ck_manual_plan_commitment_generation"),
+        sa.CheckConstraint(
+            "(state IN ('active','unresolved') AND resolved_at IS NULL) OR "
+            "(state IN ('resolved_to_declaration','released_unexecuted') "
+            "AND resolved_at IS NOT NULL)",
+            name="ck_manual_plan_commitment_shape",
+        ),
+        sa.UniqueConstraint("plan_id", name="uq_manual_plan_commitments_plan"),
+    )
+    op.create_index(
+        "ux_manual_plan_commitments_occupied",
+        "manual_plan_commitments",
+        ["pool_id"],
+        unique=True,
+        postgresql_where=sa.text("state IN ('active','unresolved')"),
+    )
+
+    op.create_table(
+        "manual_plan_commitment_resolutions",
+        sa.Column("id", postgresql.UUID(as_uuid=True), primary_key=True),
+        sa.Column("workspace_id", postgresql.UUID(as_uuid=True), nullable=False),
+        sa.Column(
+            "pool_id",
+            postgresql.UUID(as_uuid=True),
+            sa.ForeignKey("planning_pools.id", name="fk_manual_plan_resolutions_pool"),
+            nullable=False,
+        ),
+        sa.Column(
+            "commitment_id",
+            postgresql.UUID(as_uuid=True),
+            sa.ForeignKey(
+                "manual_plan_commitments.id",
+                name="fk_manual_plan_resolutions_commitment",
+            ),
+            nullable=False,
+        ),
+        sa.Column(
+            "plan_id",
+            postgresql.UUID(as_uuid=True),
+            sa.ForeignKey("manual_plans.id", name="fk_manual_plan_resolutions_plan"),
+            nullable=False,
+        ),
+        sa.Column("request_id", postgresql.UUID(as_uuid=True), nullable=False),
+        sa.Column("request_sha256", sa.String(64), nullable=False),
+        sa.Column("kind", sa.String(32), nullable=False),
+        sa.Column("user_statement", sa.String(2000), nullable=False),
+        sa.Column("pool_generation", sa.Integer(), nullable=False),
+        sa.Column("new_profile_version_id", postgresql.UUID(as_uuid=True)),
+        sa.Column("new_profile_sha256", sa.String(64)),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.CheckConstraint(f"kind IN ({_RESOLUTION_KINDS})", name="ck_manual_plan_resolution_kind"),
+        sa.CheckConstraint("pool_generation >= 0", name="ck_manual_plan_resolution_generation"),
+        sa.CheckConstraint(
+            "char_length(request_sha256) = 64",
+            name="ck_manual_plan_resolution_request_sha",
+        ),
+        sa.CheckConstraint(
+            "new_profile_sha256 IS NULL OR char_length(new_profile_sha256) = 64",
+            name="ck_manual_plan_resolution_profile_sha",
+        ),
+        sa.CheckConstraint(
+            "(kind = 'unexecuted_no_orders' AND new_profile_version_id IS NULL) OR "
+            "(kind = 'carried_by_declared_exposure' AND new_profile_version_id IS NOT NULL)",
+            name="ck_manual_plan_resolution_shape",
+        ),
+        sa.UniqueConstraint(
+            "workspace_id",
+            "request_id",
+            name="uq_manual_plan_resolution_request",
+        ),
+    )
+    op.create_index(
+        "ix_manual_plan_resolutions_plan_created",
+        "manual_plan_commitment_resolutions",
+        ["workspace_id", "plan_id", "created_at"],
+    )
+    op.create_foreign_key(
+        "fk_manual_plan_commitment_resolution",
+        "manual_plan_commitments",
+        "manual_plan_commitment_resolutions",
+        ["resolution_id"],
+        ["id"],
+    )
+
+    op.create_table(
+        "manual_plan_feedback",
+        sa.Column("id", postgresql.UUID(as_uuid=True), primary_key=True),
+        sa.Column("workspace_id", postgresql.UUID(as_uuid=True), nullable=False),
+        sa.Column(
+            "plan_id",
+            postgresql.UUID(as_uuid=True),
+            sa.ForeignKey("manual_plans.id", name="fk_manual_plan_feedback_plan"),
+            nullable=False,
+        ),
+        sa.Column(
+            "plan_version_id",
+            postgresql.UUID(as_uuid=True),
+            sa.ForeignKey("manual_plan_versions.id", name="fk_manual_plan_feedback_version"),
+            nullable=False,
+        ),
+        sa.Column("request_id", postgresql.UUID(as_uuid=True), nullable=False),
+        sa.Column("request_sha256", sa.String(64), nullable=False),
+        sa.Column("expected_pool_generation", sa.Integer(), nullable=False),
+        sa.Column("document", postgresql.JSONB(), nullable=False),
+        sa.Column("executed", sa.Boolean()),
+        sa.Column("net_profit", sa.String(80)),
+        sa.Column("partial_fill", sa.Boolean(), nullable=False),
+        sa.Column("remaining_risk_retained", sa.Boolean(), nullable=False),
+        sa.Column("pool_generation", sa.Integer(), nullable=False),
+        sa.Column("source_type", sa.String(16), nullable=False),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.CheckConstraint(
+            "expected_pool_generation >= 0",
+            name="ck_manual_plan_feedback_generation",
+        ),
+        sa.CheckConstraint(
+            "char_length(request_sha256) = 64",
+            name="ck_manual_plan_feedback_request_sha",
+        ),
+        sa.CheckConstraint(
+            "source_type = 'user_reported'",
+            name="ck_manual_plan_feedback_source",
+        ),
+        sa.UniqueConstraint(
+            "workspace_id",
+            "request_id",
+            name="uq_manual_plan_feedback_request",
+        ),
+    )
+    op.create_index(
+        "ix_manual_plan_feedback_plan_created",
+        "manual_plan_feedback",
+        ["workspace_id", "plan_id", "created_at"],
+    )
+
+    # 计划、版本、检查、采纳、反馈和占用处理是冻结审核事实；只允许追加。
+    op.execute(
+        """
+        CREATE FUNCTION reject_manual_plan_history_mutation()
+        RETURNS trigger
+        LANGUAGE plpgsql
+        AS $$
+        BEGIN
+            RAISE EXCEPTION 'manual plan history is immutable';
+        END;
+        $$;
+        """
+    )
+    for table in (
+        "manual_plans",
+        "manual_plan_versions",
+        "manual_plan_checks",
+        "manual_plan_adoptions",
+        "manual_plan_commitment_resolutions",
+        "manual_plan_feedback",
+    ):
+        op.execute(
+            f"""
+            CREATE TRIGGER trg_{table}_immutable
+            BEFORE UPDATE OR DELETE ON {table}
+            FOR EACH ROW EXECUTE FUNCTION reject_manual_plan_history_mutation();
+            """
+        )
+
+    # 占用只允许从 active/unresolved 单向解决；身份、计划、池和创建时间不可改写。
+    op.execute(
+        """
+        CREATE FUNCTION validate_manual_plan_commitment_update()
+        RETURNS trigger
+        LANGUAGE plpgsql
+        AS $$
+        BEGIN
+            IF TG_OP = 'DELETE' THEN
+                RAISE EXCEPTION 'manual plan commitment is immutable';
+            END IF;
+            IF (to_jsonb(OLD) - 'state' - 'updated_at' - 'resolved_at' - 'resolution_id')
+               IS DISTINCT FROM
+               (to_jsonb(NEW) - 'state' - 'updated_at' - 'resolved_at' - 'resolution_id') THEN
+                RAISE EXCEPTION 'manual plan commitment identity is immutable';
+            END IF;
+            IF OLD.state NOT IN ('active', 'unresolved') THEN
+                RAISE EXCEPTION 'resolved commitment cannot be reopened';
+            END IF;
+            IF NEW.state NOT IN (
+                'unresolved', 'resolved_to_declaration', 'released_unexecuted'
+            ) THEN
+                RAISE EXCEPTION 'commitment must resolve forward';
+            END IF;
+            IF NEW.state = 'unresolved' THEN
+                IF OLD.state <> 'active' OR NEW.resolved_at IS NOT NULL
+                   OR NEW.resolution_id IS NOT NULL THEN
+                    RAISE EXCEPTION 'unresolved commitment shape is invalid';
+                END IF;
+            ELSIF NEW.resolution_id IS NULL OR NEW.resolved_at IS NULL THEN
+                RAISE EXCEPTION 'resolved commitment requires resolution';
+            END IF;
+            RETURN NEW;
+        END;
+        $$;
+        """
+    )
+    op.execute(
+        """
+        CREATE TRIGGER trg_manual_plan_commitments_validate_update
+        BEFORE UPDATE OR DELETE ON manual_plan_commitments
+        FOR EACH ROW EXECUTE FUNCTION validate_manual_plan_commitment_update();
+        """
+    )
+
+
+# 前向迁移拒绝回退，避免删除已审计划、采纳和占用历史。
+def downgrade() -> None:
+    raise NotImplementedError("手动计划迁移不可逆，禁止删除已审计划与占用历史")

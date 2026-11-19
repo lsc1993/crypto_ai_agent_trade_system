@@ -52,6 +52,10 @@ from app.infrastructure.persistence.agent_segment_repository import (
     SqlAlchemyAgentSegmentRepository,
     read_database_now,
 )
+from app.infrastructure.persistence.manual_plan_repository import (
+    apply_plan_adoption,
+    lock_manual_plan_pool,
+)
 from app.infrastructure.persistence.models.agent_interactions import AgentInteractionRecord
 from app.infrastructure.persistence.models.agent_runs import AgentRunQueueRecord, AgentRunRecord
 from app.infrastructure.persistence.models.agent_segments import AgentSegmentRecord
@@ -473,6 +477,19 @@ class SqlAlchemyAgentCommitCoordinator:
     ) -> CompletionDecision:
         try:
             async with self._factory() as session, session.begin():
+                # 计划采纳必须按资金池 -> 任务 -> 交互/计划取锁；池锁先于任务行锁。
+                # 池不存在时无法安全应用采纳，返回固定冲突而不改写任务/审计事实。
+                if outcome.plan_proposal is not None:
+                    pool = await lock_manual_plan_pool(
+                        session,
+                        fence.workspace_id,
+                        outcome.plan_proposal.pool_id,
+                    )
+                    if pool is None:
+                        return CompletionDecision(
+                            kind=CompletionDecisionKind.CONFLICT,
+                            safe_reason="plan_pool_missing",
+                        )
                 # 等待容量与可运行容量共用队列锁；必须在任务行锁之前取得，避免锁序反转。
                 if outcome.kind in {
                     SegmentOutcomeKind.WAIT_INPUT,
@@ -533,6 +550,50 @@ class SqlAlchemyAgentCommitCoordinator:
                     SegmentOutcomeKind.COMPLETED,
                     SegmentOutcomeKind.DEGRADED,
                 }:
+                    # 只有已完成片段可携带计划采纳提案；先在池锁/任务锁内核对用户批准、
+                    # 材料、时效和单池占用，再与业务终态同事务写入采纳/占用。
+                    proposal = effective.plan_proposal
+                    if proposal is not None:
+                        application = await apply_plan_adoption(
+                            session,
+                            workspace_id=fence.workspace_id,
+                            run_id=run.id,
+                            revision=run.revision,
+                            proposal=proposal,
+                            database_now=database_now,
+                        )
+                        if application.reason is None:
+                            refs = list(effective.artifact_refs)
+                            if proposal.plan_ref not in refs:
+                                refs.append(proposal.plan_ref)
+                            effective = effective.model_copy(update={"artifact_refs": tuple(refs)})
+                            await append_run_event(
+                                session,
+                                run_id=run.id,
+                                workspace_id=run.workspace_id,
+                                revision=run.revision,
+                                event_type=RunEventType.INTERACTION_APPLIED,
+                                payload={
+                                    "interactionId": str(proposal.interaction_id),
+                                    "revision": run.revision,
+                                },
+                                occurred_at=database_now,
+                            )
+                        else:
+                            # 批准过时、材料不符或占用冲突时不采纳；结束原待办并降级交付，
+                            # 保留计划草案供用户重验/新审核，不伪造可实施状态。
+                            await _expire_active_interactions(
+                                session,
+                                run,
+                                now=database_now,
+                                reason=application.reason,
+                            )
+                            effective = SegmentOutcome(
+                                kind=SegmentOutcomeKind.DEGRADED,
+                                artifact_refs=effective.artifact_refs,
+                                safe_reason=application.reason,
+                                applied_message_seq=effective.applied_message_seq,
+                            )
                     active = await _lock_active_interaction(session, run.id)
                     if active is not None:
                         await _defer_run(

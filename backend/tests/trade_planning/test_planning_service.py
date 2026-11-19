@@ -1,0 +1,463 @@
+# 验证 T13 规划服务：读取精确版本、调用 T12 纯计算、不可变暂存、重验与材料变化拒绝。
+# 使用内存端口替身证明服务边界；真实 SQL 采纳/占用由 persistence 测试覆盖。
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from datetime import timedelta
+from decimal import Decimal
+from typing import Any, cast
+from uuid import UUID, uuid4
+
+import pytest
+
+from app.agent_runs.segments import ExecutionContext, RunFence
+from app.shared.agent_types import (
+    ArtifactRef,
+    JsonValue,
+    ProductKey,
+    VersionRef,
+    sha256_json,
+)
+from app.trade_planning.contracts import (
+    ManualChecklist,
+    ManualPlanView,
+    ManualTradePlan,
+    OrderOperation,
+    PlanAdoption,
+    PlanCommitment,
+    PlanCommitmentState,
+    PlanningResult,
+    PlanReadiness,
+    ValidationCheck,
+)
+from app.trade_planning.input_repository import CurrentPlanningInputs, PlanningPool
+from app.trade_planning.inputs import (
+    CostAssumptions,
+    PlanningProfileSnapshot,
+    PlanningRiskPolicy,
+    VenueRuleSnapshot,
+)
+from app.trade_planning.service import (
+    ManualPlanningService,
+    PlanningMaterialChangedError,
+    PlanningServiceError,
+)
+from tests.trade_planning.planning_fixtures import (
+    NOW,
+    STRATEGY_REF,
+    build_request,
+)
+
+
+def _context() -> ExecutionContext:
+    return ExecutionContext(
+        fence=RunFence(
+            workspace_id=uuid4(),
+            run_id=uuid4(),
+            revision=1,
+            segment_id=uuid4(),
+            owner=uuid4(),
+            lease_epoch=1,
+        ),
+        strategy_ref=STRATEGY_REF,
+        tool_catalog_sha256="b" * 64,
+        policy_version="interactive_planning_v1",
+        budget_authorization_id=uuid4(),
+    )
+
+
+# 精确版本读取替身：只返回构造时冻结的 C3 快照，不查库、不刷新最新版本。
+@dataclass
+class StaticInputRepository:
+    profile: PlanningProfileSnapshot
+    policy: PlanningRiskPolicy
+    rules: VenueRuleSnapshot
+    costs: CostAssumptions
+    generation: int = 1
+    calls: list[str] = field(default_factory=list[str])
+
+    async def get_pool(self, workspace_id: UUID) -> PlanningPool:
+        return PlanningPool(
+            pool_id=self.profile.pool_id,
+            workspace_id=workspace_id,
+            generation=self.generation,
+        )
+
+    async def get_profile(
+        self, workspace_id: UUID, ref: VersionRef
+    ) -> PlanningProfileSnapshot | None:
+        self.calls.append("profile")
+        return self.profile if ref == self.profile.ref else None
+
+    async def get_policy(self, workspace_id: UUID, ref: VersionRef) -> PlanningRiskPolicy | None:
+        self.calls.append("policy")
+        return self.policy if ref == self.policy.ref else None
+
+    async def get_venue_rules(
+        self, workspace_id: UUID, ref: VersionRef
+    ) -> VenueRuleSnapshot | None:
+        self.calls.append("rules")
+        return self.rules if ref == self.rules.ref else None
+
+    async def get_costs(self, workspace_id: UUID, ref: VersionRef | None) -> CostAssumptions | None:
+        self.calls.append("costs")
+        return self.costs if ref == self.costs.ref else None
+
+    async def resolve_current(self, workspace_id: UUID) -> CurrentPlanningInputs | None:
+        return None
+
+
+@dataclass
+class FixedCandidateSource:
+    candidate: Any
+    calls: int = 0
+
+    async def load_candidate(self, context: ExecutionContext, candidate_id: str) -> Any:
+        self.calls += 1
+        if str(self.candidate.candidate_id) != candidate_id:
+            raise PlanningServiceError("planning_candidate_not_found")
+        if self.candidate.strategy_ref != context.strategy_ref:
+            raise PlanningServiceError("planning_candidate_strategy_mismatch")
+        return self.candidate
+
+
+@dataclass
+class FixedQuoteSource:
+    quote: Any
+
+    async def load_quote(self, workspace_id: UUID, product: ProductKey) -> Any:
+        _ = (workspace_id, product)
+        return self.quote
+
+
+# 内存计划仓储：记录 fence、递增版本并返回精确版本视图；不模拟数据库采纳。
+@dataclass
+class InMemoryPlanRepository:
+    versions: list[ManualPlanView] = field(default_factory=list[ManualPlanView])
+    staged: list[tuple[RunFence, ManualTradePlan, ManualChecklist, tuple[ValidationCheck, ...]]] = (
+        field(
+            default_factory=list[
+                tuple[RunFence, ManualTradePlan, ManualChecklist, tuple[ValidationCheck, ...]]
+            ]
+        )
+    )
+    adoption: PlanAdoption | None = None
+    commitment: PlanCommitment | None = None
+
+    async def stage(
+        self,
+        fence: RunFence,
+        plan: ManualTradePlan,
+        checklist: ManualChecklist,
+        checks: tuple[ValidationCheck, ...],
+    ) -> ArtifactRef:
+        self.staged.append((fence, plan, checklist, checks))
+        payload = {
+            "plan": plan.model_dump(mode="json"),
+            "checklist": checklist.model_dump(mode="json"),
+            "checks": [check.model_dump(mode="json") for check in checks],
+        }
+        ref = ArtifactRef(
+            artifact_id=uuid4(),
+            sha256=sha256_json(cast(JsonValue, payload)),
+        )
+        view = ManualPlanView(
+            plan=plan,
+            plan_ref=ref,
+            checklist=checklist,
+            checks=checks,
+            adoption=self.adoption,
+            commitment=self.commitment,
+            readiness=PlanReadiness.READY_FOR_REVIEW,
+            server_now=NOW,
+            pool_generation=plan.pool_generation,
+            checked_at=max(
+                (check.time for check in checks if check.time is not None),
+                default=None,
+            ),
+            expires_at=plan.expires_at,
+        )
+        self.versions.append(view)
+        return ref
+
+    async def read(self, workspace_id: UUID, plan_id: UUID) -> ManualPlanView | None:
+        _ = workspace_id
+        matches = [view for view in self.versions if view.plan.plan_id == plan_id]
+        if not matches:
+            return None
+        return matches[-1].model_copy(
+            update={"adoption": self.adoption, "commitment": self.commitment}
+        )
+
+    async def read_version(
+        self, workspace_id: UUID, plan_ref: ArtifactRef
+    ) -> ManualPlanView | None:
+        _ = workspace_id
+        view = next((view for view in self.versions if view.plan_ref == plan_ref), None)
+        if view is None:
+            return None
+        return view.model_copy(update={"adoption": self.adoption, "commitment": self.commitment})
+
+
+def _inputs() -> tuple[StaticInputRepository, Any]:
+    request = build_request()
+    repository = StaticInputRepository(
+        profile=request.profile,
+        policy=request.policy,
+        rules=request.rules,
+        costs=request.costs,
+        generation=request.refs.pool_generation,
+    )
+    return repository, request
+
+
+def _service(
+    repository: StaticInputRepository,
+    request: Any,
+    *,
+    quote: Any | None = None,
+    plan_repository: InMemoryPlanRepository | None = None,
+) -> tuple[ManualPlanningService, InMemoryPlanRepository]:
+    plans = plan_repository or InMemoryPlanRepository()
+    service = ManualPlanningService(
+        input_repository=repository,
+        candidate_source=FixedCandidateSource(request.candidate),
+        quote_source=FixedQuoteSource(quote or request.quote),
+        plan_repository=plans,
+        clock=lambda: NOW,
+    )
+    return service, plans
+
+
+@pytest.mark.asyncio
+async def test_build_stages_deterministic_plan_and_hides_financial_values_from_model() -> None:
+    inputs, request = _inputs()
+    service, plans = _service(inputs, request)
+    context = _context()
+
+    result = await service.build(context, str(request.candidate.candidate_id), request.refs)
+
+    assert isinstance(result, PlanningResult)
+    assert result.readiness is PlanReadiness.READY_FOR_REVIEW
+    assert result.plan.material_hash == result.plan.compute_material_hash()
+    assert result.plan.candidate == request.candidate
+    assert result.plan.expires_at == result.checklist.expires_at
+    assert result.plan_ref == plans.versions[0].plan_ref
+    assert plans.staged[0][0] == context.fence
+    assert result.checklist.checks == result.checks
+
+    projected = json.loads(result.model_projection.model_dump_json(by_alias=False))
+    forbidden = {
+        "quantity",
+        "notional",
+        "initial_margin",
+        "stop_path_loss",
+        "target_net_reward",
+        "planning_capital",
+        "available_margin",
+        "max_risk_per_trade",
+    }
+    assert forbidden.isdisjoint(projected)
+    assert all(forbidden.isdisjoint(check) for check in projected["checks"])
+
+
+@pytest.mark.asyncio
+async def test_build_rejects_candidate_from_another_strategy() -> None:
+    inputs, request = _inputs()
+    service = ManualPlanningService(
+        input_repository=inputs,
+        candidate_source=FixedCandidateSource(request.candidate),
+        quote_source=FixedQuoteSource(request.quote),
+        plan_repository=InMemoryPlanRepository(),
+        clock=lambda: NOW,
+    )
+    other_context = _context().model_copy(
+        update={"strategy_ref": VersionRef(version_id=uuid4(), sha256="c" * 64)}
+    )
+
+    with pytest.raises(PlanningServiceError) as error:
+        await service.build(
+            other_context,
+            str(request.candidate.candidate_id),
+            request.refs,
+        )
+    assert error.value.code == "planning_candidate_strategy_mismatch"
+
+
+@pytest.mark.asyncio
+async def test_build_rejects_missing_exact_input_version() -> None:
+    inputs, request = _inputs()
+    inputs.costs = request.costs.model_copy(
+        update={"ref": VersionRef(version_id=uuid4(), sha256="d" * 64)}
+    )
+    service, _ = _service(inputs, request)
+
+    with pytest.raises(PlanningServiceError) as error:
+        await service.build(_context(), str(request.candidate.candidate_id), request.refs)
+    assert error.value.code == "planning_inputs_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_revalidate_appends_new_check_version_without_extending_plan_expiry() -> None:
+    inputs, request = _inputs()
+    service, plans = _service(inputs, request)
+    context = _context()
+    built = await service.build(context, str(request.candidate.candidate_id), request.refs)
+    original_view = plans.versions[-1]
+    fresh_quote = request.quote.model_copy(
+        update={
+            "artifact": ArtifactRef(artifact_id=uuid4(), sha256="e" * 64),
+            "observed_at": NOW + timedelta(seconds=5),
+            "expires_at": NOW + timedelta(seconds=65),
+        }
+    )
+    revalidating = ManualPlanningService(
+        input_repository=inputs,
+        candidate_source=FixedCandidateSource(request.candidate),
+        quote_source=FixedQuoteSource(fresh_quote),
+        plan_repository=plans,
+        clock=lambda: NOW + timedelta(seconds=10),
+    )
+
+    result = await revalidating.revalidate(context, built.plan_ref)
+
+    assert result.plan.plan_id == built.plan.plan_id
+    assert result.plan.expires_at == built.plan.expires_at
+    assert result.plan.material_hash == built.plan.material_hash
+    assert result.plan_ref != built.plan_ref
+    assert original_view.plan_ref == built.plan_ref
+    assert len(plans.versions) == 2
+
+
+@pytest.mark.asyncio
+async def test_revalidate_keeps_adoption_and_can_become_ready_for_manual_execution() -> None:
+    inputs, request = _inputs()
+    service, plans = _service(inputs, request)
+    context = _context()
+    built = await service.build(context, str(request.candidate.candidate_id), request.refs)
+    adoption = PlanAdoption(
+        plan_id=built.plan.plan_id,
+        plan_ref=built.plan_ref,
+        material_hash=built.plan.material_hash,
+        pool_id=built.plan.pool_id,
+        pool_generation=built.plan.pool_generation,
+        interaction_id=uuid4(),
+        run_id=context.fence.run_id,
+        revision=1,
+        adopted_at=NOW,
+    )
+    plans.adoption = adoption
+    plans.commitment = PlanCommitment(
+        commitment_id=uuid4(),
+        plan_id=built.plan.plan_id,
+        plan_ref=built.plan_ref,
+        pool_id=built.plan.pool_id,
+        pool_generation=built.plan.pool_generation,
+        state=PlanCommitmentState.ACTIVE,
+        basis="user_approved",
+        created_at=NOW,
+        updated_at=NOW,
+        resolved_at=None,
+    )
+    fresh_quote = request.quote.model_copy(
+        update={
+            "artifact": ArtifactRef(artifact_id=uuid4(), sha256="f" * 64),
+            "observed_at": NOW + timedelta(seconds=5),
+            "expires_at": NOW + timedelta(seconds=65),
+        }
+    )
+    revalidating = ManualPlanningService(
+        input_repository=inputs,
+        candidate_source=FixedCandidateSource(request.candidate),
+        quote_source=FixedQuoteSource(fresh_quote),
+        plan_repository=plans,
+        clock=lambda: NOW + timedelta(seconds=10),
+    )
+
+    result = await revalidating.revalidate(context, built.plan_ref)
+
+    assert result.adoption == adoption
+    assert result.commitment is not None
+    assert result.readiness is PlanReadiness.READY_FOR_MANUAL_EXECUTION
+
+
+@pytest.mark.asyncio
+async def test_market_revalidation_rejects_changed_adverse_price_bound() -> None:
+    base = build_request(
+        order_operation=OrderOperation.MARKET,
+        quote_overrides={"max_adverse_price": Decimal("100")},
+    )
+    inputs = StaticInputRepository(
+        profile=base.profile,
+        policy=base.policy,
+        rules=base.rules,
+        costs=base.costs,
+        generation=base.refs.pool_generation,
+    )
+    service, plans = _service(inputs, base)
+    context = _context()
+    built = await service.build(
+        context,
+        str(base.candidate.candidate_id),
+        base.refs,
+        order_operation=OrderOperation.MARKET,
+    )
+    changed_quote = base.quote.model_copy(
+        update={
+            "artifact": ArtifactRef(artifact_id=uuid4(), sha256="a" * 64),
+            "observed_at": NOW + timedelta(seconds=5),
+            "expires_at": NOW + timedelta(seconds=65),
+            "max_adverse_price": Decimal("100.5"),
+        }
+    )
+    revalidating = ManualPlanningService(
+        input_repository=inputs,
+        candidate_source=FixedCandidateSource(base.candidate),
+        quote_source=FixedQuoteSource(changed_quote),
+        plan_repository=plans,
+        clock=lambda: NOW + timedelta(seconds=10),
+    )
+
+    with pytest.raises(PlanningMaterialChangedError):
+        await revalidating.revalidate(context, built.plan_ref)
+
+
+@pytest.mark.asyncio
+async def test_limit_plan_material_hash_ignores_quote_observation() -> None:
+    inputs, request = _inputs()
+    service, _ = _service(inputs, request)
+    context = _context()
+    first = await service.build(context, str(request.candidate.candidate_id), request.refs)
+    fresh_quote = request.quote.model_copy(
+        update={
+            "artifact": ArtifactRef(artifact_id=uuid4(), sha256="b" * 64),
+            "price": Decimal("101"),
+            "observed_at": NOW + timedelta(seconds=5),
+            "expires_at": NOW + timedelta(seconds=65),
+        }
+    )
+    second_service = ManualPlanningService(
+        input_repository=inputs,
+        candidate_source=FixedCandidateSource(request.candidate),
+        quote_source=FixedQuoteSource(fresh_quote),
+        plan_repository=InMemoryPlanRepository(),
+        clock=lambda: NOW + timedelta(seconds=10),
+    )
+    second = await second_service.build(context, str(request.candidate.candidate_id), request.refs)
+
+    assert second.plan.material_hash == first.plan.material_hash
+
+
+@pytest.mark.asyncio
+async def test_revalidate_rejects_context_for_another_strategy() -> None:
+    inputs, request = _inputs()
+    service, _ = _service(inputs, request)
+    built = await service.build(_context(), str(request.candidate.candidate_id), request.refs)
+    other_context = _context().model_copy(
+        update={"strategy_ref": VersionRef(version_id=uuid4(), sha256="9" * 64)}
+    )
+
+    with pytest.raises(PlanningServiceError) as error:
+        await service.revalidate(other_context, built.plan_ref)
+    assert error.value.code == "planning_strategy_mismatch"

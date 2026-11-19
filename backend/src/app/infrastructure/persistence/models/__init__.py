@@ -40,6 +40,15 @@ from app.infrastructure.persistence.models.knowledge import (
     KnowledgeIndexRequestRecord,
     KnowledgeVersionRecord,
 )
+from app.infrastructure.persistence.models.manual_plans import (
+    ManualPlanAdoptionRecord,
+    ManualPlanCheckRecord,
+    ManualPlanCommitmentRecord,
+    ManualPlanCommitmentResolutionRecord,
+    ManualPlanFeedbackRecord,
+    ManualPlanRecord,
+    ManualPlanVersionRecord,
+)
 from app.infrastructure.persistence.models.news import NewsItemRecord
 from app.infrastructure.persistence.models.paper_trading import (
     PaperAccountRecord,
@@ -108,6 +117,13 @@ __all__ = [
     "KnowledgeDocumentRecord",
     "KnowledgeIndexRequestRecord",
     "KnowledgeVersionRecord",
+    "ManualPlanAdoptionRecord",
+    "ManualPlanCheckRecord",
+    "ManualPlanCommitmentRecord",
+    "ManualPlanCommitmentResolutionRecord",
+    "ManualPlanFeedbackRecord",
+    "ManualPlanRecord",
+    "ManualPlanVersionRecord",
     "NewsItemRecord",
     "PaperAccountRecord",
     "PaperAccountValuationRecord",

@@ -235,6 +235,7 @@ def build_request(
     candidate_overrides: Mapping[str, object] | None = None,
     quote_overrides: Mapping[str, object] | None = None,
     price_rounding: PriceRounding = PriceRounding.STRICT,
+    rules_observed_at: datetime | None = None,
 ) -> PlanningRequest:
     cost_payload = cost_defaults()
     cost_payload.update(cost_overrides or {})
@@ -287,10 +288,11 @@ def build_request(
 
     rules_payload = rules_defaults()
     rules_payload.update(rules_overrides or {})
+    observed_at = rules_observed_at or (declared_at + timedelta(minutes=1))
     rules = VenueRuleSnapshot.build(
         version_id=RULES_VERSION_ID,
-        observed_at=declared_at + timedelta(minutes=1),
-        expires_at=declared_at + timedelta(minutes=31),
+        observed_at=observed_at,
+        expires_at=observed_at + timedelta(minutes=30),
         **rules_payload,  # type: ignore[arg-type]
     )
 

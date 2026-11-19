@@ -1,0 +1,126 @@
+# T13 本地资金池占用处理契约：用户声明旧计划未执行且无挂单，或用承接实际仓位/挂单的
+# 新完整资料替换占用。这里只处理本地规划占用，不撤单、不对账、不访问私有账户或交易所。
+# 任何占用释放都必须有用户明确声明和完整依据，不能由计划到期、任务取消或时间推断。
+from __future__ import annotations
+
+from datetime import datetime
+from enum import StrEnum
+from typing import Protocol
+from uuid import UUID
+
+from pydantic import Field, field_validator, model_validator
+
+from app.shared.agent_types import (
+    AgentContractError,
+    AgentModel,
+    ArtifactRef,
+    UtcDateTime,
+    VersionRef,
+    require_utc,
+)
+from app.trade_planning.contracts import PlanCommitmentState
+
+
+class CommitmentResolutionKind(StrEnum):
+    UNEXECUTED_NO_ORDERS = "unexecuted_no_orders"
+    CARRIED_BY_DECLARED_EXPOSURE = "carried_by_declared_exposure"
+
+
+class PlanningCommitmentError(AgentContractError):
+    def __init__(self, message: str, *, code: str = "plan_commitment_invalid") -> None:
+        super().__init__(message, code=code)
+
+
+# 占用处理输入：unexecuted 必须同时确认未执行、无挂单和已核对交易所状态；
+# carried 必须引用已覆盖实际仓位/挂单占用的最新完整资料版本。
+class CommitmentResolution(AgentModel):
+    request_id: UUID
+    plan_ref: ArtifactRef
+    expected_pool_generation: int = Field(ge=0)
+    kind: CommitmentResolutionKind
+    user_statement: str = Field(min_length=1, max_length=2000)
+    reported_unexecuted: bool | None = None
+    reported_no_open_orders: bool | None = None
+    checked_exchange_state: bool | None = None
+    new_profile_ref: VersionRef | None = None
+
+    @field_validator("user_statement")
+    @classmethod
+    def validate_statement(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("占用处理必须提供用户声明")
+        if "\x00" in normalized:
+            raise ValueError("用户声明不能包含 NUL 字符")
+        return normalized
+
+    @model_validator(mode="after")
+    def validate_kind(self) -> CommitmentResolution:
+        if self.kind is CommitmentResolutionKind.UNEXECUTED_NO_ORDERS:
+            if not (
+                self.reported_unexecuted is True
+                and self.reported_no_open_orders is True
+                and self.checked_exchange_state is True
+            ):
+                raise ValueError("未执行释放必须确认未执行、无挂单且已核对交易所状态")
+            if self.new_profile_ref is not None:
+                raise ValueError("未执行释放不能同时引用承接资料")
+        else:
+            if self.new_profile_ref is None:
+                raise ValueError("承接占用必须引用覆盖实际仓位/挂单的新资料")
+            if any(
+                value is not None
+                for value in (
+                    self.reported_unexecuted,
+                    self.reported_no_open_orders,
+                    self.checked_exchange_state,
+                )
+            ):
+                raise ValueError("承接占用不能混用未执行/无挂单声明")
+        return self
+
+
+class CommitmentResolutionReceipt(AgentModel):
+    request_id: UUID
+    plan_id: UUID
+    commitment_id: UUID
+    kind: CommitmentResolutionKind
+    state: PlanCommitmentState
+    pool_generation: int = Field(ge=0)
+    recorded_at: UtcDateTime
+
+    @field_validator("recorded_at")
+    @classmethod
+    def validate_time(cls, value: datetime) -> datetime:
+        return require_utc(value)
+
+
+class CommitmentRepository(Protocol):
+    async def resolve_commitment(
+        self,
+        workspace_id: UUID,
+        resolution: CommitmentResolution,
+    ) -> CommitmentResolutionReceipt: ...
+
+
+# 服务层只做委托；实际命中/释放与代次推进在 SQL 仓储同一事务完成。
+class CommitmentService:
+    def __init__(self, repository: CommitmentRepository) -> None:
+        self._repository = repository
+
+    async def resolve(
+        self,
+        workspace_id: UUID,
+        resolution: CommitmentResolution,
+    ) -> CommitmentResolutionReceipt:
+        return await self._repository.resolve_commitment(workspace_id, resolution)
+
+
+__all__ = [
+    "CommitmentRepository",
+    "CommitmentResolution",
+    "CommitmentResolutionKind",
+    "CommitmentResolutionReceipt",
+    "CommitmentService",
+    "PlanningCommitmentError",
+]

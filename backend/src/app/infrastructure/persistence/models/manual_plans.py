@@ -1,0 +1,328 @@
+# 声明 T13 本地手动计划、检查版本、采纳、资金池占用、执行反馈与占用处理表的 ORM 映射。
+# 完整计划/清单/检查正文保存在不可变版本 JSONB；财务值只进入该受限规划域。
+# 采纳和占用只是本地防重复状态，不是 TradeIntent、交易所订单或账户事实。
+# 本文件只注册元数据；真实 schema 由 0028_manual_plans 迁移创建。
+from datetime import datetime
+from uuid import UUID
+
+from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    UniqueConstraint,
+    text,
+)
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import UUID as PostgreSQLUUID
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.infrastructure.persistence.base import Base
+
+_COMMITMENT_STATES = "'active','unresolved','resolved_to_declaration','released_unexecuted'"
+_RESOLUTION_KINDS = "'unexecuted_no_orders','carried_by_declared_exposure'"
+_CHECK_STATUSES = "'pass','fail','unknown'"
+
+
+# 稳定计划身份；同一计划的重验只追加版本，不更新该行或改变 plan_id。
+class ManualPlanRecord(Base):
+    __tablename__ = "manual_plans"
+    __table_args__ = (
+        CheckConstraint("pool_generation >= 0", name="ck_manual_plan_generation"),
+        CheckConstraint(
+            "char_length(strategy_sha256) = 64",
+            name="ck_manual_plan_strategy_sha",
+        ),
+        CheckConstraint(
+            "char_length(material_hash) = 64",
+            name="ck_manual_plan_material_sha",
+        ),
+        Index("ix_manual_plans_workspace_created", "workspace_id", "created_at"),
+        Index("ix_manual_plans_pool", "pool_id", "created_at"),
+    )
+    id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), primary_key=True)
+    workspace_id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), nullable=False)
+    pool_id: Mapped[UUID] = mapped_column(
+        ForeignKey("planning_pools.id", name="fk_manual_plans_pool"),
+        nullable=False,
+    )
+    pool_generation: Mapped[int] = mapped_column(Integer, nullable=False)
+    venue: Mapped[str] = mapped_column(String(32), nullable=False)
+    symbol: Mapped[str] = mapped_column(String(32), nullable=False)
+    settlement: Mapped[str] = mapped_column(String(16), nullable=False)
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    strategy_version_id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), nullable=False)
+    strategy_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    material_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    candidate_id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+# 不可变计划版本；document 同时保存完整计划、清单和检查，sha256 覆盖三者规范 JSON。
+class ManualPlanVersionRecord(Base):
+    __tablename__ = "manual_plan_versions"
+    __table_args__ = (
+        CheckConstraint("version >= 1", name="ck_manual_plan_version_number"),
+        CheckConstraint("char_length(sha256) = 64", name="ck_manual_plan_version_sha"),
+        CheckConstraint("jsonb_typeof(document) = 'object'", name="ck_manual_plan_version_doc"),
+        UniqueConstraint("plan_id", "version", name="uq_manual_plan_versions_plan_version"),
+        UniqueConstraint("plan_id", "sha256", name="uq_manual_plan_versions_plan_sha"),
+        Index(
+            "ix_manual_plan_versions_workspace_created",
+            "workspace_id",
+            "created_at",
+        ),
+    )
+    id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), primary_key=True)
+    plan_id: Mapped[UUID] = mapped_column(
+        ForeignKey("manual_plans.id", name="fk_manual_plan_versions_plan"),
+        nullable=False,
+    )
+    workspace_id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    document: Mapped[dict[str, object]] = mapped_column(JSONB, nullable=False)
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+# 便于 SQL 查询的逐项检查镜像；正文仍以版本 document 为冻结依据。
+class ManualPlanCheckRecord(Base):
+    __tablename__ = "manual_plan_checks"
+    __table_args__ = (
+        CheckConstraint(f"status IN ({_CHECK_STATUSES})", name="ck_manual_plan_check_status"),
+        CheckConstraint(
+            "basis IN ('deterministic_calculation','public_source','user_declared')",
+            name="ck_manual_plan_check_basis",
+        ),
+        CheckConstraint(
+            "char_length(material_hash) = 64",
+            name="ck_manual_plan_check_material_sha",
+        ),
+        CheckConstraint(
+            "reason_code IS NULL OR reason_code ~ '^[a-z][a-z0-9_]{0,63}$'",
+            name="ck_manual_plan_check_reason",
+        ),
+    )
+    plan_version_id: Mapped[UUID] = mapped_column(
+        ForeignKey("manual_plan_versions.id", name="fk_manual_plan_checks_version"),
+        primary_key=True,
+    )
+    name: Mapped[str] = mapped_column(String(64), primary_key=True)
+    required: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    basis: Mapped[str] = mapped_column(String(32), nullable=False)
+    source: Mapped[str] = mapped_column(String(120), nullable=False)
+    time: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    material_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    reason_code: Mapped[str | None] = mapped_column(String(64))
+
+
+# 采纳记录不可变；一个计划只采纳一次，重验不重新采纳或改写原审核材料。
+class ManualPlanAdoptionRecord(Base):
+    __tablename__ = "manual_plan_adoptions"
+    __table_args__ = (
+        CheckConstraint("revision >= 1", name="ck_manual_plan_adoption_revision"),
+        CheckConstraint("pool_generation >= 0", name="ck_manual_plan_adoption_generation"),
+        CheckConstraint(
+            "char_length(material_hash) = 64",
+            name="ck_manual_plan_adoption_material_sha",
+        ),
+        UniqueConstraint(
+            "interaction_id",
+            name="uq_manual_plan_adoptions_interaction",
+        ),
+    )
+    plan_id: Mapped[UUID] = mapped_column(
+        ForeignKey("manual_plans.id", name="fk_manual_plan_adoptions_plan"),
+        primary_key=True,
+    )
+    plan_version_id: Mapped[UUID] = mapped_column(
+        ForeignKey("manual_plan_versions.id", name="fk_manual_plan_adoptions_version"),
+        nullable=False,
+    )
+    workspace_id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), nullable=False)
+    pool_id: Mapped[UUID] = mapped_column(
+        ForeignKey("planning_pools.id", name="fk_manual_plan_adoptions_pool"),
+        nullable=False,
+    )
+    pool_generation: Mapped[int] = mapped_column(Integer, nullable=False)
+    interaction_id: Mapped[UUID] = mapped_column(
+        ForeignKey("agent_interactions.id", name="fk_manual_plan_adoptions_interaction"),
+        nullable=False,
+    )
+    run_id: Mapped[UUID] = mapped_column(
+        ForeignKey("agent_runs.id", name="fk_manual_plan_adoptions_run"),
+        nullable=False,
+    )
+    revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    material_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    adopted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+# 资金池占用：active/unresolved 占用唯一槽；部分唯一索引防止两个计划同时待实施。
+class ManualPlanCommitmentRecord(Base):
+    __tablename__ = "manual_plan_commitments"
+    __table_args__ = (
+        CheckConstraint(f"state IN ({_COMMITMENT_STATES})", name="ck_manual_plan_commitment_state"),
+        CheckConstraint(
+            "basis ~ '^[a-z][a-z0-9_]{0,63}$'",
+            name="ck_manual_plan_commitment_basis",
+        ),
+        CheckConstraint("pool_generation >= 0", name="ck_manual_plan_commitment_generation"),
+        CheckConstraint(
+            "(state IN ('active','unresolved') AND resolved_at IS NULL) OR "
+            "(state IN ('resolved_to_declaration','released_unexecuted') "
+            "AND resolved_at IS NOT NULL)",
+            name="ck_manual_plan_commitment_shape",
+        ),
+        UniqueConstraint("plan_id", name="uq_manual_plan_commitments_plan"),
+        Index(
+            "ux_manual_plan_commitments_occupied",
+            "pool_id",
+            unique=True,
+            postgresql_where=text("state IN ('active','unresolved')"),
+        ),
+    )
+    id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), primary_key=True)
+    workspace_id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), nullable=False)
+    pool_id: Mapped[UUID] = mapped_column(
+        ForeignKey("planning_pools.id", name="fk_manual_plan_commitments_pool"),
+        nullable=False,
+    )
+    plan_id: Mapped[UUID] = mapped_column(
+        ForeignKey("manual_plans.id", name="fk_manual_plan_commitments_plan"),
+        nullable=False,
+    )
+    plan_version_id: Mapped[UUID] = mapped_column(
+        ForeignKey("manual_plan_versions.id", name="fk_manual_plan_commitments_version"),
+        nullable=False,
+    )
+    pool_generation: Mapped[int] = mapped_column(Integer, nullable=False)
+    state: Mapped[str] = mapped_column(String(32), nullable=False)
+    basis: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    resolution_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey(
+            "manual_plan_commitment_resolutions.id", name="fk_manual_plan_commitment_resolution"
+        )
+    )
+
+
+# 用户报告的执行反馈；source_type 固定 user_reported，net_profit 为空表示未知/不完整。
+class ManualPlanFeedbackRecord(Base):
+    __tablename__ = "manual_plan_feedback"
+    __table_args__ = (
+        CheckConstraint("expected_pool_generation >= 0", name="ck_manual_plan_feedback_generation"),
+        CheckConstraint(
+            "char_length(request_sha256) = 64",
+            name="ck_manual_plan_feedback_request_sha",
+        ),
+        CheckConstraint(
+            "source_type = 'user_reported'",
+            name="ck_manual_plan_feedback_source",
+        ),
+        UniqueConstraint(
+            "workspace_id",
+            "request_id",
+            name="uq_manual_plan_feedback_request",
+        ),
+        Index(
+            "ix_manual_plan_feedback_plan_created",
+            "workspace_id",
+            "plan_id",
+            "created_at",
+        ),
+    )
+    id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), primary_key=True)
+    workspace_id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), nullable=False)
+    plan_id: Mapped[UUID] = mapped_column(
+        ForeignKey("manual_plans.id", name="fk_manual_plan_feedback_plan"),
+        nullable=False,
+    )
+    plan_version_id: Mapped[UUID] = mapped_column(
+        ForeignKey("manual_plan_versions.id", name="fk_manual_plan_feedback_version"),
+        nullable=False,
+    )
+    request_id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), nullable=False)
+    request_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    expected_pool_generation: Mapped[int] = mapped_column(Integer, nullable=False)
+    document: Mapped[dict[str, object]] = mapped_column(JSONB, nullable=False)
+    executed: Mapped[bool | None] = mapped_column(Boolean)
+    net_profit: Mapped[str | None] = mapped_column(String(80))
+    partial_fill: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    remaining_risk_retained: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    pool_generation: Mapped[int] = mapped_column(Integer, nullable=False)
+    source_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+# 占用处理追加记录；kind 只有未执行/无挂单声明或引用承接新资料两类。
+class ManualPlanCommitmentResolutionRecord(Base):
+    __tablename__ = "manual_plan_commitment_resolutions"
+    __table_args__ = (
+        CheckConstraint(f"kind IN ({_RESOLUTION_KINDS})", name="ck_manual_plan_resolution_kind"),
+        CheckConstraint("pool_generation >= 0", name="ck_manual_plan_resolution_generation"),
+        CheckConstraint(
+            "char_length(request_sha256) = 64",
+            name="ck_manual_plan_resolution_request_sha",
+        ),
+        CheckConstraint(
+            "new_profile_sha256 IS NULL OR char_length(new_profile_sha256) = 64",
+            name="ck_manual_plan_resolution_profile_sha",
+        ),
+        CheckConstraint(
+            "(kind = 'unexecuted_no_orders' AND new_profile_version_id IS NULL) OR "
+            "(kind = 'carried_by_declared_exposure' AND new_profile_version_id IS NOT NULL)",
+            name="ck_manual_plan_resolution_shape",
+        ),
+        UniqueConstraint(
+            "workspace_id",
+            "request_id",
+            name="uq_manual_plan_resolution_request",
+        ),
+        Index(
+            "ix_manual_plan_resolutions_plan_created",
+            "workspace_id",
+            "plan_id",
+            "created_at",
+        ),
+    )
+    id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), primary_key=True)
+    workspace_id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), nullable=False)
+    pool_id: Mapped[UUID] = mapped_column(
+        ForeignKey("planning_pools.id", name="fk_manual_plan_resolutions_pool"),
+        nullable=False,
+    )
+    commitment_id: Mapped[UUID] = mapped_column(
+        ForeignKey("manual_plan_commitments.id", name="fk_manual_plan_resolutions_commitment"),
+        nullable=False,
+    )
+    plan_id: Mapped[UUID] = mapped_column(
+        ForeignKey("manual_plans.id", name="fk_manual_plan_resolutions_plan"),
+        nullable=False,
+    )
+    request_id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), nullable=False)
+    request_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    user_statement: Mapped[str] = mapped_column(String(2000), nullable=False)
+    pool_generation: Mapped[int] = mapped_column(Integer, nullable=False)
+    new_profile_version_id: Mapped[UUID | None] = mapped_column(PostgreSQLUUID(as_uuid=True))
+    new_profile_sha256: Mapped[str | None] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+__all__ = [
+    "ManualPlanAdoptionRecord",
+    "ManualPlanCheckRecord",
+    "ManualPlanCommitmentRecord",
+    "ManualPlanCommitmentResolutionRecord",
+    "ManualPlanFeedbackRecord",
+    "ManualPlanRecord",
+    "ManualPlanVersionRecord",
+]
