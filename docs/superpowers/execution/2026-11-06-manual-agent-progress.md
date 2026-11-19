@@ -1063,7 +1063,7 @@ T07 提交边界未变：未修改 worker/审计协调器；活动时间在返�
 - **计划语义与重验**：`ManualTradePlan` 语义指纹只绑定候选、策略、C3 精确版本引用、订单操作和市价最大不利价；不绑定报价观测/失效时刻。T12 `PlanningRequest.material_sha256()` 仍作为检查/清单的版本核验材料。限价计划重验可换新报价；市价最大不利价变化即拒绝重验并要求新版本/审核。
 - **readiness**：固定顺序派生，计划过期优先；必需 fail -> blocked，必需 unknown/缺失 -> needs_inputs，检查过期/池代次前进 -> needs_revalidation；未采纳且检查新鲜 -> ready_for_review；仅 adopted+active 且检查有效 -> ready_for_manual_execution；已报告执行/未知执行或已解决占用 -> expired。批准不把 fail/unknown 变绿。
 - **原子采纳**：coordinator 按资金池 -> 任务 -> 交互/计划取锁，核对 ANSWERED+approve、材料指纹、有效期、最新版本、当前代次和唯一占用，写入采纳+active 占用并应用交互，发 `interaction.applied` 安全事件；失败安全降级并保留草案，不写部分状态。
-- **占用与反馈**：`record_feedback` 固定 `user_reported`；缺退出/费用、部分成交或未知执行不计算净收益，未知/部分成交保留占用；完整闭合样本才计算成本后净收益。`resolve_commitment` 只接受未执行且无挂单明确声明，或覆盖原计划名义占用的最新完整资料承接；到期/取消不自动释放。资料/政策/反馈推进 generation，其他计划立即需重验。
+- **占用与反馈**：`record_feedback` 固定 `user_reported`；缺退出/费用、部分成交或未知执行不计算净收益，未知/部分成交保留占用；完整闭合样本才计算成本后净收益。`resolve_commitment` 只接受未执行且无挂单明确声明、覆盖原计划名义占用的最新完整资料承接，或引用本计划最新完整闭合执行反馈的已执行平仓；到期/取消不自动释放。资料/政策/反馈推进 generation，其他计划立即需重验。
 - **持久化**：`0028_manual_plans` 新前向迁移；计划/版本/检查/采纳/反馈/处理不可变，占用只允许 active/unresolved 单向解决；同池 active/unresolved 部分唯一索引 + 池行锁，不只是 UI 防重。
 - **边界**：不生成 `TradeIntent`、不发/撤单、不访问私有账户或真实资金；未接入 HTTP/前端/生产 lifespan；`ManualPlanView` 完整财务值仅在受限本地仓储读取，模型投影不含数量/金额/保证金。
 
@@ -1116,7 +1116,7 @@ T07 提交边界未变：未修改 worker/审计协调器；活动时间在返�
 - 使用独立 `.venv`（`uv sync --locked`）；专用 PostgreSQL 17 临时容器 `t13-test-postgres`，本机回环端口、固定测试库 `crypto_research_test` / 受限角色 `crypto_research_test_runner`，通过项目 `scripts.check_test_database` 只读身份预检；`TEST_DATABASE_URL` 只在测试进程注入，未指向业务库；验证后回收容器。
 - 未修改 `.env`、凭证或业务配置；未调用真实模型、真实 MCP、私有账户或交易执行；所有财务/规则/费率均为合成资料。
 - 本轮未执行前端 lint/typecheck/Vitest/build、浏览器 e2e、HTTP/SSE 或生产 lifespan；原因是 T13 只交付后端规划/采纳/占用模块，未接入 T14 API/前端/装配。
-- 审查请求：`docs/superpowers/reviews/manual-agent/T13-review-request.md`；当前 `review_status=awaiting_review`，不得自行标记正式审查通过或进入 T14。
+- 审查请求：首轮 `T13-review-request.md`；报告 `T13-review-result.md`；第一次复审 `T13-rereview-request.md` / `T13-rereview-a4f04d4.md`；第二次复审 `T13-rereview-request-b3104ca.md`。当前 `review_status=awaiting_review`，不得自行标记正式审查通过或进入 T14。
 
 ## 后续接续规则
 
