@@ -1,7 +1,7 @@
 # T13 审查请求：规划服务、可实施状态、跨计划占用与手工反馈
 
 - 审查单元：T13（D4-P）
-- 请求状态：开发自测 `verified`；正式审查 `awaiting_review`（未预填通过）
+- 请求状态：开发自测 `verified`；首轮正式审查 `changes_requested`（报告 `T13-review-result.md`）；修复后复审请求见 `T13-rereview-request.md`（`implementation tip=a4f04d4`）
 - 日期：2026-11-19
 - 执行模型：环境提供 `PI_PROVIDER=deepseek`、`PI_MODEL=deepseek-flash`、`PI_REASONING_LEVEL=max`；模型自评不构成产品/质量验收。
 - 文档版本：需求 v2.0、架构 v2.0、实施计划 v1.1、实施契约 v1.1、跨模型交接 v1.1、开发模型提示词 v1.0；项目状态 `docs/project-status.md` 已同步 T13 自测状态。
