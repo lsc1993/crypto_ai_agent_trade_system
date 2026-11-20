@@ -178,6 +178,11 @@ class ManualPlanCommitmentRecord(Base):
         ),
         CheckConstraint("pool_generation >= 0", name="ck_manual_plan_commitment_generation"),
         CheckConstraint(
+            "(risk_hold = false AND risk_hold_feedback_id IS NULL) OR "
+            "(risk_hold = true AND risk_hold_feedback_id IS NOT NULL)",
+            name="ck_manual_plan_commitment_risk_hold",
+        ),
+        CheckConstraint(
             "(state IN ('active','unresolved') AND resolved_at IS NULL "
             "AND resolution_id IS NULL AND resolution_kind IS NULL) OR "
             "(state = 'released_unexecuted' AND resolved_at IS NOT NULL "
@@ -192,6 +197,18 @@ class ManualPlanCommitmentRecord(Base):
             name="ck_manual_plan_commitment_shape",
         ),
         UniqueConstraint("plan_id", name="uq_manual_plan_commitments_plan"),
+        ForeignKeyConstraint(
+            ["risk_hold_feedback_id", "plan_id", "workspace_id", "risk_hold"],
+            [
+                "manual_plan_feedback.id",
+                "manual_plan_feedback.plan_id",
+                "manual_plan_feedback.workspace_id",
+                "manual_plan_feedback.remaining_risk_retained",
+            ],
+            name="fk_manual_plan_commitments_risk_feedback",
+            deferrable=True,
+            initially="DEFERRED",
+        ),
         ForeignKeyConstraint(
             ["resolution_id", "resolution_kind", "id", "plan_id", "pool_id"],
             [
@@ -232,7 +249,10 @@ class ManualPlanCommitmentRecord(Base):
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     resolution_id: Mapped[UUID | None] = mapped_column(PostgreSQLUUID(as_uuid=True))
     resolution_kind: Mapped[str | None] = mapped_column(String(32))
-    risk_hold: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    risk_hold: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    risk_hold_feedback_id: Mapped[UUID | None] = mapped_column(PostgreSQLUUID(as_uuid=True))
 
 
 # 用户报告的执行反馈；source_type 固定 user_reported，net_profit 为空表示未知/不完整。
@@ -258,6 +278,13 @@ class ManualPlanFeedbackRecord(Base):
             "plan_id",
             "workspace_id",
             name="uq_manual_plan_feedback_link",
+        ),
+        UniqueConstraint(
+            "id",
+            "plan_id",
+            "workspace_id",
+            "remaining_risk_retained",
+            name="uq_manual_plan_feedback_risk_link",
         ),
         UniqueConstraint(
             "plan_id",

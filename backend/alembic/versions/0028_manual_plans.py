@@ -201,6 +201,7 @@ def upgrade() -> None:
         sa.Column("resolution_id", postgresql.UUID(as_uuid=True)),
         sa.Column("resolution_kind", sa.String(32)),
         sa.Column("risk_hold", sa.Boolean(), nullable=False, server_default=sa.text("false")),
+        sa.Column("risk_hold_feedback_id", postgresql.UUID(as_uuid=True)),
         sa.CheckConstraint(
             f"state IN ({_COMMITMENT_STATES})", name="ck_manual_plan_commitment_state"
         ),
@@ -209,6 +210,11 @@ def upgrade() -> None:
             name="ck_manual_plan_commitment_basis",
         ),
         sa.CheckConstraint("pool_generation >= 0", name="ck_manual_plan_commitment_generation"),
+        sa.CheckConstraint(
+            "(risk_hold = false AND risk_hold_feedback_id IS NULL) OR "
+            "(risk_hold = true AND risk_hold_feedback_id IS NOT NULL)",
+            name="ck_manual_plan_commitment_risk_hold",
+        ),
         sa.CheckConstraint(
             "(state IN ('active','unresolved') AND resolved_at IS NULL "
             "AND resolution_id IS NULL AND resolution_kind IS NULL) OR "
@@ -357,6 +363,13 @@ def upgrade() -> None:
             name="uq_manual_plan_feedback_link",
         ),
         sa.UniqueConstraint(
+            "id",
+            "plan_id",
+            "workspace_id",
+            "remaining_risk_retained",
+            name="uq_manual_plan_feedback_risk_link",
+        ),
+        sa.UniqueConstraint(
             "plan_id",
             "sequence",
             name="uq_manual_plan_feedback_sequence",
@@ -367,6 +380,15 @@ def upgrade() -> None:
         "ix_manual_plan_feedback_plan_created",
         "manual_plan_feedback",
         ["workspace_id", "plan_id", "created_at"],
+    )
+    op.create_foreign_key(
+        "fk_manual_plan_commitments_risk_feedback",
+        "manual_plan_commitments",
+        "manual_plan_feedback",
+        ["risk_hold_feedback_id", "plan_id", "workspace_id", "risk_hold"],
+        ["id", "plan_id", "workspace_id", "remaining_risk_retained"],
+        deferrable=True,
+        initially="DEFERRED",
     )
     op.create_foreign_key(
         "fk_manual_plan_resolutions_feedback",
@@ -417,36 +439,51 @@ def upgrade() -> None:
                 RAISE EXCEPTION 'manual plan commitment is immutable';
             END IF;
             IF (to_jsonb(OLD) - 'state' - 'updated_at' - 'resolved_at' - 'resolution_id'
-                              - 'resolution_kind' - 'risk_hold')
+                              - 'resolution_kind' - 'risk_hold' - 'risk_hold_feedback_id')
                IS DISTINCT FROM
                (to_jsonb(NEW) - 'state' - 'updated_at' - 'resolved_at' - 'resolution_id'
-                              - 'resolution_kind' - 'risk_hold') THEN
+                              - 'resolution_kind' - 'risk_hold' - 'risk_hold_feedback_id') THEN
                 RAISE EXCEPTION 'manual plan commitment identity is immutable';
             END IF;
             -- 迟到执行反馈可以从未执行释放回到 unresolved 重新占用；
             -- 不重新出现 resolved 依据，必须清空 resolution/resolved 时间。
             IF OLD.state = 'unresolved' AND NEW.state = 'unresolved' THEN
-                IF NEW.risk_hold IS NOT TRUE
+                IF NEW.risk_hold IS NOT TRUE OR NEW.risk_hold_feedback_id IS NULL
                    OR NEW.resolved_at IS NOT NULL OR NEW.resolution_id IS NOT NULL
                    OR NEW.resolution_kind IS NOT NULL THEN
                     RAISE EXCEPTION 'unresolved same-state update only marks risk hold';
                 END IF;
                 RETURN NEW;
             END IF;
-            IF OLD.state IN ('released_unexecuted', 'resolved_after_execution') THEN
+            IF OLD.state IN (
+                'released_unexecuted', 'resolved_after_execution',
+                'resolved_to_declaration'
+            ) THEN
                 IF NEW.state = OLD.state THEN
+                    IF NEW.resolution_id IS DISTINCT FROM OLD.resolution_id THEN
+                        -- 允许用新的完整依据替换迟到风险处理，必须清除旧 hold。
+                        IF NEW.resolved_at IS NULL OR NEW.resolution_kind IS NULL
+                           OR NEW.risk_hold IS TRUE
+                           OR NEW.risk_hold_feedback_id IS NOT NULL THEN
+                            RAISE EXCEPTION 'new same-state basis is invalid';
+                        END IF;
+                        RETURN NEW;
+                    END IF;
                     -- 仅允许记录未协调风险标记，处理依据和终态时间不变。
-                    IF NEW.risk_hold IS NOT TRUE
+                    IF NEW.risk_hold IS NOT TRUE OR NEW.risk_hold_feedback_id IS NULL
                        OR NEW.resolved_at IS DISTINCT FROM OLD.resolved_at
-                       OR NEW.resolution_id IS DISTINCT FROM OLD.resolution_id
                        OR NEW.resolution_kind IS DISTINCT FROM OLD.resolution_kind THEN
                         RAISE EXCEPTION 'same-state update only marks risk hold';
                     END IF;
                     RETURN NEW;
                 END IF;
+                IF OLD.state = 'resolved_to_declaration' AND NEW.state = 'unresolved' THEN
+                    RAISE EXCEPTION 'carried plan cannot be reopened by feedback';
+                END IF;
                 IF NEW.state = 'unresolved' THEN
                     IF NEW.resolved_at IS NOT NULL OR NEW.resolution_id IS NOT NULL
-                       OR NEW.resolution_kind IS NOT NULL OR NEW.risk_hold IS NOT TRUE THEN
+                       OR NEW.resolution_kind IS NOT NULL OR NEW.risk_hold IS NOT TRUE
+                       OR NEW.risk_hold_feedback_id IS NULL THEN
                         RAISE EXCEPTION 'reopened commitment requires unreconciled risk';
                     END IF;
                     RETURN NEW;

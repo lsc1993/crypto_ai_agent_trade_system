@@ -7,7 +7,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from typing import cast
 from uuid import UUID, uuid4
 
@@ -63,6 +63,7 @@ from app.trade_planning.commitments import (
     CommitmentResolutionReceipt,
 )
 from app.trade_planning.contracts import (
+    CALCULATION_PRECISION,
     PLANNING_CHECK_NAMES,
     ManualChecklist,
     ManualPlanView,
@@ -494,6 +495,7 @@ class SqlAlchemyManualPlanRepository:
                 )
                 partial = feedback.is_partial
                 remaining = _remaining_risk(feedback, net_profit)
+                feedback_id = uuid4()
                 # 已释放/已平仓后的矛盾反馈：空槽时重占用；已有其他占用时把该占用
                 # 置为 unresolved，保留审计并阻断其继续显示可实施，不能伪造“已保留风险”。
                 if (
@@ -503,10 +505,7 @@ class SqlAlchemyManualPlanRepository:
                         PlanCommitmentState.RESOLVED_AFTER_EXECUTION.value,
                     }
                     and feedback.executed is not False
-                    and (
-                        commitment.state == PlanCommitmentState.RELEASED_UNEXECUTED.value
-                        or remaining
-                    )
+                    and remaining
                 ):
                     other = await session.scalar(
                         select(ManualPlanCommitmentRecord)
@@ -520,6 +519,7 @@ class SqlAlchemyManualPlanRepository:
                     if other is None:
                         commitment.state = PlanCommitmentState.UNRESOLVED.value
                         commitment.risk_hold = True
+                        commitment.risk_hold_feedback_id = feedback_id
                         commitment.resolved_at = None
                         commitment.resolution_id = None
                         commitment.resolution_kind = None
@@ -528,7 +528,6 @@ class SqlAlchemyManualPlanRepository:
                         other.state = PlanCommitmentState.UNRESOLVED.value
                         other.updated_at = now
                 new_generation = pool.generation + 1
-                feedback_id = uuid4()
                 previous_sequence = await session.scalar(
                     select(func.max(ManualPlanFeedbackRecord.sequence)).where(
                         ManualPlanFeedbackRecord.plan_id == plan_row.id
@@ -564,6 +563,7 @@ class SqlAlchemyManualPlanRepository:
                     commitment.updated_at = now
                 if remaining:
                     commitment.risk_hold = True
+                    commitment.risk_hold_feedback_id = feedback_id
                 pool.generation = new_generation
                 pool.updated_at = now
                 return PlanningFeedbackReceipt(
@@ -715,11 +715,6 @@ class SqlAlchemyManualPlanRepository:
                             "占用已处理，不能重复或反向处理",
                             code="plan_commitment_resolved",
                         )
-                    if commitment.state == PlanCommitmentState.RESOLVED_TO_DECLARATION.value:
-                        raise ManualPlanConflictError(
-                            "占用已承接处理",
-                            code="plan_commitment_resolved",
-                        )
                     if resolution.kind is CommitmentResolutionKind.CARRIED_BY_DECLARED_EXPOSURE:
                         if not commitment.risk_hold:
                             raise ManualPlanConflictError(
@@ -742,13 +737,21 @@ class SqlAlchemyManualPlanRepository:
                         )
                     ).all()
                 )
-                if resolution.kind is CommitmentResolutionKind.UNEXECUTED_NO_ORDERS and (
-                    commitment.risk_hold or risk_holds
-                ):
-                    raise ManualPlanConflictError(
-                        "资金池仍有未协调的迟到执行风险",
-                        code="plan_risk_unreconciled",
-                    )
+                if resolution.kind is CommitmentResolutionKind.UNEXECUTED_NO_ORDERS:
+                    if await _has_executed_feedback(
+                        session,
+                        workspace_id=workspace_id,
+                        plan_id=plan_row.id,
+                    ):
+                        raise ManualPlanConflictError(
+                            "已有执行反馈，不能按未执行释放",
+                            code="plan_risk_unreconciled",
+                        )
+                    if risk_holds:
+                        raise ManualPlanConflictError(
+                            "资金池仍有未协调的迟到执行风险",
+                            code="plan_risk_unreconciled",
+                        )
                 latest_version_id = await session.scalar(
                     select(ManualPlanVersionRecord.id)
                     .where(ManualPlanVersionRecord.plan_id == plan_row.id)
@@ -823,6 +826,7 @@ class SqlAlchemyManualPlanRepository:
                 commitment.resolution_id = resolution_id
                 commitment.resolution_kind = resolution.kind.value
                 commitment.risk_hold = False
+                commitment.risk_hold_feedback_id = None
                 pool.generation = new_generation
                 pool.updated_at = now
                 return CommitmentResolutionReceipt(
@@ -1005,6 +1009,14 @@ async def apply_plan_adoption(
     )
     if occupied is not None:
         return AdoptionApplication("plan_commitment_conflict", plan.plan_id, interaction_id)
+    risk_hold = await session.scalar(
+        select(ManualPlanCommitmentRecord).where(
+            ManualPlanCommitmentRecord.pool_id == plan.pool_id,
+            ManualPlanCommitmentRecord.risk_hold.is_(True),
+        )
+    )
+    if risk_hold is not None:
+        return AdoptionApplication("plan_risk_unreconciled", plan.plan_id, interaction_id)
     readiness = derive_readiness(
         plan,
         checks,
@@ -1048,6 +1060,7 @@ async def apply_plan_adoption(
             resolution_id=None,
             resolution_kind=None,
             risk_hold=False,
+            risk_hold_feedback_id=None,
         )
     )
     interaction.status = InteractionStatus.APPLIED.value
@@ -1502,6 +1515,24 @@ def _remaining_risk(feedback: ExecutionFeedback, net_profit: Decimal | None) -> 
     return True
 
 
+async def _has_executed_feedback(
+    session: AsyncSession,
+    *,
+    workspace_id: UUID,
+    plan_id: UUID,
+) -> bool:
+    count = await session.scalar(
+        select(func.count())
+        .select_from(ManualPlanFeedbackRecord)
+        .where(
+            ManualPlanFeedbackRecord.workspace_id == workspace_id,
+            ManualPlanFeedbackRecord.plan_id == plan_id,
+            ManualPlanFeedbackRecord.executed.is_(True),
+        )
+    )
+    return bool(count)
+
+
 async def _matching_resolution(
     session: AsyncSession,
     *,
@@ -1593,6 +1624,18 @@ async def _validate_closed_feedback(
         )
 
 
+def carryover_is_covered(
+    *,
+    declared: Decimal,
+    plan_notional: Decimal,
+    used_notional: Decimal,
+) -> bool:
+    # 显式高精度避免 30+18 位金额在默认 Decimal 上下文中被舍入放行。
+    with localcontext() as context:
+        context.prec = CALCULATION_PRECISION
+        return declared >= plan_notional + used_notional
+
+
 async def _validate_carryover(
     session: AsyncSession,
     *,
@@ -1659,9 +1702,11 @@ async def _validate_carryover(
             "承接资料没有实际仓位/挂单占用",
             code="plan_carryover_incomplete",
         )
-    declared_notional = (profile.existing_position_notional or 0) + (
-        profile.open_order_notional or 0
-    )
+    with localcontext() as context:
+        context.prec = CALCULATION_PRECISION
+        declared_notional = (profile.existing_position_notional or Decimal("0")) + (
+            profile.open_order_notional or Decimal("0")
+        )
     prior_resolutions = list(
         (
             await session.scalars(
@@ -1673,22 +1718,28 @@ async def _validate_carryover(
             )
         ).all()
     )
-    used_notional = Decimal("0")
-    for prior in prior_resolutions:
-        prior_version = await session.scalar(
-            select(ManualPlanVersionRecord)
-            .where(ManualPlanVersionRecord.plan_id == prior.plan_id)
-            .order_by(ManualPlanVersionRecord.version.desc())
-            .limit(1)
-        )
-        if prior_version is not None:
-            prior_plan, _, _ = _stored_payload(prior_version.document)
-            used_notional += prior_plan.notional
-    if declared_notional < plan_notional + used_notional:
-        raise ManualPlanConflictError(
-            "承接资料的名义占用未覆盖原计划或已被其他处理占用",
-            code="plan_carryover_incomplete",
-        )
+    with localcontext() as context:
+        context.prec = CALCULATION_PRECISION
+        used_notional = Decimal("0")
+        for prior in prior_resolutions:
+            prior_version = await session.scalar(
+                select(ManualPlanVersionRecord)
+                .where(ManualPlanVersionRecord.plan_id == prior.plan_id)
+                .order_by(ManualPlanVersionRecord.version.desc())
+                .limit(1)
+            )
+            if prior_version is not None:
+                prior_plan, _, _ = _stored_payload(prior_version.document)
+                used_notional += prior_plan.notional
+        if not carryover_is_covered(
+            declared=declared_notional,
+            plan_notional=plan_notional,
+            used_notional=used_notional,
+        ):
+            raise ManualPlanConflictError(
+                "承接资料的名义占用未覆盖原计划或已被其他处理占用",
+                code="plan_carryover_incomplete",
+            )
     latest = await session.scalar(
         select(PlanningProfileRecord)
         .where(
@@ -1723,6 +1774,7 @@ def _material_refs_include(values: object, plan_ref: ArtifactRef) -> bool:
 
 __all__ = [
     "AdoptionApplication",
+    "carryover_is_covered",
     "SqlAlchemyManualPlanRepository",
     "apply_plan_adoption",
     "lock_manual_plan_pool",

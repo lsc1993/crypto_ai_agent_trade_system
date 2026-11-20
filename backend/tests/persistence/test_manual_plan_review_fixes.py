@@ -1298,3 +1298,280 @@ async def test_multiple_risk_holds_carry_one_by_one_without_double_counting(
             ),
         )
     assert error.value.code == "plan_carryover_incomplete"
+
+
+@pytest.mark.asyncio
+async def test_adoption_rejects_pool_risk_hold_until_a_reconciled(
+    migrated_database: MigratedDatabase,
+) -> None:
+    workspace = uuid4()
+    repository = _plans(migrated_database)
+    _, plan_a_ref, _ = await _adopt_plan(migrated_database, workspace, build_fixture())
+    await repository.resolve_commitment(
+        workspace,
+        CommitmentResolution(
+            request_id=uuid4(),
+            plan_ref=plan_a_ref,
+            expected_pool_generation=1,
+            kind=CommitmentResolutionKind.UNEXECUTED_NO_ORDERS,
+            user_statement="A 未执行且无挂单",
+            reported_unexecuted=True,
+            reported_no_open_orders=True,
+            checked_exchange_state=True,
+        ),
+    )
+    fixture_b = build_fixture(request=build_request(refs_generation=2))
+    _, plan_b_ref, _ = await _adopt_plan(migrated_database, workspace, fixture_b, seed=False)
+    await repository.record_feedback(
+        workspace,
+        _feedback(plan_a_ref, expected_generation=2, exit_quantity=Decimal("0.4")),
+    )
+    b_complete = await repository.record_feedback(
+        workspace, _feedback(plan_b_ref, expected_generation=3)
+    )
+    await repository.resolve_commitment(
+        workspace,
+        CommitmentResolution(
+            request_id=uuid4(),
+            plan_ref=plan_b_ref,
+            expected_pool_generation=4,
+            kind=CommitmentResolutionKind.CLOSED_AFTER_EXECUTION,
+            user_statement="B 完整平仓且无挂单",
+            reported_fully_closed=True,
+            reported_no_open_orders=True,
+            checked_exchange_state=True,
+            execution_feedback_id=b_complete.feedback_id,
+        ),
+    )
+    fixture_c = build_fixture(request=build_request(refs_generation=5))
+    await _adopt_plan(migrated_database, workspace, fixture_c, seed=False)
+    view_c = await repository.read(workspace, fixture_c.plan.plan_id)
+    assert view_c is not None and view_c.adoption is None
+    assert view_c.readiness is not PlanReadiness.READY_FOR_MANUAL_EXECUTION
+
+    a_complete = await repository.record_feedback(
+        workspace, _feedback(plan_a_ref, expected_generation=5)
+    )
+    await repository.resolve_commitment(
+        workspace,
+        CommitmentResolution(
+            request_id=uuid4(),
+            plan_ref=plan_a_ref,
+            expected_pool_generation=6,
+            kind=CommitmentResolutionKind.CLOSED_AFTER_EXECUTION,
+            user_statement="A 完整平仓且无挂单",
+            reported_fully_closed=True,
+            reported_no_open_orders=True,
+            checked_exchange_state=True,
+            execution_feedback_id=a_complete.feedback_id,
+        ),
+    )
+    fixture_d = build_fixture(request=build_request(refs_generation=7))
+    await _adopt_plan(migrated_database, workspace, fixture_d, seed=False)
+    view_d = await repository.read(workspace, fixture_d.plan.plan_id)
+    assert view_d is not None and view_d.adoption is not None
+    assert view_d.commitment is not None
+    assert view_d.commitment.state is PlanCommitmentState.ACTIVE
+
+
+@pytest.mark.asyncio
+async def test_new_complete_basis_can_replace_late_risk_after_close(
+    migrated_database: MigratedDatabase,
+) -> None:
+    workspace = uuid4()
+    repository = _plans(migrated_database)
+    _, plan_a_ref, _ = await _adopt_plan(migrated_database, workspace, build_fixture())
+    first_complete = await repository.record_feedback(
+        workspace, _feedback(plan_a_ref, expected_generation=1)
+    )
+    await repository.resolve_commitment(
+        workspace,
+        CommitmentResolution(
+            request_id=uuid4(),
+            plan_ref=plan_a_ref,
+            expected_pool_generation=2,
+            kind=CommitmentResolutionKind.CLOSED_AFTER_EXECUTION,
+            user_statement="A 首次完整平仓",
+            reported_fully_closed=True,
+            reported_no_open_orders=True,
+            checked_exchange_state=True,
+            execution_feedback_id=first_complete.feedback_id,
+        ),
+    )
+    fixture_b = build_fixture(request=build_request(refs_generation=3))
+    await _adopt_plan(migrated_database, workspace, fixture_b, seed=False)
+    await repository.record_feedback(
+        workspace,
+        _feedback(plan_a_ref, expected_generation=3, exit_quantity=Decimal("0.4")),
+    )
+    second_complete = await repository.record_feedback(
+        workspace, _feedback(plan_a_ref, expected_generation=4)
+    )
+    receipt = await repository.resolve_commitment(
+        workspace,
+        CommitmentResolution(
+            request_id=uuid4(),
+            plan_ref=plan_a_ref,
+            expected_pool_generation=5,
+            kind=CommitmentResolutionKind.CLOSED_AFTER_EXECUTION,
+            user_statement="A 用新的完整反馈关闭迟到风险",
+            reported_fully_closed=True,
+            reported_no_open_orders=True,
+            checked_exchange_state=True,
+            execution_feedback_id=second_complete.feedback_id,
+        ),
+    )
+    assert receipt.state is PlanCommitmentState.RESOLVED_AFTER_EXECUTION
+    view = await repository.read(workspace, fixture_b.plan.plan_id)
+    assert view is not None and view.commitment is not None
+    assert view.commitment.state is PlanCommitmentState.UNRESOLVED
+
+
+@pytest.mark.asyncio
+async def test_late_feedback_after_carried_is_recorded_and_idempotent(
+    migrated_database: MigratedDatabase,
+) -> None:
+    from tests.trade_planning.planning_fixtures import (
+        cost_defaults,
+        margin_defaults,
+        profile_defaults,
+    )
+
+    workspace = uuid4()
+    repository = _plans(migrated_database)
+    _, plan_ref, _ = await _adopt_plan(migrated_database, workspace, build_fixture())
+    await repository.record_feedback(
+        workspace,
+        _feedback(plan_ref, expected_generation=1, exit_quantity=Decimal("0.4")),
+    )
+    profile = await PlanningInputService(
+        SqlAlchemyPlanningInputRepository(
+            migrated_database.session_factory,
+            clock=lambda: NOW,
+        ),
+        clock=lambda: NOW,
+    ).create_profile(
+        workspace,
+        PlanningProfileDraft.model_validate(
+            {
+                **profile_defaults(),
+                "existing_position_notional": "200",
+                "existing_position_margin": "100",
+                "existing_position_risk": "5",
+                "costs": cost_defaults(),
+                "margin_evidence": margin_defaults(),
+            }
+        ),
+        request_id=uuid4(),
+        expected_generation=2,
+    )
+    await repository.resolve_commitment(
+        workspace,
+        CommitmentResolution(
+            request_id=uuid4(),
+            plan_ref=plan_ref,
+            expected_pool_generation=3,
+            kind=CommitmentResolutionKind.CARRIED_BY_DECLARED_EXPOSURE,
+            user_statement="承接 A 的仓位",
+            new_profile_ref=profile.ref,
+        ),
+    )
+    feedback = _feedback(plan_ref, expected_generation=4, exit_quantity=Decimal("0.2"))
+    first = await repository.record_feedback(workspace, feedback)
+    second = await repository.record_feedback(workspace, feedback)
+    assert first.feedback_id == second.feedback_id
+    history = await repository.list_feedback(workspace, first.plan_id)
+    assert len(history) == 2
+
+
+@pytest.mark.asyncio
+async def test_unknown_execution_can_be_clarified_as_unexecuted(
+    migrated_database: MigratedDatabase,
+) -> None:
+    workspace = uuid4()
+    repository = _plans(migrated_database)
+    _, plan_ref, _ = await _adopt_plan(migrated_database, workspace, build_fixture())
+    await repository.record_feedback(
+        workspace,
+        _feedback(
+            plan_ref,
+            executed=None,
+            entry_quantity=None,
+            entry_price=None,
+            entry_fee=None,
+            exit_quantity=None,
+            exit_price=None,
+            exit_fee=None,
+            expected_generation=1,
+        ),
+    )
+    receipt = await repository.resolve_commitment(
+        workspace,
+        CommitmentResolution(
+            request_id=uuid4(),
+            plan_ref=plan_ref,
+            expected_pool_generation=2,
+            kind=CommitmentResolutionKind.UNEXECUTED_NO_ORDERS,
+            user_statement="核对交易所后确认未执行且无挂单",
+            reported_unexecuted=True,
+            reported_no_open_orders=True,
+            checked_exchange_state=True,
+        ),
+    )
+    assert receipt.state is PlanCommitmentState.RELEASED_UNEXECUTED
+
+
+@pytest.mark.asyncio
+async def test_reopen_requires_verifiable_risk_feedback(
+    migrated_database: MigratedDatabase,
+) -> None:
+    factory = migrated_database.session_factory
+    workspace = uuid4()
+    _, plan_ref, fixture = await _adopt_plan(migrated_database, workspace, build_fixture())
+    repository = _plans(migrated_database)
+    await repository.resolve_commitment(
+        workspace,
+        CommitmentResolution(
+            request_id=uuid4(),
+            plan_ref=plan_ref,
+            expected_pool_generation=1,
+            kind=CommitmentResolutionKind.UNEXECUTED_NO_ORDERS,
+            user_statement="未执行且无挂单",
+            reported_unexecuted=True,
+            reported_no_open_orders=True,
+            checked_exchange_state=True,
+        ),
+    )
+
+    with pytest.raises(DBAPIError):
+        async with factory() as session, session.begin():
+            await session.execute(
+                update(ManualPlanCommitmentRecord)
+                .where(ManualPlanCommitmentRecord.plan_id == fixture.plan.plan_id)
+                .values(
+                    state="unresolved",
+                    resolved_at=None,
+                    resolution_id=None,
+                    resolution_kind=None,
+                    risk_hold=True,
+                    risk_hold_feedback_id=None,
+                )
+            )
+
+
+def test_carryover_precision_boundary() -> None:
+    from app.infrastructure.persistence.manual_plan_repository import (
+        carryover_is_covered,
+    )
+
+    plan = Decimal("100000000000")
+    assert carryover_is_covered(
+        declared=Decimal("200000000000"),
+        plan_notional=plan,
+        used_notional=plan,
+    )
+    assert not carryover_is_covered(
+        declared=Decimal("199999999999.999999999999999999"),
+        plan_notional=plan,
+        used_notional=plan,
+    )
