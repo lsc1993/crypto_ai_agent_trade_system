@@ -496,6 +496,12 @@ class SqlAlchemyManualPlanRepository:
                 partial = feedback.is_partial
                 remaining = _remaining_risk(feedback, net_profit)
                 feedback_id = uuid4()
+                previous_sequence = await session.scalar(
+                    select(func.max(ManualPlanFeedbackRecord.sequence)).where(
+                        ManualPlanFeedbackRecord.plan_id == plan_row.id
+                    )
+                )
+                feedback_sequence = (previous_sequence or 0) + 1
                 # 已释放/已平仓后的矛盾反馈：空槽时重占用；已有其他占用时把该占用
                 # 置为 unresolved，保留审计并阻断其继续显示可实施，不能伪造“已保留风险”。
                 if (
@@ -520,6 +526,7 @@ class SqlAlchemyManualPlanRepository:
                         commitment.state = PlanCommitmentState.UNRESOLVED.value
                         commitment.risk_hold = True
                         commitment.risk_hold_feedback_id = feedback_id
+                        commitment.risk_hold_feedback_sequence = feedback_sequence
                         commitment.resolved_at = None
                         commitment.resolution_id = None
                         commitment.resolution_kind = None
@@ -528,18 +535,13 @@ class SqlAlchemyManualPlanRepository:
                         other.state = PlanCommitmentState.UNRESOLVED.value
                         other.updated_at = now
                 new_generation = pool.generation + 1
-                previous_sequence = await session.scalar(
-                    select(func.max(ManualPlanFeedbackRecord.sequence)).where(
-                        ManualPlanFeedbackRecord.plan_id == plan_row.id
-                    )
-                )
                 session.add(
                     ManualPlanFeedbackRecord(
                         id=feedback_id,
                         workspace_id=workspace_id,
                         plan_id=plan_row.id,
                         plan_version_id=version.id,
-                        sequence=(previous_sequence or 0) + 1,
+                        sequence=feedback_sequence,
                         request_id=feedback.request_id,
                         request_sha256=request_sha,
                         expected_pool_generation=feedback.expected_pool_generation,
@@ -561,9 +563,13 @@ class SqlAlchemyManualPlanRepository:
                 ):
                     commitment.state = PlanCommitmentState.UNRESOLVED.value
                     commitment.updated_at = now
-                if remaining:
+                if remaining or (
+                    commitment.state == PlanCommitmentState.RELEASED_UNEXECUTED.value
+                    and feedback.executed is not False
+                ):
                     commitment.risk_hold = True
                     commitment.risk_hold_feedback_id = feedback_id
+                    commitment.risk_hold_feedback_sequence = feedback_sequence
                 pool.generation = new_generation
                 pool.updated_at = now
                 return PlanningFeedbackReceipt(
@@ -711,10 +717,20 @@ class SqlAlchemyManualPlanRepository:
                 occupying = commitment.state in _OCCUPYING_STATES
                 if not occupying:
                     if resolution.kind is CommitmentResolutionKind.UNEXECUTED_NO_ORDERS:
-                        raise ManualPlanConflictError(
-                            "占用已处理，不能重复或反向处理",
-                            code="plan_commitment_resolved",
-                        )
+                        if not commitment.risk_hold:
+                            raise ManualPlanConflictError(
+                                "占用已处理，不能重复或反向处理",
+                                code="plan_commitment_resolved",
+                            )
+                        if await _has_executed_feedback(
+                            session,
+                            workspace_id=workspace_id,
+                            plan_id=plan_row.id,
+                        ):
+                            raise ManualPlanConflictError(
+                                "已有执行反馈，不能按未执行释放",
+                                code="plan_risk_unreconciled",
+                            )
                     if resolution.kind is CommitmentResolutionKind.CARRIED_BY_DECLARED_EXPOSURE:
                         if not commitment.risk_hold:
                             raise ManualPlanConflictError(
@@ -827,6 +843,7 @@ class SqlAlchemyManualPlanRepository:
                 commitment.resolution_kind = resolution.kind.value
                 commitment.risk_hold = False
                 commitment.risk_hold_feedback_id = None
+                commitment.risk_hold_feedback_sequence = None
                 pool.generation = new_generation
                 pool.updated_at = now
                 return CommitmentResolutionReceipt(
@@ -1061,6 +1078,7 @@ async def apply_plan_adoption(
             resolution_kind=None,
             risk_hold=False,
             risk_hold_feedback_id=None,
+            risk_hold_feedback_sequence=None,
         )
     )
     interaction.status = InteractionStatus.APPLIED.value
@@ -1684,6 +1702,30 @@ async def _validate_carryover(
             "承接资料不完整或不属于同一产品/资金池",
             code="plan_carryover_incomplete",
         )
+    commitment = await session.scalar(
+        select(ManualPlanCommitmentRecord).where(ManualPlanCommitmentRecord.plan_id == plan_row.id)
+    )
+    if commitment is not None and commitment.risk_hold:
+        risk_feedback = await session.get(
+            ManualPlanFeedbackRecord, commitment.risk_hold_feedback_id
+        )
+        if risk_feedback is None:
+            raise ManualPlanConflictError(
+                "风险反馈不存在",
+                code="plan_carryover_incomplete",
+            )
+        try:
+            risk_document = ExecutionFeedback.model_validate(risk_feedback.document)
+        except (ValidationError, ValueError, TypeError) as error:
+            raise ManualPlanConflictError(
+                "风险反馈正文不合法",
+                code="plan_carryover_incomplete",
+            ) from error
+        if risk_document.entry_at is None or profile.declared_at < risk_document.entry_at:
+            raise ManualPlanConflictError(
+                "承接资料的声明时间早于本次成交，不能覆盖新风险",
+                code="plan_carryover_incomplete",
+            )
     values = (
         profile.existing_position_notional,
         profile.existing_position_margin,

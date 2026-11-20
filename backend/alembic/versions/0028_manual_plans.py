@@ -202,6 +202,7 @@ def upgrade() -> None:
         sa.Column("resolution_kind", sa.String(32)),
         sa.Column("risk_hold", sa.Boolean(), nullable=False, server_default=sa.text("false")),
         sa.Column("risk_hold_feedback_id", postgresql.UUID(as_uuid=True)),
+        sa.Column("risk_hold_feedback_sequence", sa.Integer()),
         sa.CheckConstraint(
             f"state IN ({_COMMITMENT_STATES})", name="ck_manual_plan_commitment_state"
         ),
@@ -211,8 +212,10 @@ def upgrade() -> None:
         ),
         sa.CheckConstraint("pool_generation >= 0", name="ck_manual_plan_commitment_generation"),
         sa.CheckConstraint(
-            "(risk_hold = false AND risk_hold_feedback_id IS NULL) OR "
-            "(risk_hold = true AND risk_hold_feedback_id IS NOT NULL)",
+            "(risk_hold = false AND risk_hold_feedback_id IS NULL "
+            "AND risk_hold_feedback_sequence IS NULL) OR "
+            "(risk_hold = true AND risk_hold_feedback_id IS NOT NULL "
+            "AND risk_hold_feedback_sequence >= 1)",
             name="ck_manual_plan_commitment_risk_hold",
         ),
         sa.CheckConstraint(
@@ -385,8 +388,8 @@ def upgrade() -> None:
         "fk_manual_plan_commitments_risk_feedback",
         "manual_plan_commitments",
         "manual_plan_feedback",
-        ["risk_hold_feedback_id", "plan_id", "workspace_id", "risk_hold"],
-        ["id", "plan_id", "workspace_id", "remaining_risk_retained"],
+        ["risk_hold_feedback_id", "plan_id", "workspace_id"],
+        ["id", "plan_id", "workspace_id"],
         deferrable=True,
         initially="DEFERRED",
     )
@@ -434,16 +437,58 @@ def upgrade() -> None:
         RETURNS trigger
         LANGUAGE plpgsql
         AS $$
+        DECLARE
+            old_resolution_seq integer;
+            new_resolution_seq integer;
+            old_risk_seq integer;
+            new_risk_seq integer;
         BEGIN
             IF TG_OP = 'DELETE' THEN
                 RAISE EXCEPTION 'manual plan commitment is immutable';
             END IF;
             IF (to_jsonb(OLD) - 'state' - 'updated_at' - 'resolved_at' - 'resolution_id'
-                              - 'resolution_kind' - 'risk_hold' - 'risk_hold_feedback_id')
+                              - 'resolution_kind' - 'risk_hold' - 'risk_hold_feedback_id'
+                              - 'risk_hold_feedback_sequence')
                IS DISTINCT FROM
                (to_jsonb(NEW) - 'state' - 'updated_at' - 'resolved_at' - 'resolution_id'
-                              - 'resolution_kind' - 'risk_hold' - 'risk_hold_feedback_id') THEN
+                              - 'resolution_kind' - 'risk_hold' - 'risk_hold_feedback_id'
+                              - 'risk_hold_feedback_sequence') THEN
                 RAISE EXCEPTION 'manual plan commitment identity is immutable';
+            END IF;
+            IF OLD.resolution_id IS NOT NULL
+               AND OLD.resolution_kind = 'closed_after_execution' THEN
+                EXECUTE format(
+                    'SELECT f.sequence FROM %I.manual_plan_commitment_resolutions r '
+                    'JOIN %I.manual_plan_feedback f ON f.id = r.execution_feedback_id '
+                    'WHERE r.id = $1',
+                    TG_TABLE_SCHEMA, TG_TABLE_SCHEMA
+                ) INTO old_resolution_seq USING OLD.resolution_id;
+            END IF;
+            IF NEW.resolution_id IS NOT NULL
+               AND NEW.resolution_kind = 'closed_after_execution' THEN
+                EXECUTE format(
+                    'SELECT f.sequence FROM %I.manual_plan_commitment_resolutions r '
+                    'JOIN %I.manual_plan_feedback f ON f.id = r.execution_feedback_id '
+                    'WHERE r.id = $1',
+                    TG_TABLE_SCHEMA, TG_TABLE_SCHEMA
+                ) INTO new_resolution_seq USING NEW.resolution_id;
+            END IF;
+            old_risk_seq := OLD.risk_hold_feedback_sequence;
+            new_risk_seq := NEW.risk_hold_feedback_sequence;
+            IF OLD.state = 'resolved_after_execution' AND NEW.state = 'unresolved' THEN
+                IF old_resolution_seq IS NOT NULL
+                   AND (new_risk_seq IS NULL OR new_risk_seq <= old_resolution_seq) THEN
+                    RAISE EXCEPTION 'reopen requires newer risk feedback';
+                END IF;
+            END IF;
+            IF NEW.resolution_id IS DISTINCT FROM OLD.resolution_id
+               AND NEW.resolution_id IS NOT NULL
+               AND NEW.resolution_kind = 'closed_after_execution'
+               AND OLD.risk_hold_feedback_id IS NOT NULL THEN
+                IF new_resolution_seq IS NULL OR old_risk_seq IS NULL
+                   OR new_resolution_seq < old_risk_seq THEN
+                    RAISE EXCEPTION 'new resolution does not cover current risk';
+                END IF;
             END IF;
             -- 迟到执行反馈可以从未执行释放回到 unresolved 重新占用；
             -- 不重新出现 resolved 依据，必须清空 resolution/resolved 时间。

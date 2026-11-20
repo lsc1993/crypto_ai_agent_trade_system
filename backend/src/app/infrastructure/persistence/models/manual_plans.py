@@ -178,8 +178,10 @@ class ManualPlanCommitmentRecord(Base):
         ),
         CheckConstraint("pool_generation >= 0", name="ck_manual_plan_commitment_generation"),
         CheckConstraint(
-            "(risk_hold = false AND risk_hold_feedback_id IS NULL) OR "
-            "(risk_hold = true AND risk_hold_feedback_id IS NOT NULL)",
+            "(risk_hold = false AND risk_hold_feedback_id IS NULL "
+            "AND risk_hold_feedback_sequence IS NULL) OR "
+            "(risk_hold = true AND risk_hold_feedback_id IS NOT NULL "
+            "AND risk_hold_feedback_sequence >= 1)",
             name="ck_manual_plan_commitment_risk_hold",
         ),
         CheckConstraint(
@@ -198,12 +200,11 @@ class ManualPlanCommitmentRecord(Base):
         ),
         UniqueConstraint("plan_id", name="uq_manual_plan_commitments_plan"),
         ForeignKeyConstraint(
-            ["risk_hold_feedback_id", "plan_id", "workspace_id", "risk_hold"],
+            ["risk_hold_feedback_id", "plan_id", "workspace_id"],
             [
                 "manual_plan_feedback.id",
                 "manual_plan_feedback.plan_id",
                 "manual_plan_feedback.workspace_id",
-                "manual_plan_feedback.remaining_risk_retained",
             ],
             name="fk_manual_plan_commitments_risk_feedback",
             deferrable=True,
@@ -253,6 +254,7 @@ class ManualPlanCommitmentRecord(Base):
         Boolean, nullable=False, default=False, server_default=text("false")
     )
     risk_hold_feedback_id: Mapped[UUID | None] = mapped_column(PostgreSQLUUID(as_uuid=True))
+    risk_hold_feedback_sequence: Mapped[int | None] = mapped_column(Integer)
 
 
 # 用户报告的执行反馈；source_type 固定 user_reported，net_profit 为空表示未知/不完整。
