@@ -62,13 +62,18 @@ from app.trade_planning.ports import ManualPlanConflictError
 from app.trade_planning.sizing import calculate_size
 from tests.conftest import MigratedDatabase
 from tests.persistence.manual_plan_support import (
+    SQL_NOW as NOW,
+)
+from tests.persistence.manual_plan_support import (
     PlanFixture,
     build_fixture,
     enqueue_and_claim,
     seed_planning_rows,
     write_audit_prefix,
 )
-from tests.trade_planning.planning_fixtures import NOW, build_request
+from tests.persistence.manual_plan_support import (
+    build_sql_request as build_request,
+)
 
 
 def _coordinator(database: MigratedDatabase) -> SqlAlchemyAgentCommitCoordinator:
@@ -697,8 +702,8 @@ async def test_carryover_requires_latest_complete_profile_with_declared_exposure
             "existing_position_risk": "5",
         }
     )
-    payload["costs"] = cost_defaults()
-    payload["margin_evidence"] = margin_defaults()
+    payload["costs"] = cost_defaults(NOW)
+    payload["margin_evidence"] = margin_defaults(NOW)
     new_profile = await service.create_profile(
         workspace,
         PlanningProfileDraft.model_validate(payload),
@@ -764,8 +769,8 @@ async def test_carryover_rejects_exposure_below_original_plan_notional(
             "existing_position_risk": "5",
         }
     )
-    payload["costs"] = cost_defaults()
-    payload["margin_evidence"] = margin_defaults()
+    payload["costs"] = cost_defaults(NOW)
+    payload["margin_evidence"] = margin_defaults(NOW)
     new_profile = await PlanningInputService(inputs, clock=lambda: NOW).create_profile(
         workspace,
         PlanningProfileDraft.model_validate(payload),

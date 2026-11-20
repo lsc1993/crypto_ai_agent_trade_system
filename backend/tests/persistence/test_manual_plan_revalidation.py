@@ -47,6 +47,9 @@ from app.trade_planning.inputs import PlanningRiskPolicyDraft
 from app.trade_planning.service import ManualPlanningService
 from tests.conftest import MigratedDatabase
 from tests.persistence.manual_plan_support import (
+    SQL_NOW as NOW,
+)
+from tests.persistence.manual_plan_support import (
     PlanFixture,
     build_fixture,
     enqueue_and_claim,
@@ -54,7 +57,9 @@ from tests.persistence.manual_plan_support import (
     seed_planning_rows,
     write_audit_prefix,
 )
-from tests.trade_planning.planning_fixtures import NOW, build_request
+from tests.persistence.manual_plan_support import (
+    build_sql_request as build_request,
+)
 
 
 @dataclass

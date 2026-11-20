@@ -286,6 +286,13 @@ class ManualPlanFeedbackRecord(Base):
             "id",
             "plan_id",
             "workspace_id",
+            "sequence",
+            name="uq_manual_plan_feedback_sequence_link",
+        ),
+        UniqueConstraint(
+            "id",
+            "plan_id",
+            "workspace_id",
             "remaining_risk_retained",
             name="uq_manual_plan_feedback_risk_link",
         ),
@@ -336,6 +343,25 @@ class ManualPlanRiskFeedbackRecord(Base):
             "(resolved_at IS NULL AND resolution_id IS NULL) OR "
             "(resolved_at IS NOT NULL AND resolution_id IS NOT NULL)",
             name="ck_manual_plan_risk_feedback_shape",
+        ),
+        ForeignKeyConstraint(
+            ["feedback_id", "plan_id", "workspace_id", "feedback_sequence"],
+            [
+                "manual_plan_feedback.id",
+                "manual_plan_feedback.plan_id",
+                "manual_plan_feedback.workspace_id",
+                "manual_plan_feedback.sequence",
+            ],
+            name="fk_manual_plan_risk_feedback_fact",
+        ),
+        ForeignKeyConstraint(
+            ["resolution_id", "plan_id", "workspace_id"],
+            [
+                "manual_plan_commitment_resolutions.id",
+                "manual_plan_commitment_resolutions.plan_id",
+                "manual_plan_commitment_resolutions.workspace_id",
+            ],
+            name="fk_manual_plan_risk_feedback_resolution",
         ),
         Index("ix_manual_plan_risk_feedback_open", "plan_id", "resolved_at"),
     )
@@ -396,6 +422,12 @@ class ManualPlanCommitmentResolutionRecord(Base):
             "plan_id",
             "pool_id",
             name="uq_manual_plan_resolutions_link",
+        ),
+        UniqueConstraint(
+            "id",
+            "plan_id",
+            "workspace_id",
+            name="uq_manual_plan_resolutions_workspace_link",
         ),
         ForeignKeyConstraint(
             ["execution_feedback_id", "plan_id", "workspace_id"],

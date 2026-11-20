@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
@@ -38,10 +38,24 @@ from app.infrastructure.persistence.models.planning_inputs import (
 )
 from app.market.contracts import MarketTimeframe
 from app.trade_planning.checklist import build_manual_checklist
-from app.trade_planning.contracts import ManualChecklist, ManualTradePlan, ValidationCheck
+from app.trade_planning.contracts import (
+    ManualChecklist,
+    ManualTradePlan,
+    PlanningRequest,
+    ValidationCheck,
+)
 from app.trade_planning.risk_checks import evaluate_planning_risk
 from app.trade_planning.sizing import calculate_size
-from tests.trade_planning.planning_fixtures import NOW, build_request
+from tests.trade_planning.planning_fixtures import build_request
+
+# SQL 测试使用进程启动时刻，避免固定夹具日期在之后过期；专门过期用例显式传入时间。
+SQL_NOW = datetime.now(UTC).replace(microsecond=0) + timedelta(hours=2)
+
+
+def build_sql_request(**kwargs: Any) -> PlanningRequest:
+    kwargs.setdefault("evaluated_at", SQL_NOW)
+    kwargs.setdefault("declared_at", SQL_NOW - timedelta(minutes=5))
+    return build_request(**kwargs)
 
 
 @dataclass(frozen=True)
@@ -59,7 +73,7 @@ def build_fixture(
     plan_id: UUID | None = None,
     checks: tuple[ValidationCheck, ...] | None = None,
 ) -> PlanFixture:
-    source = request or build_request()
+    source = request or build_sql_request()
     size = calculate_size(source)
     selected_checks = checks or evaluate_planning_risk(source, size)
     checklist = build_manual_checklist(source, size, selected_checks)
@@ -91,8 +105,8 @@ async def seed_planning_rows(
             id=request.refs.pool_id,
             workspace_id=workspace_id,
             generation=request.refs.pool_generation,
-            created_at=NOW,
-            updated_at=NOW,
+            created_at=SQL_NOW,
+            updated_at=SQL_NOW,
         )
     )
     await session.flush()
@@ -106,7 +120,7 @@ async def seed_planning_rows(
             sha256=request.profile.ref.sha256,
             declared_at=request.profile.declared_at,
             expires_at=request.profile.expires_at,
-            created_at=NOW,
+            created_at=SQL_NOW,
         )
     )
     session.add(
@@ -118,7 +132,7 @@ async def seed_planning_rows(
             document=request.policy.model_dump(mode="json", by_alias=False),
             sha256=request.policy.ref.sha256,
             declared_at=request.policy.declared_at,
-            created_at=NOW,
+            created_at=SQL_NOW,
         )
     )
     session.add(
@@ -131,7 +145,7 @@ async def seed_planning_rows(
             sha256=request.costs.ref.sha256,
             declared_at=request.costs.declared_at,
             expires_at=request.costs.expires_at,
-            created_at=NOW,
+            created_at=SQL_NOW,
         )
     )
     session.add(
@@ -145,7 +159,7 @@ async def seed_planning_rows(
             sha256=request.rules.ref.sha256,
             observed_at=request.rules.observed_at,
             expires_at=request.rules.expires_at,
-            created_at=NOW,
+            created_at=SQL_NOW,
         )
     )
     await session.flush()
@@ -187,7 +201,7 @@ async def write_audit_prefix(
     *,
     through: int = 3,
 ) -> None:
-    now = datetime.now(NOW.tzinfo)
+    now = datetime.now(UTC)
     request = GovernanceRunRequest(
         run_id=context.fence.segment_id,
         kind=GovernanceRunKind.INTERACTIVE_PLANNING,

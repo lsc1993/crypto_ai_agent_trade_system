@@ -57,7 +57,7 @@ def product(symbol: str = "BTCUSDT") -> ProductKey:
 
 
 # 成本草稿默认值：双边费率 0.001，滑点/价差/持有成本显式为 0，与计划手算样例一致。
-def cost_defaults() -> dict[str, object]:
+def cost_defaults(now: datetime = NOW) -> dict[str, object]:
     return {
         "entry_fee_rate": "0.001",
         "stop_exit_fee_rate": "0.001",
@@ -69,12 +69,12 @@ def cost_defaults() -> dict[str, object]:
         "spread_upper_bound": "0",
         "holding_cost_upper_bound": "0",
         "source": "合成成本资料",
-        "valid_until": NOW + timedelta(minutes=30),
+        "valid_until": now + timedelta(minutes=30),
     }
 
 
 # 保证金资料默认与 190 名义额、2 倍杠杆、95 初始保证金的手算计划一致。
-def margin_defaults() -> dict[str, object]:
+def margin_defaults(now: datetime = NOW) -> dict[str, object]:
     return {
         "margin_mode": "isolated",
         "leverage": "2",
@@ -88,7 +88,7 @@ def margin_defaults() -> dict[str, object]:
         "liquidation_price_reference": "60",
         "trigger_price_basis": "mark_price",
         "source": "合成交易所界面预览",
-        "valid_until": NOW + timedelta(minutes=30),
+        "valid_until": now + timedelta(minutes=30),
     }
 
 

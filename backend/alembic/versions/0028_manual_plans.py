@@ -377,6 +377,13 @@ def upgrade() -> None:
             "id",
             "plan_id",
             "workspace_id",
+            "sequence",
+            name="uq_manual_plan_feedback_sequence_link",
+        ),
+        sa.UniqueConstraint(
+            "id",
+            "plan_id",
+            "workspace_id",
             "remaining_risk_retained",
             name="uq_manual_plan_feedback_risk_link",
         ),
@@ -441,6 +448,62 @@ def upgrade() -> None:
         ["execution_feedback_id", "plan_id", "workspace_id"],
         ["id", "plan_id", "workspace_id"],
     )
+    # 风险事实必须绑定同工作台、同计划的真实反馈、真实序号和正式处理记录；
+    # 单纯 UUID 允许伪造/借用其他处理的结算。
+    op.create_unique_constraint(
+        "uq_manual_plan_resolutions_workspace_link",
+        "manual_plan_commitment_resolutions",
+        ["id", "plan_id", "workspace_id"],
+    )
+    op.create_foreign_key(
+        "fk_manual_plan_risk_feedback_fact",
+        "manual_plan_risk_feedback",
+        "manual_plan_feedback",
+        ["feedback_id", "plan_id", "workspace_id", "feedback_sequence"],
+        ["id", "plan_id", "workspace_id", "sequence"],
+    )
+    op.create_foreign_key(
+        "fk_manual_plan_risk_feedback_resolution",
+        "manual_plan_risk_feedback",
+        "manual_plan_commitment_resolutions",
+        ["resolution_id", "plan_id", "workspace_id"],
+        ["id", "plan_id", "workspace_id"],
+    )
+    # 风险事实身份不可变；结算只能从未结算变为已结算，不能回退或改挂其他处理。
+    op.execute(
+        """
+        CREATE FUNCTION validate_manual_plan_risk_feedback_update()
+        RETURNS trigger
+        LANGUAGE plpgsql
+        AS $$
+        BEGIN
+            IF TG_OP = 'DELETE' THEN
+                RAISE EXCEPTION 'manual plan risk feedback is immutable';
+            END IF;
+            IF (to_jsonb(OLD) - 'resolved_at' - 'resolution_id')
+               IS DISTINCT FROM
+               (to_jsonb(NEW) - 'resolved_at' - 'resolution_id') THEN
+                RAISE EXCEPTION 'manual plan risk feedback identity is immutable';
+            END IF;
+            IF OLD.resolved_at IS NOT NULL
+               AND (
+                   NEW.resolved_at IS DISTINCT FROM OLD.resolved_at
+                   OR NEW.resolution_id IS DISTINCT FROM OLD.resolution_id
+               ) THEN
+                RAISE EXCEPTION 'resolved risk feedback is immutable';
+            END IF;
+            RETURN NEW;
+        END;
+        $$;
+        """
+    )
+    op.execute(
+        """
+        CREATE TRIGGER trg_manual_plan_risk_feedback_validate_update
+        BEFORE UPDATE OR DELETE ON manual_plan_risk_feedback
+        FOR EACH ROW EXECUTE FUNCTION validate_manual_plan_risk_feedback_update();
+        """
+    )
 
     # 计划、版本、检查、采纳、反馈和占用处理是冻结审核事实；只允许追加。
     op.execute(
@@ -488,6 +551,7 @@ def upgrade() -> None:
             old_resolution_order integer;
             new_resolution_order integer;
             old_risk_executed boolean;
+            open_risk_count integer;
         BEGIN
             IF TG_OP = 'DELETE' THEN
                 RAISE EXCEPTION 'manual plan commitment is immutable';
@@ -553,6 +617,19 @@ def upgrade() -> None:
                     TG_TABLE_SCHEMA
                 ) INTO new_resolution_order USING NEW.resolution_id;
             END IF;
+            -- 任何跨终态/同终态替换都必须使用更晚的处理记录；只检查同一状态
+            -- 会允许回指更早的承接/平仓记录来清空当前 hold。
+            IF NEW.resolution_id IS DISTINCT FROM OLD.resolution_id
+               AND NEW.resolution_id IS NOT NULL
+               AND OLD.resolution_id IS NOT NULL
+               AND (
+                   NEW.resolution_kind IS NULL
+                   OR old_resolution_order IS NULL
+                   OR new_resolution_order IS NULL
+                   OR new_resolution_order <= old_resolution_order
+               ) THEN
+                RAISE EXCEPTION 'new resolution basis must advance';
+            END IF;
             IF NEW.risk_hold IS NOT TRUE
                AND OLD.risk_hold IS TRUE
                AND NEW.resolution_kind = 'unexecuted_no_orders'
@@ -617,6 +694,20 @@ def upgrade() -> None:
                        OR NEW.resolution_kind IS NOT NULL OR NEW.risk_hold IS NOT TRUE
                        OR NEW.risk_hold_feedback_id IS NULL THEN
                         RAISE EXCEPTION 'reopened commitment requires unreconciled risk';
+                    END IF;
+                    -- 已结算的旧未知反馈不能再次撑开已释放/已闭合计划；
+                    -- 必须存在同计划、本次终态处理之后创建的 open 风险行。
+                    EXECUTE format(
+                        'SELECT count(*) FROM %I.manual_plan_risk_feedback '
+                        'WHERE workspace_id = $1 AND plan_id = $2 '
+                        'AND feedback_id = $3 AND resolved_at IS NULL '
+                        'AND created_at >= $4',
+                        TG_TABLE_SCHEMA
+                    ) INTO open_risk_count
+                      USING NEW.workspace_id, NEW.plan_id,
+                            NEW.risk_hold_feedback_id, OLD.resolved_at;
+                    IF open_risk_count = 0 THEN
+                        RAISE EXCEPTION 'reopen requires a fresh unreconciled risk';
                     END IF;
                     RETURN NEW;
                 ELSIF NEW.state IN ('resolved_after_execution', 'resolved_to_declaration') THEN

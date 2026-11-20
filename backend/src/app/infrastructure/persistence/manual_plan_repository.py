@@ -529,6 +529,26 @@ class SqlAlchemyManualPlanRepository:
                 # 先落反馈事实，后更新占用；触发器/外键可在同一事务看到真实 sequence。
                 await session.flush()
                 original_state = commitment.state
+                risk_new = remaining or (
+                    original_state == PlanCommitmentState.RELEASED_UNEXECUTED.value
+                    and feedback.executed is not False
+                )
+                # 先落 open 风险行再更新占用；触发器在 reopen 时要求能看到
+                # 本次新风险，否则会话 flush 顺序会把合法迟到风险误判为旧事实。
+                if risk_new:
+                    session.add(
+                        ManualPlanRiskFeedbackRecord(
+                            id=uuid4(),
+                            workspace_id=workspace_id,
+                            plan_id=plan_row.id,
+                            feedback_id=feedback_id,
+                            feedback_sequence=feedback_sequence,
+                            created_at=now,
+                            resolved_at=None,
+                            resolution_id=None,
+                        )
+                    )
+                    await session.flush()
                 if (
                     original_state
                     in {
@@ -565,26 +585,10 @@ class SqlAlchemyManualPlanRepository:
                 ):
                     commitment.state = PlanCommitmentState.UNRESOLVED.value
                     commitment.updated_at = now
-                risk_new = remaining or (
-                    original_state == PlanCommitmentState.RELEASED_UNEXECUTED.value
-                    and feedback.executed is not False
-                )
                 if risk_new:
                     commitment.risk_hold = True
                     commitment.risk_hold_feedback_id = feedback_id
                     commitment.risk_hold_feedback_sequence = feedback_sequence
-                    session.add(
-                        ManualPlanRiskFeedbackRecord(
-                            id=uuid4(),
-                            workspace_id=workspace_id,
-                            plan_id=plan_row.id,
-                            feedback_id=feedback_id,
-                            feedback_sequence=feedback_sequence,
-                            created_at=now,
-                            resolved_at=None,
-                            resolution_id=None,
-                        )
-                    )
                 pool.generation = new_generation
                 pool.updated_at = now
                 return PlanningFeedbackReceipt(
@@ -778,7 +782,10 @@ class SqlAlchemyManualPlanRepository:
                             "已有执行反馈，不能按未执行释放",
                             code="plan_risk_unreconciled",
                         )
-                    if not commitment.risk_hold and risk_holds:
+                    # 历史非占槽计划可在自身 hold 上逐一澄清；当前占槽计划
+                    # 即使刚收到未知反馈，只要池内还有其他风险，就不能借此
+                    # 提前释放当前槽位。
+                    if risk_holds and (not commitment.risk_hold or occupying):
                         raise ManualPlanConflictError(
                             "资金池仍有未协调的迟到执行风险",
                             code="plan_risk_unreconciled",
@@ -1684,6 +1691,39 @@ async def _validate_closed_feedback(
             "执行反馈不是完整闭合样本",
             code="plan_closed_feedback_incomplete",
         )
+    # 平仓依据必须覆盖当前全部待协调成交。只比较反馈序号会让“较晚上报、
+    # 但退出时间更早”的完整样本结清更晚发生的部分成交；这里按成交时间
+    # 逐笔校验，无法证明覆盖的未知/无入场时间风险也保持阻断。
+    risk_rows = list(
+        (
+            await session.scalars(
+                select(ManualPlanRiskFeedbackRecord).where(
+                    ManualPlanRiskFeedbackRecord.workspace_id == workspace_id,
+                    ManualPlanRiskFeedbackRecord.plan_id == plan_id,
+                    ManualPlanRiskFeedbackRecord.resolved_at.is_(None),
+                )
+            )
+        ).all()
+    )
+    for risk_row in risk_rows:
+        risk_feedback_row = await session.get(ManualPlanFeedbackRecord, risk_row.feedback_id)
+        if risk_feedback_row is None:
+            raise ManualPlanConflictError(
+                "风险反馈不存在",
+                code="plan_closed_feedback_incomplete",
+            )
+        try:
+            risk_feedback = ExecutionFeedback.model_validate(risk_feedback_row.document)
+        except (ValidationError, ValueError, TypeError) as error:
+            raise ManualPlanConflictError(
+                "风险反馈正文不合法",
+                code="plan_closed_feedback_incomplete",
+            ) from error
+        if risk_feedback.entry_at is None or feedback.exit_at < risk_feedback.entry_at:
+            raise ManualPlanConflictError(
+                "平仓依据未覆盖较晚发生的待协调成交",
+                code="plan_closed_feedback_incomplete",
+            )
 
 
 def carryover_is_covered(
