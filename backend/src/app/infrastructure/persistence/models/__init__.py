@@ -47,6 +47,7 @@ from app.infrastructure.persistence.models.manual_plans import (
     ManualPlanCommitmentResolutionRecord,
     ManualPlanFeedbackRecord,
     ManualPlanRecord,
+    ManualPlanRiskFeedbackRecord,
     ManualPlanVersionRecord,
 )
 from app.infrastructure.persistence.models.news import NewsItemRecord
@@ -123,6 +124,7 @@ __all__ = [
     "ManualPlanCommitmentResolutionRecord",
     "ManualPlanFeedbackRecord",
     "ManualPlanRecord",
+    "ManualPlanRiskFeedbackRecord",
     "ManualPlanVersionRecord",
     "NewsItemRecord",
     "PaperAccountRecord",

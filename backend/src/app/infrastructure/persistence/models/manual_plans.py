@@ -181,6 +181,7 @@ class ManualPlanCommitmentRecord(Base):
             "(risk_hold = false AND risk_hold_feedback_id IS NULL "
             "AND risk_hold_feedback_sequence IS NULL) OR "
             "(risk_hold = true AND risk_hold_feedback_id IS NOT NULL "
+            "AND risk_hold_feedback_sequence IS NOT NULL "
             "AND risk_hold_feedback_sequence >= 1)",
             name="ck_manual_plan_commitment_risk_hold",
         ),
@@ -325,6 +326,35 @@ class ManualPlanFeedbackRecord(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
+# 逐笔未协调风险反馈；同一计划可有多笔迟到成交，正式 closed/carried 才统一结算。
+class ManualPlanRiskFeedbackRecord(Base):
+    __tablename__ = "manual_plan_risk_feedback"
+    __table_args__ = (
+        UniqueConstraint("plan_id", "feedback_id", name="uq_manual_plan_risk_feedback"),
+        CheckConstraint("feedback_sequence >= 1", name="ck_manual_plan_risk_feedback_sequence"),
+        CheckConstraint(
+            "(resolved_at IS NULL AND resolution_id IS NULL) OR "
+            "(resolved_at IS NOT NULL AND resolution_id IS NOT NULL)",
+            name="ck_manual_plan_risk_feedback_shape",
+        ),
+        Index("ix_manual_plan_risk_feedback_open", "plan_id", "resolved_at"),
+    )
+    id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), primary_key=True)
+    workspace_id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), nullable=False)
+    plan_id: Mapped[UUID] = mapped_column(
+        ForeignKey("manual_plans.id", name="fk_manual_plan_risk_feedback_plan"),
+        nullable=False,
+    )
+    feedback_id: Mapped[UUID] = mapped_column(
+        ForeignKey("manual_plan_feedback.id", name="fk_manual_plan_risk_feedback_feedback"),
+        nullable=False,
+    )
+    feedback_sequence: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    resolution_id: Mapped[UUID | None] = mapped_column(PostgreSQLUUID(as_uuid=True))
+
+
 # 占用处理追加记录；kind 只有未执行/无挂单声明或引用承接新资料两类。
 class ManualPlanCommitmentResolutionRecord(Base):
     __tablename__ = "manual_plan_commitment_resolutions"
@@ -353,6 +383,12 @@ class ManualPlanCommitmentResolutionRecord(Base):
             "request_id",
             name="uq_manual_plan_resolution_request",
         ),
+        UniqueConstraint(
+            "plan_id",
+            "sequence",
+            name="uq_manual_plan_resolutions_sequence",
+        ),
+        CheckConstraint("sequence >= 1", name="ck_manual_plan_resolution_sequence"),
         UniqueConstraint(
             "id",
             "kind",
@@ -391,6 +427,7 @@ class ManualPlanCommitmentResolutionRecord(Base):
         ForeignKey("manual_plans.id", name="fk_manual_plan_resolutions_plan"),
         nullable=False,
     )
+    sequence: Mapped[int] = mapped_column(Integer, nullable=False)
     request_id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), nullable=False)
     request_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
     kind: Mapped[str] = mapped_column(String(32), nullable=False)
@@ -409,5 +446,6 @@ __all__ = [
     "ManualPlanCommitmentResolutionRecord",
     "ManualPlanFeedbackRecord",
     "ManualPlanRecord",
+    "ManualPlanRiskFeedbackRecord",
     "ManualPlanVersionRecord",
 ]

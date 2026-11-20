@@ -12,7 +12,7 @@ from typing import cast
 from uuid import UUID, uuid4
 
 from pydantic import JsonValue, ValidationError
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -36,6 +36,7 @@ from app.infrastructure.persistence.models.manual_plans import (
     ManualPlanCommitmentResolutionRecord,
     ManualPlanFeedbackRecord,
     ManualPlanRecord,
+    ManualPlanRiskFeedbackRecord,
     ManualPlanVersionRecord,
 )
 from app.infrastructure.persistence.models.planning_inputs import (
@@ -502,10 +503,34 @@ class SqlAlchemyManualPlanRepository:
                     )
                 )
                 feedback_sequence = (previous_sequence or 0) + 1
-                # 已释放/已平仓后的矛盾反馈：空槽时重占用；已有其他占用时把该占用
-                # 置为 unresolved，保留审计并阻断其继续显示可实施，不能伪造“已保留风险”。
+                new_generation = pool.generation + 1
+                session.add(
+                    ManualPlanFeedbackRecord(
+                        id=feedback_id,
+                        workspace_id=workspace_id,
+                        plan_id=plan_row.id,
+                        plan_version_id=version.id,
+                        sequence=feedback_sequence,
+                        request_id=feedback.request_id,
+                        request_sha256=request_sha,
+                        expected_pool_generation=feedback.expected_pool_generation,
+                        document=payload,
+                        executed=feedback.executed,
+                        net_profit=(
+                            None if net_profit is None else serialize_decimal_text(net_profit)
+                        ),
+                        partial_fill=partial,
+                        remaining_risk_retained=remaining,
+                        pool_generation=new_generation,
+                        source_type="user_reported",
+                        created_at=now,
+                    )
+                )
+                # 先落反馈事实，后更新占用；触发器/外键可在同一事务看到真实 sequence。
+                await session.flush()
+                original_state = commitment.state
                 if (
-                    commitment.state
+                    original_state
                     in {
                         PlanCommitmentState.RELEASED_UNEXECUTED.value,
                         PlanCommitmentState.RESOLVED_AFTER_EXECUTION.value,
@@ -534,42 +559,32 @@ class SqlAlchemyManualPlanRepository:
                     elif other.state == PlanCommitmentState.ACTIVE.value:
                         other.state = PlanCommitmentState.UNRESOLVED.value
                         other.updated_at = now
-                new_generation = pool.generation + 1
-                session.add(
-                    ManualPlanFeedbackRecord(
-                        id=feedback_id,
-                        workspace_id=workspace_id,
-                        plan_id=plan_row.id,
-                        plan_version_id=version.id,
-                        sequence=feedback_sequence,
-                        request_id=feedback.request_id,
-                        request_sha256=request_sha,
-                        expected_pool_generation=feedback.expected_pool_generation,
-                        document=payload,
-                        executed=feedback.executed,
-                        net_profit=(
-                            None if net_profit is None else serialize_decimal_text(net_profit)
-                        ),
-                        partial_fill=partial,
-                        remaining_risk_retained=remaining,
-                        pool_generation=new_generation,
-                        source_type="user_reported",
-                        created_at=now,
-                    )
-                )
                 if (
                     commitment.state == PlanCommitmentState.ACTIVE.value
                     and feedback.executed is not False
                 ):
                     commitment.state = PlanCommitmentState.UNRESOLVED.value
                     commitment.updated_at = now
-                if remaining or (
-                    commitment.state == PlanCommitmentState.RELEASED_UNEXECUTED.value
+                risk_new = remaining or (
+                    original_state == PlanCommitmentState.RELEASED_UNEXECUTED.value
                     and feedback.executed is not False
-                ):
+                )
+                if risk_new:
                     commitment.risk_hold = True
                     commitment.risk_hold_feedback_id = feedback_id
                     commitment.risk_hold_feedback_sequence = feedback_sequence
+                    session.add(
+                        ManualPlanRiskFeedbackRecord(
+                            id=uuid4(),
+                            workspace_id=workspace_id,
+                            plan_id=plan_row.id,
+                            feedback_id=feedback_id,
+                            feedback_sequence=feedback_sequence,
+                            created_at=now,
+                            resolved_at=None,
+                            resolution_id=None,
+                        )
+                    )
                 pool.generation = new_generation
                 pool.updated_at = now
                 return PlanningFeedbackReceipt(
@@ -763,7 +778,7 @@ class SqlAlchemyManualPlanRepository:
                             "已有执行反馈，不能按未执行释放",
                             code="plan_risk_unreconciled",
                         )
-                    if risk_holds:
+                    if not commitment.risk_hold and risk_holds:
                         raise ManualPlanConflictError(
                             "资金池仍有未协调的迟到执行风险",
                             code="plan_risk_unreconciled",
@@ -804,9 +819,15 @@ class SqlAlchemyManualPlanRepository:
                     )
                 new_generation = pool.generation + 1
                 resolution_id = uuid4()
+                previous_resolution_sequence = await session.scalar(
+                    select(func.max(ManualPlanCommitmentResolutionRecord.sequence)).where(
+                        ManualPlanCommitmentResolutionRecord.plan_id == plan_row.id
+                    )
+                )
                 session.add(
                     ManualPlanCommitmentResolutionRecord(
                         id=resolution_id,
+                        sequence=(previous_resolution_sequence or 0) + 1,
                         workspace_id=workspace_id,
                         pool_id=pool.id,
                         commitment_id=commitment.id,
@@ -844,6 +865,12 @@ class SqlAlchemyManualPlanRepository:
                 commitment.risk_hold = False
                 commitment.risk_hold_feedback_id = None
                 commitment.risk_hold_feedback_sequence = None
+                await _resolve_risk_feedback(
+                    session,
+                    plan_id=plan_row.id,
+                    resolution_id=resolution_id,
+                    now=now,
+                )
                 pool.generation = new_generation
                 pool.updated_at = now
                 return CommitmentResolutionReceipt(
@@ -1585,6 +1612,23 @@ async def _matching_resolution(
     return None
 
 
+async def _resolve_risk_feedback(
+    session: AsyncSession,
+    *,
+    plan_id: UUID,
+    resolution_id: UUID,
+    now: datetime,
+) -> None:
+    await session.execute(
+        update(ManualPlanRiskFeedbackRecord)
+        .where(
+            ManualPlanRiskFeedbackRecord.plan_id == plan_id,
+            ManualPlanRiskFeedbackRecord.resolved_at.is_(None),
+        )
+        .values(resolved_at=now, resolution_id=resolution_id)
+    )
+
+
 async def _validate_closed_feedback(
     session: AsyncSession,
     *,
@@ -1702,13 +1746,26 @@ async def _validate_carryover(
             "承接资料不完整或不属于同一产品/资金池",
             code="plan_carryover_incomplete",
         )
+    risk_rows = list(
+        (
+            await session.scalars(
+                select(ManualPlanRiskFeedbackRecord).where(
+                    ManualPlanRiskFeedbackRecord.plan_id == plan_row.id,
+                    ManualPlanRiskFeedbackRecord.resolved_at.is_(None),
+                )
+            )
+        ).all()
+    )
     commitment = await session.scalar(
         select(ManualPlanCommitmentRecord).where(ManualPlanCommitmentRecord.plan_id == plan_row.id)
     )
-    if commitment is not None and commitment.risk_hold:
-        risk_feedback = await session.get(
-            ManualPlanFeedbackRecord, commitment.risk_hold_feedback_id
+    if commitment is not None and commitment.risk_hold and not risk_rows:
+        raise ManualPlanConflictError(
+            "风险反馈缺失",
+            code="plan_carryover_incomplete",
         )
+    for risk_row in risk_rows:
+        risk_feedback = await session.get(ManualPlanFeedbackRecord, risk_row.feedback_id)
         if risk_feedback is None:
             raise ManualPlanConflictError(
                 "风险反馈不存在",

@@ -215,6 +215,7 @@ def upgrade() -> None:
             "(risk_hold = false AND risk_hold_feedback_id IS NULL "
             "AND risk_hold_feedback_sequence IS NULL) OR "
             "(risk_hold = true AND risk_hold_feedback_id IS NOT NULL "
+            "AND risk_hold_feedback_sequence IS NOT NULL "
             "AND risk_hold_feedback_sequence >= 1)",
             name="ck_manual_plan_commitment_risk_hold",
         ),
@@ -267,6 +268,7 @@ def upgrade() -> None:
             sa.ForeignKey("manual_plans.id", name="fk_manual_plan_resolutions_plan"),
             nullable=False,
         ),
+        sa.Column("sequence", sa.Integer(), nullable=False),
         sa.Column("request_id", postgresql.UUID(as_uuid=True), nullable=False),
         sa.Column("request_sha256", sa.String(64), nullable=False),
         sa.Column("kind", sa.String(32), nullable=False),
@@ -300,6 +302,12 @@ def upgrade() -> None:
             "request_id",
             name="uq_manual_plan_resolution_request",
         ),
+        sa.UniqueConstraint(
+            "plan_id",
+            "sequence",
+            name="uq_manual_plan_resolutions_sequence",
+        ),
+        sa.CheckConstraint("sequence >= 1", name="ck_manual_plan_resolution_sequence"),
     )
     op.create_index(
         "ix_manual_plan_resolutions_plan_created",
@@ -384,6 +392,39 @@ def upgrade() -> None:
         "manual_plan_feedback",
         ["workspace_id", "plan_id", "created_at"],
     )
+    op.create_table(
+        "manual_plan_risk_feedback",
+        sa.Column("id", postgresql.UUID(as_uuid=True), primary_key=True),
+        sa.Column("workspace_id", postgresql.UUID(as_uuid=True), nullable=False),
+        sa.Column(
+            "plan_id",
+            postgresql.UUID(as_uuid=True),
+            sa.ForeignKey("manual_plans.id", name="fk_manual_plan_risk_feedback_plan"),
+            nullable=False,
+        ),
+        sa.Column(
+            "feedback_id",
+            postgresql.UUID(as_uuid=True),
+            sa.ForeignKey("manual_plan_feedback.id", name="fk_manual_plan_risk_feedback_feedback"),
+            nullable=False,
+        ),
+        sa.Column("feedback_sequence", sa.Integer(), nullable=False),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("resolved_at", sa.DateTime(timezone=True)),
+        sa.Column("resolution_id", postgresql.UUID(as_uuid=True)),
+        sa.UniqueConstraint("plan_id", "feedback_id", name="uq_manual_plan_risk_feedback"),
+        sa.CheckConstraint("feedback_sequence >= 1", name="ck_manual_plan_risk_feedback_sequence"),
+        sa.CheckConstraint(
+            "(resolved_at IS NULL AND resolution_id IS NULL) OR "
+            "(resolved_at IS NOT NULL AND resolution_id IS NOT NULL)",
+            name="ck_manual_plan_risk_feedback_shape",
+        ),
+    )
+    op.create_index(
+        "ix_manual_plan_risk_feedback_open",
+        "manual_plan_risk_feedback",
+        ["plan_id", "resolved_at"],
+    )
     op.create_foreign_key(
         "fk_manual_plan_commitments_risk_feedback",
         "manual_plan_commitments",
@@ -442,6 +483,11 @@ def upgrade() -> None:
             new_resolution_seq integer;
             old_risk_seq integer;
             new_risk_seq integer;
+            new_risk_actual_seq integer;
+            new_risk_executed boolean;
+            old_resolution_order integer;
+            new_resolution_order integer;
+            old_risk_executed boolean;
         BEGIN
             IF TG_OP = 'DELETE' THEN
                 RAISE EXCEPTION 'manual plan commitment is immutable';
@@ -475,6 +521,44 @@ def upgrade() -> None:
             END IF;
             old_risk_seq := OLD.risk_hold_feedback_sequence;
             new_risk_seq := NEW.risk_hold_feedback_sequence;
+            IF NEW.risk_hold_feedback_id IS NOT NULL THEN
+                EXECUTE format(
+                    'SELECT sequence, executed FROM %I.manual_plan_feedback WHERE id = $1',
+                    TG_TABLE_SCHEMA
+                ) INTO new_risk_actual_seq, new_risk_executed
+                  USING NEW.risk_hold_feedback_id;
+                IF new_risk_actual_seq IS NULL
+                   OR new_risk_actual_seq <> NEW.risk_hold_feedback_sequence THEN
+                    RAISE EXCEPTION 'risk feedback sequence mismatch';
+                END IF;
+                IF new_risk_executed IS FALSE THEN
+                    RAISE EXCEPTION 'unexecuted feedback cannot hold risk';
+                END IF;
+            END IF;
+            IF OLD.risk_hold_feedback_id IS NOT NULL THEN
+                EXECUTE format(
+                    'SELECT executed FROM %I.manual_plan_feedback WHERE id = $1',
+                    TG_TABLE_SCHEMA
+                ) INTO old_risk_executed USING OLD.risk_hold_feedback_id;
+            END IF;
+            IF OLD.resolution_id IS NOT NULL THEN
+                EXECUTE format(
+                    'SELECT sequence FROM %I.manual_plan_commitment_resolutions WHERE id = $1',
+                    TG_TABLE_SCHEMA
+                ) INTO old_resolution_order USING OLD.resolution_id;
+            END IF;
+            IF NEW.resolution_id IS NOT NULL THEN
+                EXECUTE format(
+                    'SELECT sequence FROM %I.manual_plan_commitment_resolutions WHERE id = $1',
+                    TG_TABLE_SCHEMA
+                ) INTO new_resolution_order USING NEW.resolution_id;
+            END IF;
+            IF NEW.risk_hold IS NOT TRUE
+               AND OLD.risk_hold IS TRUE
+               AND NEW.resolution_kind = 'unexecuted_no_orders'
+               AND old_risk_executed IS TRUE THEN
+                RAISE EXCEPTION 'executed risk cannot be cleared as unexecuted';
+            END IF;
             IF OLD.state = 'resolved_after_execution' AND NEW.state = 'unresolved' THEN
                 IF old_resolution_seq IS NOT NULL
                    AND (new_risk_seq IS NULL OR new_risk_seq <= old_resolution_seq) THEN
@@ -506,10 +590,13 @@ def upgrade() -> None:
             ) THEN
                 IF NEW.state = OLD.state THEN
                     IF NEW.resolution_id IS DISTINCT FROM OLD.resolution_id THEN
-                        -- 允许用新的完整依据替换迟到风险处理，必须清除旧 hold。
+                        -- 允许用新的完整依据替换迟到风险处理，必须清除旧 hold 并前进处理序号。
                         IF NEW.resolved_at IS NULL OR NEW.resolution_kind IS NULL
                            OR NEW.risk_hold IS TRUE
-                           OR NEW.risk_hold_feedback_id IS NOT NULL THEN
+                           OR NEW.risk_hold_feedback_id IS NOT NULL
+                           OR new_resolution_order IS NULL
+                           OR old_resolution_order IS NULL
+                           OR new_resolution_order <= old_resolution_order THEN
                             RAISE EXCEPTION 'new same-state basis is invalid';
                         END IF;
                         RETURN NEW;
