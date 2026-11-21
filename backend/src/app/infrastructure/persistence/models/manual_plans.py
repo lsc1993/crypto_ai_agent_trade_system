@@ -485,6 +485,47 @@ class ManualPlanCommitmentResolutionRecord(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
+# 同一处理可显式澄清多条旧未知反馈；join 表保留全部关联与审计顺序。
+class ManualPlanResolutionClarificationRecord(Base):
+    __tablename__ = "manual_plan_resolution_clarifications"
+    __table_args__ = (
+        UniqueConstraint(
+            "resolution_id",
+            "feedback_id",
+            name="uq_manual_plan_resolution_clarification",
+        ),
+        ForeignKeyConstraint(
+            ["resolution_id", "plan_id", "workspace_id"],
+            [
+                "manual_plan_commitment_resolutions.id",
+                "manual_plan_commitment_resolutions.plan_id",
+                "manual_plan_commitment_resolutions.workspace_id",
+            ],
+            name="fk_manual_plan_resolution_clarification_resolution",
+        ),
+        ForeignKeyConstraint(
+            ["feedback_id", "plan_id", "workspace_id"],
+            [
+                "manual_plan_feedback.id",
+                "manual_plan_feedback.plan_id",
+                "manual_plan_feedback.workspace_id",
+            ],
+            name="fk_manual_plan_resolution_clarification_feedback",
+        ),
+        Index(
+            "ix_manual_plan_resolution_clarification_feedback",
+            "workspace_id",
+            "feedback_id",
+        ),
+    )
+    id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), primary_key=True)
+    resolution_id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), nullable=False)
+    feedback_id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), nullable=False)
+    plan_id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), nullable=False)
+    workspace_id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
 __all__ = [
     "ManualPlanAdoptionRecord",
     "ManualPlanCheckRecord",
@@ -492,6 +533,7 @@ __all__ = [
     "ManualPlanCommitmentResolutionRecord",
     "ManualPlanFeedbackRecord",
     "ManualPlanRecord",
+    "ManualPlanResolutionClarificationRecord",
     "ManualPlanRiskFeedbackRecord",
     "ManualPlanVersionRecord",
 ]

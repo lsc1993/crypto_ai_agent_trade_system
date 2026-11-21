@@ -439,6 +439,25 @@ def upgrade() -> None:
         "manual_plan_risk_feedback",
         ["plan_id", "resolved_at"],
     )
+    op.create_table(
+        "manual_plan_resolution_clarifications",
+        sa.Column("id", postgresql.UUID(as_uuid=True), primary_key=True),
+        sa.Column("resolution_id", postgresql.UUID(as_uuid=True), nullable=False),
+        sa.Column("feedback_id", postgresql.UUID(as_uuid=True), nullable=False),
+        sa.Column("plan_id", postgresql.UUID(as_uuid=True), nullable=False),
+        sa.Column("workspace_id", postgresql.UUID(as_uuid=True), nullable=False),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.UniqueConstraint(
+            "resolution_id",
+            "feedback_id",
+            name="uq_manual_plan_resolution_clarification",
+        ),
+    )
+    op.create_index(
+        "ix_manual_plan_resolution_clarification_feedback",
+        "manual_plan_resolution_clarifications",
+        ["workspace_id", "feedback_id"],
+    )
     op.create_foreign_key(
         "fk_manual_plan_commitments_risk_feedback",
         "manual_plan_commitments",
@@ -483,6 +502,20 @@ def upgrade() -> None:
         ["resolution_id", "plan_id", "workspace_id"],
         ["id", "plan_id", "workspace_id"],
     )
+    op.create_foreign_key(
+        "fk_manual_plan_resolution_clarification_resolution",
+        "manual_plan_resolution_clarifications",
+        "manual_plan_commitment_resolutions",
+        ["resolution_id", "plan_id", "workspace_id"],
+        ["id", "plan_id", "workspace_id"],
+    )
+    op.create_foreign_key(
+        "fk_manual_plan_resolution_clarification_feedback",
+        "manual_plan_resolution_clarifications",
+        "manual_plan_feedback",
+        ["feedback_id", "plan_id", "workspace_id"],
+        ["id", "plan_id", "workspace_id"],
+    )
     # 风险事实身份不可变；结算只能从未结算变为已结算，不能回退或改挂其他处理。
     op.execute(
         """
@@ -492,6 +525,8 @@ def upgrade() -> None:
         AS $$
         DECLARE
             resolution_created_at timestamp with time zone;
+            resolution_generation integer;
+            feedback_generation integer;
         BEGIN
             IF TG_OP = 'DELETE' THEN
                 RAISE EXCEPTION 'manual plan risk feedback is immutable';
@@ -499,12 +534,17 @@ def upgrade() -> None:
             IF TG_OP = 'INSERT' THEN
                 IF NEW.resolution_id IS NOT NULL THEN
                     EXECUTE format(
-                        'SELECT created_at FROM %I.manual_plan_commitment_resolutions '
-                        'WHERE id = $1',
-                        TG_TABLE_SCHEMA
-                    ) INTO resolution_created_at USING NEW.resolution_id;
+                        'SELECT r.created_at, r.pool_generation, f.pool_generation '
+                        'FROM %I.manual_plan_commitment_resolutions r '
+                        'JOIN %I.manual_plan_feedback f ON f.id = $2 '
+                        'WHERE r.id = $1',
+                        TG_TABLE_SCHEMA, TG_TABLE_SCHEMA
+                    ) INTO resolution_created_at, resolution_generation,
+                           feedback_generation
+                      USING NEW.resolution_id, NEW.feedback_id;
                     IF resolution_created_at IS NULL
-                       OR resolution_created_at < NEW.created_at THEN
+                       OR resolution_created_at < NEW.created_at
+                       OR resolution_generation <= feedback_generation THEN
                         RAISE EXCEPTION
                             'risk feedback cannot bind an older resolution';
                     END IF;
@@ -527,12 +567,17 @@ def upgrade() -> None:
             -- 挂到早于它的旧未执行/承接记录。
             IF NEW.resolution_id IS NOT NULL THEN
                 EXECUTE format(
-                    'SELECT created_at FROM %I.manual_plan_commitment_resolutions '
-                    'WHERE id = $1',
-                    TG_TABLE_SCHEMA
-                ) INTO resolution_created_at USING NEW.resolution_id;
+                    'SELECT r.created_at, r.pool_generation, f.pool_generation '
+                    'FROM %I.manual_plan_commitment_resolutions r '
+                    'JOIN %I.manual_plan_feedback f ON f.id = $2 '
+                    'WHERE r.id = $1',
+                    TG_TABLE_SCHEMA, TG_TABLE_SCHEMA
+                ) INTO resolution_created_at, resolution_generation,
+                       feedback_generation
+                  USING NEW.resolution_id, NEW.feedback_id;
                 IF resolution_created_at IS NULL
-                   OR resolution_created_at < NEW.created_at THEN
+                   OR resolution_created_at < NEW.created_at
+                   OR resolution_generation <= feedback_generation THEN
                     RAISE EXCEPTION
                         'risk feedback cannot bind an older resolution';
                 END IF;
