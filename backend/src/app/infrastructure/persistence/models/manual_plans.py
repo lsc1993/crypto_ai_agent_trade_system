@@ -489,6 +489,10 @@ class ManualPlanCommitmentResolutionRecord(Base):
 class ManualPlanResolutionClarificationRecord(Base):
     __tablename__ = "manual_plan_resolution_clarifications"
     __table_args__ = (
+        CheckConstraint(
+            "relation_kind IN ('clarified', 'corrected')",
+            name="ck_manual_plan_resolution_clarification_kind",
+        ),
         UniqueConstraint(
             "resolution_id",
             "feedback_id",
@@ -521,6 +525,7 @@ class ManualPlanResolutionClarificationRecord(Base):
     id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), primary_key=True)
     resolution_id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), nullable=False)
     feedback_id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), nullable=False)
+    relation_kind: Mapped[str] = mapped_column(String(16), nullable=False)
     plan_id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), nullable=False)
     workspace_id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

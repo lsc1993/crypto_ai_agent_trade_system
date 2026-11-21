@@ -810,6 +810,7 @@ class SqlAlchemyManualPlanRepository:
                     )
                 new_profile_ref = resolution.new_profile_ref
                 clarified_feedback_ids = resolution.effective_clarified_feedback_ids()
+                corrected_feedback_ids = resolution.effective_corrected_feedback_ids()
                 if resolution.kind is CommitmentResolutionKind.CARRIED_BY_DECLARED_EXPOSURE:
                     await _validate_carryover(
                         session,
@@ -819,6 +820,7 @@ class SqlAlchemyManualPlanRepository:
                         plan_notional=plan.notional,
                         now=now,
                         clarified_feedback_ids=clarified_feedback_ids,
+                        corrected_feedback_ids=corrected_feedback_ids,
                     )
                 elif resolution.kind is CommitmentResolutionKind.CLOSED_AFTER_EXECUTION:
                     await _validate_closed_feedback(
@@ -827,6 +829,7 @@ class SqlAlchemyManualPlanRepository:
                         plan_id=plan_row.id,
                         feedback_id=resolution.execution_feedback_id,
                         clarified_feedback_ids=clarified_feedback_ids,
+                        corrected_feedback_ids=corrected_feedback_ids,
                     )
                 new_generation = pool.generation + 1
                 resolution_id = uuid4()
@@ -866,18 +869,23 @@ class SqlAlchemyManualPlanRepository:
                     )
                 )
                 await session.flush()
-                for clarified_id in clarified_feedback_ids:
-                    session.add(
-                        ManualPlanResolutionClarificationRecord(
-                            id=uuid4(),
-                            resolution_id=resolution_id,
-                            feedback_id=clarified_id,
-                            plan_id=plan_row.id,
-                            workspace_id=workspace_id,
-                            created_at=now,
+                for relation_kind, feedback_ids in (
+                    ("clarified", clarified_feedback_ids),
+                    ("corrected", corrected_feedback_ids),
+                ):
+                    for feedback_id in feedback_ids:
+                        session.add(
+                            ManualPlanResolutionClarificationRecord(
+                                id=uuid4(),
+                                resolution_id=resolution_id,
+                                feedback_id=feedback_id,
+                                relation_kind=relation_kind,
+                                plan_id=plan_row.id,
+                                workspace_id=workspace_id,
+                                created_at=now,
+                            )
                         )
-                    )
-                if clarified_feedback_ids:
+                if clarified_feedback_ids or corrected_feedback_ids:
                     await session.flush()
                 if resolution.kind is CommitmentResolutionKind.UNEXECUTED_NO_ORDERS:
                     commitment.state = PlanCommitmentState.RELEASED_UNEXECUTED.value
@@ -1656,6 +1664,35 @@ async def _resolve_risk_feedback(
     )
 
 
+async def _validate_corrected_feedback(
+    session: AsyncSession,
+    *,
+    workspace_id: UUID,
+    plan_id: UUID,
+    feedback_id: UUID,
+    risk_by_feedback: dict[UUID, ManualPlanRiskFeedbackRecord],
+    code: str,
+) -> None:
+    # 仅允许显式更正仍 open 的同计划已知反馈，避免误报永久阻断；关联保留在 join 审计。
+    if feedback_id not in risk_by_feedback:
+        raise ManualPlanConflictError("被更正的反馈不存在或已结算", code=code)
+    row = await session.scalar(
+        select(ManualPlanFeedbackRecord).where(
+            ManualPlanFeedbackRecord.id == feedback_id,
+            ManualPlanFeedbackRecord.workspace_id == workspace_id,
+            ManualPlanFeedbackRecord.plan_id == plan_id,
+        )
+    )
+    if row is None:
+        raise ManualPlanConflictError("被更正的反馈不存在", code=code)
+    try:
+        feedback = ExecutionFeedback.model_validate(row.document)
+    except (ValidationError, ValueError, TypeError) as error:
+        raise ManualPlanConflictError("被更正反馈正文不合法", code=code) from error
+    if feedback.executed is not True:
+        raise ManualPlanConflictError("未知反馈不能按已知更正", code=code)
+
+
 async def _validate_clarified_unknown(
     session: AsyncSession,
     *,
@@ -1700,6 +1737,7 @@ async def _validate_closed_feedback(
     plan_id: UUID,
     feedback_id: UUID | None,
     clarified_feedback_ids: tuple[UUID, ...] = (),
+    corrected_feedback_ids: tuple[UUID, ...] = (),
 ) -> None:
     if feedback_id is None:
         raise ManualPlanConflictError(
@@ -1765,6 +1803,7 @@ async def _validate_closed_feedback(
     )
     risk_by_feedback = {row.feedback_id: row for row in risk_rows}
     clarified_set = set(clarified_feedback_ids)
+    corrected_set = set(corrected_feedback_ids)
     for clarified_feedback_id in clarified_feedback_ids:
         await _validate_clarified_unknown(
             session,
@@ -1774,11 +1813,20 @@ async def _validate_closed_feedback(
             risk_by_feedback=risk_by_feedback,
             code="plan_closed_feedback_incomplete",
         )
+    for corrected_feedback_id in corrected_feedback_ids:
+        await _validate_corrected_feedback(
+            session,
+            workspace_id=workspace_id,
+            plan_id=plan_id,
+            feedback_id=corrected_feedback_id,
+            risk_by_feedback=risk_by_feedback,
+            code="plan_closed_feedback_incomplete",
+        )
     # 同一入场事实的多次进度反馈只取最新一条，避免把累计退出重复相加；
     # 不同入场事实按剩余数量累加，closed 必须解释全部已知数量。
     groups: dict[tuple[object, ...], tuple[int, Decimal]] = {}
     for risk_row in risk_rows:
-        if risk_row.feedback_id in clarified_set:
+        if risk_row.feedback_id in clarified_set or risk_row.feedback_id in corrected_set:
             continue
         risk_feedback_row = await session.get(ManualPlanFeedbackRecord, risk_row.feedback_id)
         if risk_feedback_row is None:
@@ -1854,6 +1902,7 @@ async def _validate_carryover(
     plan_notional: Decimal,
     now: datetime,
     clarified_feedback_ids: tuple[UUID, ...] = (),
+    corrected_feedback_ids: tuple[UUID, ...] = (),
 ) -> None:
     from app.shared.agent_types import VersionRef
 
@@ -1914,6 +1963,7 @@ async def _validate_carryover(
         )
     risk_by_feedback = {row.feedback_id: row for row in risk_rows}
     clarified_set = set(clarified_feedback_ids)
+    corrected_set = set(corrected_feedback_ids)
     for clarified_feedback_id in clarified_feedback_ids:
         await _validate_clarified_unknown(
             session,
@@ -1923,8 +1973,17 @@ async def _validate_carryover(
             risk_by_feedback=risk_by_feedback,
             code="plan_carryover_incomplete",
         )
+    for corrected_feedback_id in corrected_feedback_ids:
+        await _validate_corrected_feedback(
+            session,
+            workspace_id=workspace_id,
+            plan_id=plan_row.id,
+            feedback_id=corrected_feedback_id,
+            risk_by_feedback=risk_by_feedback,
+            code="plan_carryover_incomplete",
+        )
     for risk_row in risk_rows:
-        if risk_row.feedback_id in clarified_set:
+        if risk_row.feedback_id in clarified_set or risk_row.feedback_id in corrected_set:
             continue
         risk_feedback = await session.get(ManualPlanFeedbackRecord, risk_row.feedback_id)
         if risk_feedback is None:

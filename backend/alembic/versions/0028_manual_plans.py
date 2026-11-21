@@ -444,9 +444,14 @@ def upgrade() -> None:
         sa.Column("id", postgresql.UUID(as_uuid=True), primary_key=True),
         sa.Column("resolution_id", postgresql.UUID(as_uuid=True), nullable=False),
         sa.Column("feedback_id", postgresql.UUID(as_uuid=True), nullable=False),
+        sa.Column("relation_kind", sa.String(16), nullable=False),
         sa.Column("plan_id", postgresql.UUID(as_uuid=True), nullable=False),
         sa.Column("workspace_id", postgresql.UUID(as_uuid=True), nullable=False),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.CheckConstraint(
+            "relation_kind IN ('clarified', 'corrected')",
+            name="ck_manual_plan_resolution_clarification_kind",
+        ),
         sa.UniqueConstraint(
             "resolution_id",
             "feedback_id",

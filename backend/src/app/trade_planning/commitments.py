@@ -50,6 +50,8 @@ class CommitmentResolution(AgentModel):
     # carried 需由新资料覆盖其余风险。原始未知反馈保留在反馈/风险审计中。
     clarified_feedback_id: UUID | None = None
     clarified_feedback_ids: tuple[UUID, ...] = ()
+    # 显式更正已知误报；只能用于 closed/carried，并在 join 审计中保留原反馈。
+    corrected_feedback_ids: tuple[UUID, ...] = ()
 
     def effective_clarified_feedback_ids(self) -> tuple[UUID, ...]:
         # 单条字段保留兼容，复数形式用于一次澄清多条未知反馈；去重但不隐式排序。
@@ -59,6 +61,15 @@ class CommitmentResolution(AgentModel):
         seen: set[UUID] = set()
         result: list[UUID] = []
         for value in values:
+            if value not in seen:
+                seen.add(value)
+                result.append(value)
+        return tuple(result)
+
+    def effective_corrected_feedback_ids(self) -> tuple[UUID, ...]:
+        seen: set[UUID] = set()
+        result: list[UUID] = []
+        for value in self.corrected_feedback_ids:
             if value not in seen:
                 seen.add(value)
                 result.append(value)
@@ -88,6 +99,7 @@ class CommitmentResolution(AgentModel):
                 or self.execution_feedback_id is not None
                 or self.reported_fully_closed is not None
                 or self.effective_clarified_feedback_ids()
+                or self.effective_corrected_feedback_ids()
             ):
                 raise ValueError("未执行释放不能同时引用承接资料/执行反馈")
         elif self.kind is CommitmentResolutionKind.CARRIED_BY_DECLARED_EXPOSURE:
@@ -118,6 +130,12 @@ class CommitmentResolution(AgentModel):
                 raise ValueError("已执行平仓不能混用未执行/承接资料")
             if self.execution_feedback_id in self.effective_clarified_feedback_ids():
                 raise ValueError("被澄清的未知反馈不能是本次完整成交反馈")
+            if self.execution_feedback_id in self.effective_corrected_feedback_ids():
+                raise ValueError("被更正的反馈不能是本次完整成交反馈")
+            if set(self.effective_clarified_feedback_ids()) & set(
+                self.effective_corrected_feedback_ids()
+            ):
+                raise ValueError("同一反馈不能同时澄清和更正")
         return self
 
 

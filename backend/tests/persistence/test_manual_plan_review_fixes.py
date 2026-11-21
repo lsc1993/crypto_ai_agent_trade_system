@@ -3318,3 +3318,62 @@ async def test_risk_feedback_rejects_old_resolution_same_timestamp(
                     resolution_id=old_resolution.id,
                 )
             )
+
+
+@pytest.mark.asyncio
+async def test_closed_can_audit_correct_misreported_quantity(
+    migrated_database: MigratedDatabase,
+) -> None:
+    from app.infrastructure.persistence.models.manual_plans import (
+        ManualPlanResolutionClarificationRecord,
+    )
+
+    workspace = uuid4()
+    repository = _plans(migrated_database)
+    _, plan_ref, _ = await _adopt_plan(migrated_database, workspace, build_fixture())
+    partial = await repository.record_feedback(
+        workspace,
+        _feedback(
+            plan_ref,
+            expected_generation=1,
+            entry_quantity=Decimal("1"),
+            exit_quantity=Decimal("0.4"),
+            entry_at=NOW + timedelta(seconds=10),
+            exit_at=NOW + timedelta(seconds=30),
+        ),
+    )
+    complete = await repository.record_feedback(
+        workspace,
+        _feedback(
+            plan_ref,
+            expected_generation=2,
+            entry_quantity=Decimal("0.1"),
+            exit_quantity=Decimal("0.1"),
+            entry_at=NOW + timedelta(seconds=10),
+            exit_at=NOW + timedelta(seconds=40),
+        ),
+    )
+    receipt = await repository.resolve_commitment(
+        workspace,
+        CommitmentResolution(
+            request_id=uuid4(),
+            plan_ref=plan_ref,
+            expected_pool_generation=3,
+            kind=CommitmentResolutionKind.CLOSED_AFTER_EXECUTION,
+            user_statement="显式更正误报数量并确认完整成交",
+            reported_fully_closed=True,
+            reported_no_open_orders=True,
+            checked_exchange_state=True,
+            execution_feedback_id=complete.feedback_id,
+            corrected_feedback_ids=(partial.feedback_id,),
+        ),
+    )
+    assert receipt.state is PlanCommitmentState.RESOLVED_AFTER_EXECUTION
+    async with migrated_database.session_factory() as session:
+        relation = await session.scalar(
+            select(ManualPlanResolutionClarificationRecord).where(
+                ManualPlanResolutionClarificationRecord.feedback_id == partial.feedback_id
+            )
+        )
+    assert relation is not None
+    assert relation.relation_kind == "corrected"
