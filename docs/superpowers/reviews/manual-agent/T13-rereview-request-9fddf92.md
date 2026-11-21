@@ -1,0 +1,71 @@
+# T13 第十次复审请求：AA1–AA5 修复
+
+- 审查单元：T13（D4-P）
+- 前序结论：连续 `changes_requested`
+- 第九次受审实现：`1fa32854cd364e5f50d7d5767c13de1925c9d705`
+- 第九次复审材料：`1d1f8885ae2979214e17e19321de19434fed1546`
+- 本轮修复实现 tip：`9fddf92201df4b724fe7b43062d51660822116fe`（`fix: align T13 risk quantity and clarification facts`）
+- 开发自测：`verified`；正式审查：`awaiting_review`
+- 日期：2026-11-19
+- 执行模型：环境提供 `PI_PROVIDER=deepseek`、`PI_MODEL=deepseek-flash`、`PI_REASONING_LEVEL=max`；模型自评不构成验收。
+- 文档版本：需求 v2.0、架构 v2.0、实施计划 v1.1、实施契约 v1.1、跨模型交接 v1.1、开发模型提示词 v1.0。
+
+## 1. 提交范围
+
+| 项目 | 值 |
+| --- | --- |
+| 隔离工作区 | `D:/project_git/t13` |
+| 分支 | `t13-manual-plans` |
+| base | `e23528bd99bc99411968af616eef686b56b117fa` |
+| 第九次复审 tip | `1fa32854cd364e5f50d7d5767c13de1925c9d705` |
+| 第九次复审材料 | `1d1f8885ae2979214e17e19321de19434fed1546` |
+| 本轮修复 tip | `9fddf92201df4b724fe7b43062d51660822116fe` |
+| 本轮修复代码范围 | `1fa3285..9fddf92`：7 个后端实现/测试文件，+433/-29 |
+| 累计代码范围 | `e23528b..9fddf92`：20 个后端源码/测试/迁移文件，+11116/-45 |
+| 迁移 head | `0028_manual_plans` |
+| 主工作区 | `D:/project_git/crypto_ai_agent_trade_system`（`main`，干净；未合并/推送/部署） |
+
+第九次复审报告保留为 `docs/superpowers/reviews/manual-agent/T13-rereview-1fa3285.md`。未修改业务库、`.env`、凭证、模型或交易权限。
+
+## 2. AA1–AA5 修复
+
+| 发现 | 修复与回归 |
+| --- | --- |
+| AA1/P1 时间满足但数量不足 | closed 按“入场时间 + 入场价 + 入场数量”分组，同一成交的进度反馈只取最新剩余量，不同成交剩余量累加；closed 退出数量必须覆盖全部待协调数量。数量不足样本保持阻断，覆盖相同成交的多次进度反馈不重复累计。回归：`test_closed_basis_must_cover_outstanding_quantity`；既有退出时间/数量覆盖用例保持通过。 |
+| AA2/P2 仅报告入场后无法完成 | 对已执行、仅报告入场且没有 `exit_at` 的风险行，closed 需引用同一 `entry_at`/`entry_price` 的完整成交，并满足数量覆盖后允许平仓；已有较晚退出时间的风险仍按时间与数量双重校验。回归：`test_entry_only_feedback_can_be_completed_by_same_trade`。 |
+| AA3/P2 相同时间戳挂旧处理 | 风险行首次 INSERT/UPDATE 的触发器同时比较处理与反馈的 `pool_generation`，并要求处理创建时间不早于风险事实；相同时间戳但旧代次处理被拒。保留合法同事务批量结算。回归：`test_risk_feedback_rejects_old_resolution_same_timestamp`；原时间早于风险用例保持通过。 |
+| AA4/P2 多条未知无法一次协调 | `clarified_feedback_ids` 支持一次绑定多条旧未知；新增 `manual_plan_resolution_clarifications` 审计 join 表，逐条保存处理/反馈关联。仍对每条要求同计划、open、无成交时间；未澄清行继续阻断。回归：`test_resolution_can_clarify_multiple_unknown_feedback`；单条 closed/carried 用例保持通过。 |
+| AA5/P2 UTC 零点边界 | `build_sql_request` 的 `daily_risk_as_of` 从资料声明日派生，而不是从评估时刻派生；00:00–00:04 UTC 声明前一日资料时不再构造失败。回归：`test_build_sql_request_handles_utc_midnight`；专门过期资料用例保留。 |
+
+## 3. 关键实现
+
+- closed 风险覆盖现在同时检查时间与数量：同一入场事实取最新进度，不同入场事实累加剩余量；`feedback.exit_quantity` 必须解释全部 active 风险。
+- 仅入场反馈若已确认执行，可由同一入场价/时间的完整成交补齐；没有入场时间的未知仍必须走 `clarified_feedback_id`/`clarified_feedback_ids`。
+- 风险事实触发器同时校验 `created_at` 和 `pool_generation`，消除固定时钟下相同时间戳的旧处理绕过。
+- `clarified_feedback_ids` 经契约去重后逐条校验，resolution 记录保留首条兼容字段，join 表保存全部澄清关系；原始未知反馈与风险行不被删除。
+- SQL 资料风险日期改用声明日；`SQL_NOW` 的 UTC 零点边界不再产生“声明日早于风险日期”的无效请求。
+
+## 4. 验证证据
+
+执行目录除特别说明外为 `D:/project_git/t13/backend`；`TEST_DATABASE_URL` 只在测试进程注入。
+
+| 检查 | 完整命令 | 退出码 | 实际结果 |
+| --- | --- | --- | --- |
+| T13 聚焦（单元 + SQL） | `TEST_DATABASE_URL` 注入；`uv run --locked --no-sync pytest tests/trade_planning/test_readiness.py tests/trade_planning/test_feedback.py tests/trade_planning/test_planning_service.py tests/persistence/test_manual_plan_commitments.py tests/persistence/test_manual_plan_revalidation.py tests/persistence/test_manual_plan_review_fixes.py -q --basetemp=../.tmp/pytest/t13-aa-focused` | 0 | 112 passed / 0 failed / 0 skipped |
+| 阶段回归 | `TEST_DATABASE_URL` 注入；`uv run --locked --no-sync pytest tests/trade_planning tests/research/strategies tests/persistence/test_strategy_catalog.py tests/persistence/test_planning_inputs.py tests/persistence/test_agent_segments.py tests/persistence/test_agent_interactions.py tests/persistence/test_agent_segment_recovery.py tests/persistence/test_manual_plan_commitments.py tests/persistence/test_manual_plan_revalidation.py tests/persistence/test_manual_plan_review_fixes.py tests/persistence/test_migrations.py tests/security -q --basetemp=../.tmp/pytest/t13-aa-stage` | 0 | 363 passed / 0 failed / 0 skipped |
+| 后端 full | 根目录 `D:/project_git/t13`：`TEST_DATABASE_URL` 注入；`uv run --project backend --locked --no-sync python scripts/verify.py full --component backend --timeout 3000 --report .tmp/quality/t13-aa-full-backend.json` | 0 | `verification=passed`；1625 collected / 1625 passed / 0 failed / 0 skipped / 0 collection errors |
+| Ruff / 格式 / Pyright | `ruff check .`；`ruff format --check .`；`pyright` | 0 | 全通过；Pyright 0 errors |
+| 架构 / 迁移 | `python -m scripts.check_architecture`；`alembic heads` | 0 | architecture `status=passed`、`files_scanned=98`、`findings=[]`；head `0028_manual_plans` |
+
+证据：`.tmp/quality/t13-aa-full-backend.json`、`.tmp/pytest/t13-aa-focused`、`.tmp/pytest/t13-aa-stage`。
+
+测试库为临时 PostgreSQL 17 容器，本机回环、固定测试库/受限角色，通过 `scripts.check_test_database` 只读身份预检；未指向业务库，验证后回收。
+
+## 5. 未验证与重点复审
+
+- 未执行前端、HTTP/SSE、浏览器 e2e、生产 lifespan/worker/MCP 装配；未调用真实模型/MCP/私有账户/交易执行；无真实收益证据。
+- 请重点复核 AA1 数量分组、AA2 仅入场补齐、AA3 相同时间戳的代次校验、AA4 多条澄清 join 审计、AA5 UTC 零点日期。
+- `manual_plan_resolution_clarifications`、`clarified_feedback_ids` 和风险触发器均为 `0028_manual_plans` 未发布迁移内的同步修改，未应用到业务库。
+- 未验证生产时钟/跨日集成、真实用户资料或公开规则持续可用性。
+
+开发自测为 `verified`；正式审查仍为 `awaiting_review`，不进入 T14。
