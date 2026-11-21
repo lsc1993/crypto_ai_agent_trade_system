@@ -256,6 +256,10 @@ class ManualPlanCommitmentRecord(Base):
     )
     risk_hold_feedback_id: Mapped[UUID | None] = mapped_column(PostgreSQLUUID(as_uuid=True))
     risk_hold_feedback_sequence: Mapped[int | None] = mapped_column(Integer)
+    # 只增不减的处理水位；重开清空 resolution_id 时仍保留，防止回指重开前依据。
+    last_resolution_sequence: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0")
+    )
 
 
 # 用户报告的执行反馈；source_type 固定 user_reported，net_profit 为空表示未知/不完整。
@@ -397,7 +401,7 @@ class ManualPlanCommitmentResolutionRecord(Base):
         ),
         CheckConstraint(
             "(kind = 'unexecuted_no_orders' AND new_profile_version_id IS NULL "
-            "AND execution_feedback_id IS NULL) OR "
+            "AND execution_feedback_id IS NULL AND clarified_feedback_id IS NULL) OR "
             "(kind = 'carried_by_declared_exposure' AND new_profile_version_id IS NOT NULL "
             "AND execution_feedback_id IS NULL) OR "
             "(kind = 'closed_after_execution' AND new_profile_version_id IS NULL "
@@ -438,6 +442,15 @@ class ManualPlanCommitmentResolutionRecord(Base):
             ],
             name="fk_manual_plan_resolutions_feedback",
         ),
+        ForeignKeyConstraint(
+            ["clarified_feedback_id", "plan_id", "workspace_id"],
+            [
+                "manual_plan_feedback.id",
+                "manual_plan_feedback.plan_id",
+                "manual_plan_feedback.workspace_id",
+            ],
+            name="fk_manual_plan_resolutions_clarified_feedback",
+        ),
         Index(
             "ix_manual_plan_resolutions_plan_created",
             "workspace_id",
@@ -468,6 +481,7 @@ class ManualPlanCommitmentResolutionRecord(Base):
     new_profile_version_id: Mapped[UUID | None] = mapped_column(PostgreSQLUUID(as_uuid=True))
     new_profile_sha256: Mapped[str | None] = mapped_column(String(64))
     execution_feedback_id: Mapped[UUID | None] = mapped_column(PostgreSQLUUID(as_uuid=True))
+    clarified_feedback_id: Mapped[UUID | None] = mapped_column(PostgreSQLUUID(as_uuid=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 

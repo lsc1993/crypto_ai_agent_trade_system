@@ -55,6 +55,9 @@ SQL_NOW = datetime.now(UTC).replace(microsecond=0) + timedelta(hours=2)
 def build_sql_request(**kwargs: Any) -> PlanningRequest:
     kwargs.setdefault("evaluated_at", SQL_NOW)
     kwargs.setdefault("declared_at", SQL_NOW - timedelta(minutes=5))
+    profile_overrides = dict(kwargs.get("profile_overrides") or {})
+    profile_overrides.setdefault("daily_risk_as_of", SQL_NOW.date())
+    kwargs["profile_overrides"] = profile_overrides
     return build_request(**kwargs)
 
 

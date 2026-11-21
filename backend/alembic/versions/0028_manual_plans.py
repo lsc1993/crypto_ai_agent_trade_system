@@ -203,6 +203,12 @@ def upgrade() -> None:
         sa.Column("risk_hold", sa.Boolean(), nullable=False, server_default=sa.text("false")),
         sa.Column("risk_hold_feedback_id", postgresql.UUID(as_uuid=True)),
         sa.Column("risk_hold_feedback_sequence", sa.Integer()),
+        sa.Column(
+            "last_resolution_sequence",
+            sa.Integer(),
+            nullable=False,
+            server_default="0",
+        ),
         sa.CheckConstraint(
             f"state IN ({_COMMITMENT_STATES})", name="ck_manual_plan_commitment_state"
         ),
@@ -277,6 +283,7 @@ def upgrade() -> None:
         sa.Column("new_profile_version_id", postgresql.UUID(as_uuid=True)),
         sa.Column("new_profile_sha256", sa.String(64)),
         sa.Column("execution_feedback_id", postgresql.UUID(as_uuid=True)),
+        sa.Column("clarified_feedback_id", postgresql.UUID(as_uuid=True)),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
         sa.CheckConstraint(f"kind IN ({_RESOLUTION_KINDS})", name="ck_manual_plan_resolution_kind"),
         sa.CheckConstraint("pool_generation >= 0", name="ck_manual_plan_resolution_generation"),
@@ -290,7 +297,7 @@ def upgrade() -> None:
         ),
         sa.CheckConstraint(
             "(kind = 'unexecuted_no_orders' AND new_profile_version_id IS NULL "
-            "AND execution_feedback_id IS NULL) OR "
+            "AND execution_feedback_id IS NULL AND clarified_feedback_id IS NULL) OR "
             "(kind = 'carried_by_declared_exposure' AND new_profile_version_id IS NOT NULL "
             "AND execution_feedback_id IS NULL) OR "
             "(kind = 'closed_after_execution' AND new_profile_version_id IS NULL "
@@ -448,6 +455,13 @@ def upgrade() -> None:
         ["execution_feedback_id", "plan_id", "workspace_id"],
         ["id", "plan_id", "workspace_id"],
     )
+    op.create_foreign_key(
+        "fk_manual_plan_resolutions_clarified_feedback",
+        "manual_plan_commitment_resolutions",
+        "manual_plan_feedback",
+        ["clarified_feedback_id", "plan_id", "workspace_id"],
+        ["id", "plan_id", "workspace_id"],
+    )
     # 风险事实必须绑定同工作台、同计划的真实反馈、真实序号和正式处理记录；
     # 单纯 UUID 允许伪造/借用其他处理的结算。
     op.create_unique_constraint(
@@ -476,9 +490,26 @@ def upgrade() -> None:
         RETURNS trigger
         LANGUAGE plpgsql
         AS $$
+        DECLARE
+            resolution_created_at timestamp with time zone;
         BEGIN
             IF TG_OP = 'DELETE' THEN
                 RAISE EXCEPTION 'manual plan risk feedback is immutable';
+            END IF;
+            IF TG_OP = 'INSERT' THEN
+                IF NEW.resolution_id IS NOT NULL THEN
+                    EXECUTE format(
+                        'SELECT created_at FROM %I.manual_plan_commitment_resolutions '
+                        'WHERE id = $1',
+                        TG_TABLE_SCHEMA
+                    ) INTO resolution_created_at USING NEW.resolution_id;
+                    IF resolution_created_at IS NULL
+                       OR resolution_created_at < NEW.created_at THEN
+                        RAISE EXCEPTION
+                            'risk feedback cannot bind an older resolution';
+                    END IF;
+                END IF;
+                RETURN NEW;
             END IF;
             IF (to_jsonb(OLD) - 'resolved_at' - 'resolution_id')
                IS DISTINCT FROM
@@ -492,6 +523,20 @@ def upgrade() -> None:
                ) THEN
                 RAISE EXCEPTION 'resolved risk feedback is immutable';
             END IF;
+            -- 首次结算也必须使用不早于风险事实的正式处理，防止把较晚成交
+            -- 挂到早于它的旧未执行/承接记录。
+            IF NEW.resolution_id IS NOT NULL THEN
+                EXECUTE format(
+                    'SELECT created_at FROM %I.manual_plan_commitment_resolutions '
+                    'WHERE id = $1',
+                    TG_TABLE_SCHEMA
+                ) INTO resolution_created_at USING NEW.resolution_id;
+                IF resolution_created_at IS NULL
+                   OR resolution_created_at < NEW.created_at THEN
+                    RAISE EXCEPTION
+                        'risk feedback cannot bind an older resolution';
+                END IF;
+            END IF;
             RETURN NEW;
         END;
         $$;
@@ -500,8 +545,23 @@ def upgrade() -> None:
     op.execute(
         """
         CREATE TRIGGER trg_manual_plan_risk_feedback_validate_update
-        BEFORE UPDATE OR DELETE ON manual_plan_risk_feedback
+        BEFORE INSERT OR UPDATE OR DELETE ON manual_plan_risk_feedback
         FOR EACH ROW EXECUTE FUNCTION validate_manual_plan_risk_feedback_update();
+        """
+    )
+
+    # 已存在的占用历史补齐处理水位；之后只能由触发器随新处理前进。
+    op.execute(
+        """
+        UPDATE manual_plan_commitments AS c
+        SET last_resolution_sequence = COALESCE(
+            (
+                SELECT max(r.sequence)
+                FROM manual_plan_commitment_resolutions AS r
+                WHERE r.plan_id = c.plan_id
+            ),
+            0
+        )
         """
     )
 
@@ -558,11 +618,11 @@ def upgrade() -> None:
             END IF;
             IF (to_jsonb(OLD) - 'state' - 'updated_at' - 'resolved_at' - 'resolution_id'
                               - 'resolution_kind' - 'risk_hold' - 'risk_hold_feedback_id'
-                              - 'risk_hold_feedback_sequence')
+                              - 'risk_hold_feedback_sequence' - 'last_resolution_sequence')
                IS DISTINCT FROM
                (to_jsonb(NEW) - 'state' - 'updated_at' - 'resolved_at' - 'resolution_id'
                               - 'resolution_kind' - 'risk_hold' - 'risk_hold_feedback_id'
-                              - 'risk_hold_feedback_sequence') THEN
+                              - 'risk_hold_feedback_sequence' - 'last_resolution_sequence') THEN
                 RAISE EXCEPTION 'manual plan commitment identity is immutable';
             END IF;
             IF OLD.resolution_id IS NOT NULL
@@ -617,19 +677,20 @@ def upgrade() -> None:
                     TG_TABLE_SCHEMA
                 ) INTO new_resolution_order USING NEW.resolution_id;
             END IF;
-            -- 任何跨终态/同终态替换都必须使用更晚的处理记录；只检查同一状态
-            -- 会允许回指更早的承接/平仓记录来清空当前 hold。
+            -- 处理水位只前进：重开时虽清空 resolution_id，旧依据仍不能再次使用。
             IF NEW.resolution_id IS DISTINCT FROM OLD.resolution_id
                AND NEW.resolution_id IS NOT NULL
-               AND OLD.resolution_id IS NOT NULL
                AND (
                    NEW.resolution_kind IS NULL
-                   OR old_resolution_order IS NULL
                    OR new_resolution_order IS NULL
-                   OR new_resolution_order <= old_resolution_order
+                   OR new_resolution_order <= OLD.last_resolution_sequence
                ) THEN
                 RAISE EXCEPTION 'new resolution basis must advance';
             END IF;
+            NEW.last_resolution_sequence := GREATEST(
+                OLD.last_resolution_sequence,
+                COALESCE(new_resolution_order, OLD.last_resolution_sequence)
+            );
             IF NEW.risk_hold IS NOT TRUE
                AND OLD.risk_hold IS TRUE
                AND NEW.resolution_kind = 'unexecuted_no_orders'

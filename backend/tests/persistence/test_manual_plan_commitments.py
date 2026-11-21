@@ -694,7 +694,7 @@ async def test_carryover_requires_latest_complete_profile_with_declared_exposure
         clock=lambda: NOW,
     )
     service = PlanningInputService(inputs, clock=lambda: NOW)
-    payload = profile_defaults()
+    payload = profile_defaults(NOW)
     payload.update(
         {
             "existing_position_notional": "200",
@@ -761,7 +761,7 @@ async def test_carryover_rejects_exposure_below_original_plan_notional(
         migrated_database.session_factory,
         clock=lambda: NOW,
     )
-    payload = profile_defaults()
+    payload = profile_defaults(NOW)
     payload.update(
         {
             "existing_position_notional": "100",

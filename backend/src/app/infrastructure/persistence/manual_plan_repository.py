@@ -816,6 +816,7 @@ class SqlAlchemyManualPlanRepository:
                         ref=new_profile_ref,
                         plan_notional=plan.notional,
                         now=now,
+                        clarified_feedback_id=resolution.clarified_feedback_id,
                     )
                 elif resolution.kind is CommitmentResolutionKind.CLOSED_AFTER_EXECUTION:
                     await _validate_closed_feedback(
@@ -823,6 +824,7 @@ class SqlAlchemyManualPlanRepository:
                         workspace_id=workspace_id,
                         plan_id=plan_row.id,
                         feedback_id=resolution.execution_feedback_id,
+                        clarified_feedback_id=resolution.clarified_feedback_id,
                     )
                 new_generation = pool.generation + 1
                 resolution_id = uuid4()
@@ -855,6 +857,7 @@ class SqlAlchemyManualPlanRepository:
                             if resolution.kind is CommitmentResolutionKind.CLOSED_AFTER_EXECUTION
                             else None
                         ),
+                        clarified_feedback_id=resolution.clarified_feedback_id,
                         created_at=now,
                     )
                 )
@@ -1636,12 +1639,50 @@ async def _resolve_risk_feedback(
     )
 
 
+async def _validate_clarified_unknown(
+    session: AsyncSession,
+    *,
+    workspace_id: UUID,
+    plan_id: UUID,
+    feedback_id: UUID,
+    risk_by_feedback: dict[UUID, ManualPlanRiskFeedbackRecord],
+    code: str,
+) -> None:
+    # 只允许绑定同一计划、仍 open 的未知反馈；已知成交仍走时间覆盖校验。
+    row = await session.scalar(
+        select(ManualPlanFeedbackRecord).where(
+            ManualPlanFeedbackRecord.id == feedback_id,
+            ManualPlanFeedbackRecord.workspace_id == workspace_id,
+            ManualPlanFeedbackRecord.plan_id == plan_id,
+        )
+    )
+    if row is None or feedback_id not in risk_by_feedback:
+        raise ManualPlanConflictError(
+            "被澄清的未知反馈不存在或已结算",
+            code=code,
+        )
+    try:
+        feedback = ExecutionFeedback.model_validate(row.document)
+    except (ValidationError, ValueError, TypeError) as error:
+        raise ManualPlanConflictError("未知反馈正文不合法", code=code) from error
+    if (
+        feedback.executed is not None
+        or feedback.entry_at is not None
+        or feedback.exit_at is not None
+    ):
+        raise ManualPlanConflictError(
+            "被澄清反馈不是可核对的未知执行事实",
+            code=code,
+        )
+
+
 async def _validate_closed_feedback(
     session: AsyncSession,
     *,
     workspace_id: UUID,
     plan_id: UUID,
     feedback_id: UUID | None,
+    clarified_feedback_id: UUID | None = None,
 ) -> None:
     if feedback_id is None:
         raise ManualPlanConflictError(
@@ -1705,7 +1746,19 @@ async def _validate_closed_feedback(
             )
         ).all()
     )
+    risk_by_feedback = {row.feedback_id: row for row in risk_rows}
+    if clarified_feedback_id is not None:
+        await _validate_clarified_unknown(
+            session,
+            workspace_id=workspace_id,
+            plan_id=plan_id,
+            feedback_id=clarified_feedback_id,
+            risk_by_feedback=risk_by_feedback,
+            code="plan_closed_feedback_incomplete",
+        )
     for risk_row in risk_rows:
+        if risk_row.feedback_id == clarified_feedback_id:
+            continue
         risk_feedback_row = await session.get(ManualPlanFeedbackRecord, risk_row.feedback_id)
         if risk_feedback_row is None:
             raise ManualPlanConflictError(
@@ -1719,7 +1772,12 @@ async def _validate_closed_feedback(
                 "风险反馈正文不合法",
                 code="plan_closed_feedback_incomplete",
             ) from error
-        if risk_feedback.entry_at is None or feedback.exit_at < risk_feedback.entry_at:
+        if (
+            risk_feedback.entry_at is None
+            or risk_feedback.exit_at is None
+            or feedback.exit_at < risk_feedback.entry_at
+            or feedback.exit_at < risk_feedback.exit_at
+        ):
             raise ManualPlanConflictError(
                 "平仓依据未覆盖较晚发生的待协调成交",
                 code="plan_closed_feedback_incomplete",
@@ -1746,6 +1804,7 @@ async def _validate_carryover(
     ref: object,
     plan_notional: Decimal,
     now: datetime,
+    clarified_feedback_id: UUID | None = None,
 ) -> None:
     from app.shared.agent_types import VersionRef
 
@@ -1804,7 +1863,19 @@ async def _validate_carryover(
             "风险反馈缺失",
             code="plan_carryover_incomplete",
         )
+    risk_by_feedback = {row.feedback_id: row for row in risk_rows}
+    if clarified_feedback_id is not None:
+        await _validate_clarified_unknown(
+            session,
+            workspace_id=workspace_id,
+            plan_id=plan_row.id,
+            feedback_id=clarified_feedback_id,
+            risk_by_feedback=risk_by_feedback,
+            code="plan_carryover_incomplete",
+        )
     for risk_row in risk_rows:
+        if risk_row.feedback_id == clarified_feedback_id:
+            continue
         risk_feedback = await session.get(ManualPlanFeedbackRecord, risk_row.feedback_id)
         if risk_feedback is None:
             raise ManualPlanConflictError(

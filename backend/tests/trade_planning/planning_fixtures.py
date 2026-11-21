@@ -93,7 +93,7 @@ def margin_defaults(now: datetime = NOW) -> dict[str, object]:
 
 
 # 本地资料默认完整；未知值通过 overrides 显式设为 None，不能用零补齐。
-def profile_defaults() -> dict[str, object]:
+def profile_defaults(now: datetime = NOW) -> dict[str, object]:
     return {
         "product": product().model_dump(mode="json", by_alias=False),
         "planning_capital": "1000",
@@ -107,7 +107,7 @@ def profile_defaults() -> dict[str, object]:
         "open_order_notional": "0",
         "open_order_margin": "0",
         "open_order_risk": "0",
-        "daily_risk_as_of": NOW.date(),
+        "daily_risk_as_of": now.date(),
         "cooldown_status": "none",
         "cooldown_until": None,
         "circuit_breaker_active": False,

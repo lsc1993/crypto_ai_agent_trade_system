@@ -46,6 +46,9 @@ class CommitmentResolution(AgentModel):
     checked_exchange_state: bool | None = None
     new_profile_ref: VersionRef | None = None
     execution_feedback_id: UUID | None = None
+    # 明确澄清一条无入场/退出时间的旧未知反馈；closed 还需绑定真实完整成交，
+    # carried 需由新资料覆盖其余风险。原始未知反馈保留在反馈/风险审计中。
+    clarified_feedback_id: UUID | None = None
 
     @field_validator("user_statement")
     @classmethod
@@ -70,6 +73,7 @@ class CommitmentResolution(AgentModel):
                 self.new_profile_ref is not None
                 or self.execution_feedback_id is not None
                 or self.reported_fully_closed is not None
+                or self.clarified_feedback_id is not None
             ):
                 raise ValueError("未执行释放不能同时引用承接资料/执行反馈")
         elif self.kind is CommitmentResolutionKind.CARRIED_BY_DECLARED_EXPOSURE:
@@ -86,6 +90,7 @@ class CommitmentResolution(AgentModel):
                 )
             ):
                 raise ValueError("承接占用不能混用未执行/执行反馈声明")
+            # clarified_feedback_id 只用于显式核对旧未知；不能与执行反馈混用。
         else:
             if not (
                 self.reported_fully_closed is True
@@ -97,6 +102,8 @@ class CommitmentResolution(AgentModel):
                 raise ValueError("已执行平仓必须引用完整闭合的执行反馈")
             if self.reported_unexecuted is not None or self.new_profile_ref is not None:
                 raise ValueError("已执行平仓不能混用未执行/承接资料")
+            if self.clarified_feedback_id == self.execution_feedback_id:
+                raise ValueError("被澄清的未知反馈不能是本次完整成交反馈")
         return self
 
 
