@@ -56,6 +56,7 @@
 | 后端 full | 根目录 `D:/project_git/t13`：`TEST_DATABASE_URL` 注入；`uv run --project backend --locked --no-sync python scripts/verify.py full --component backend --timeout 3000 --report .tmp/quality/t13-aa-full-backend.json` | 0 | `verification=passed`；1625 collected / 1625 passed / 0 failed / 0 skipped / 0 collection errors |
 | Ruff / 格式 / Pyright | `ruff check .`；`ruff format --check .`；`pyright` | 0 | 全通过；Pyright 0 errors |
 | 架构 / 迁移 | `python -m scripts.check_architecture`；`alembic heads` | 0 | architecture `status=passed`、`files_scanned=98`、`findings=[]`；head `0028_manual_plans` |
+| quick 后端 | 根目录 `D:/project_git/t13`：`TEST_DATABASE_URL` 注入；`uv run --project backend --locked --no-sync python scripts/verify.py quick --component backend --report .tmp/quality/t13-aa-quick-final.json` | 0 | 1308 passed / 0 failed / 0 skipped |
 
 证据：`.tmp/quality/t13-aa-full-backend.json`、`.tmp/pytest/t13-aa-focused`、`.tmp/pytest/t13-aa-stage`。
 

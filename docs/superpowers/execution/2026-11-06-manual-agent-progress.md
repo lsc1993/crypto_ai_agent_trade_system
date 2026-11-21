@@ -1058,7 +1058,7 @@ T07 提交边界未变：未修改 worker/审计协调器；活动时间在返�
 | 改动 | 18 个文件，+5890/-7：C7 计划/状态/投影类型，规划服务、readiness、反馈/占用契约，不可变计划 SQL 仓储，coordinator AP-01 原子采纳，`0028_manual_plans`，T12 夹具的规则时刻覆盖，50 项 T13 测试 |
 | 公共接口 | `ManualPlanningService.build/revalidate`；`derive_readiness`；`FeedbackService.record/list`；`CommitmentService.resolve`；`ManualPlanRepository.stage/read/read_version`；`apply_plan_adoption`；`PlanReadiness`/`ManualTradePlan`/`PlanningResult`/`ManualPlanView`/`PlanAdoption`/`PlanCommitment`/`ExecutionFeedback`/`CommitmentResolution` |
 | 依赖/迁移 | 无新增依赖；新增 `0028_manual_plans`（计划/版本/检查/采纳/占用/反馈/处理表、部分唯一索引、不可变与单向占用触发器）；迁移 head `0028_manual_plans`；未迁移业务库 |
-| 验证 | 本轮 T13 聚焦 107 passed（单元 31、SQL 76）；阶段 358 passed；独立 PostgreSQL 后端 full 1620 passed / 0 failed / 0 skipped（timeout 3000）；Ruff/格式/Pyright/架构门禁/迁移链通过 |
+| 验证 | 本轮 T13 聚焦 107 passed（单元 31、SQL 76）；阶段 358 passed；独立 PostgreSQL 后端 full 1620 passed / 0 failed / 0 skipped（timeout 3000）；Ruff/格式/Pyright/架构门禁/迁移链通过；quick 后端 1308 passed |
 | 证据 | `.tmp/quality/t13-review-full-backend.json`、`.tmp/pytest/t13-review-unit`、`.tmp/pytest/t13-review-sql`、`.tmp/pytest/t13-review-stage`；审查请求 `docs/superpowers/reviews/manual-agent/T13-review-request.md` |
 | 未验证 | HTTP/SSE、浏览器 e2e、前端、生产 lifespan/worker/MCP 装配、真实模型语义质量、现行公开规则持续可用性、真实用户资料、业务库迁移、实盘成交或收益 |
 | 遗留 | 等待用户转交原审查助手正式审查；审查通过且必需验证完成后才放行 T14 |
