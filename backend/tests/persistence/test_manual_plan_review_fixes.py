@@ -3261,7 +3261,7 @@ def test_build_sql_request_handles_utc_midnight(monkeypatch: pytest.MonkeyPatch)
     midnight = datetime(2026, 11, 21, 0, 2, tzinfo=UTC)
     monkeypatch.setattr(support, "SQL_NOW", midnight)
     request = support.build_sql_request()
-    assert request.profile.daily_risk_as_of == (midnight - timedelta(minutes=5)).date()
+    assert request.profile.daily_risk_as_of == midnight.date()
 
 
 @pytest.mark.asyncio
@@ -3377,3 +3377,248 @@ async def test_closed_can_audit_correct_misreported_quantity(
         )
     assert relation is not None
     assert relation.relation_kind == "corrected"
+
+
+@pytest.mark.asyncio
+async def test_closed_cannot_use_another_trades_exit_to_cover_remaining_risk(
+    migrated_database: MigratedDatabase,
+) -> None:
+    workspace = uuid4()
+    repository = _plans(migrated_database)
+    _, plan_ref, _ = await _adopt_plan(migrated_database, workspace, build_fixture())
+    await repository.record_feedback(
+        workspace,
+        _feedback(
+            plan_ref,
+            expected_generation=1,
+            entry_quantity=Decimal("1"),
+            exit_quantity=Decimal("0.4"),
+            entry_at=NOW,
+            exit_at=NOW + timedelta(seconds=30),
+        ),
+    )
+    other = await repository.record_feedback(
+        workspace,
+        _feedback(
+            plan_ref,
+            expected_generation=2,
+            entry_quantity=Decimal("0.6"),
+            exit_quantity=Decimal("0.6"),
+            entry_at=NOW + timedelta(minutes=1),
+            exit_at=NOW + timedelta(minutes=2),
+        ),
+    )
+    with pytest.raises(ManualPlanConflictError) as error:
+        await repository.resolve_commitment(
+            workspace,
+            CommitmentResolution(
+                request_id=uuid4(),
+                plan_ref=plan_ref,
+                expected_pool_generation=3,
+                kind=CommitmentResolutionKind.CLOSED_AFTER_EXECUTION,
+                user_statement="另一笔零净变动不能抵消第一笔剩余风险",
+                reported_fully_closed=True,
+                reported_no_open_orders=True,
+                checked_exchange_state=True,
+                execution_feedback_id=other.feedback_id,
+            ),
+        )
+    assert error.value.code == "plan_closed_feedback_incomplete"
+
+
+@pytest.mark.asyncio
+async def test_two_entry_only_feedback_can_close_in_two_steps(
+    migrated_database: MigratedDatabase,
+) -> None:
+    from app.infrastructure.persistence.models.manual_plans import (
+        ManualPlanCommitmentRecord,
+    )
+
+    factory = migrated_database.session_factory
+    workspace = uuid4()
+    repository = _plans(migrated_database)
+    _, plan_ref, fixture = await _adopt_plan(migrated_database, workspace, build_fixture())
+    first_entry = NOW
+    second_entry = NOW + timedelta(minutes=1)
+    await repository.record_feedback(
+        workspace,
+        _feedback(
+            plan_ref,
+            expected_generation=1,
+            entry_quantity=Decimal("1"),
+            entry_price=Decimal("100"),
+            exit_quantity=None,
+            exit_price=None,
+            exit_fee=None,
+            entry_at=first_entry,
+            omit_exit_at=True,
+        ),
+    )
+    await repository.record_feedback(
+        workspace,
+        _feedback(
+            plan_ref,
+            expected_generation=2,
+            entry_quantity=Decimal("1"),
+            entry_price=Decimal("100"),
+            exit_quantity=None,
+            exit_price=None,
+            exit_fee=None,
+            entry_at=second_entry,
+            omit_exit_at=True,
+        ),
+    )
+    first_complete = await repository.record_feedback(
+        workspace,
+        _feedback(
+            plan_ref,
+            expected_generation=3,
+            entry_at=first_entry,
+            exit_at=first_entry + timedelta(minutes=2),
+        ),
+    )
+    first_receipt = await repository.resolve_commitment(
+        workspace,
+        CommitmentResolution(
+            request_id=uuid4(),
+            plan_ref=plan_ref,
+            expected_pool_generation=4,
+            kind=CommitmentResolutionKind.CLOSED_AFTER_EXECUTION,
+            user_statement="先结算第一笔成交",
+            reported_fully_closed=True,
+            reported_no_open_orders=True,
+            checked_exchange_state=True,
+            execution_feedback_id=first_complete.feedback_id,
+        ),
+    )
+    assert first_receipt.state is PlanCommitmentState.RESOLVED_AFTER_EXECUTION
+    async with factory() as session:
+        partial = await session.scalar(
+            select(ManualPlanCommitmentRecord).where(
+                ManualPlanCommitmentRecord.plan_id == fixture.plan.plan_id
+            )
+        )
+    assert partial is not None and partial.risk_hold is True
+
+    second_complete = await repository.record_feedback(
+        workspace,
+        _feedback(
+            plan_ref,
+            expected_generation=5,
+            entry_at=second_entry,
+            exit_at=second_entry + timedelta(minutes=2),
+        ),
+    )
+    second_receipt = await repository.resolve_commitment(
+        workspace,
+        CommitmentResolution(
+            request_id=uuid4(),
+            plan_ref=plan_ref,
+            expected_pool_generation=6,
+            kind=CommitmentResolutionKind.CLOSED_AFTER_EXECUTION,
+            user_statement="再结算第二笔成交",
+            reported_fully_closed=True,
+            reported_no_open_orders=True,
+            checked_exchange_state=True,
+            execution_feedback_id=second_complete.feedback_id,
+        ),
+    )
+    assert second_receipt.state is PlanCommitmentState.RESOLVED_AFTER_EXECUTION
+    async with factory() as session:
+        closed = await session.scalar(
+            select(ManualPlanCommitmentRecord).where(
+                ManualPlanCommitmentRecord.plan_id == fixture.plan.plan_id
+            )
+        )
+    assert closed is not None and closed.risk_hold is False
+
+
+@pytest.mark.asyncio
+async def test_resolution_audit_relation_is_immutable(
+    migrated_database: MigratedDatabase,
+) -> None:
+    from app.infrastructure.persistence.models.manual_plans import (
+        ManualPlanResolutionClarificationRecord,
+    )
+
+    workspace = uuid4()
+    repository = _plans(migrated_database)
+    _, plan_ref, _ = await _adopt_plan(migrated_database, workspace, build_fixture())
+    partial = await repository.record_feedback(
+        workspace,
+        _feedback(
+            plan_ref,
+            expected_generation=1,
+            entry_quantity=Decimal("1"),
+            exit_quantity=Decimal("0.4"),
+            entry_at=NOW,
+            exit_at=NOW + timedelta(seconds=30),
+        ),
+    )
+    unknown = await repository.record_feedback(
+        workspace,
+        _feedback(
+            plan_ref,
+            expected_generation=2,
+            executed=None,
+            entry_quantity=None,
+            entry_price=None,
+            entry_fee=None,
+            exit_quantity=None,
+            exit_price=None,
+            exit_fee=None,
+        ),
+    )
+    complete = await repository.record_feedback(
+        workspace, _feedback(plan_ref, expected_generation=3)
+    )
+    await repository.resolve_commitment(
+        workspace,
+        CommitmentResolution(
+            request_id=uuid4(),
+            plan_ref=plan_ref,
+            expected_pool_generation=4,
+            kind=CommitmentResolutionKind.CLOSED_AFTER_EXECUTION,
+            user_statement="同时澄清未知并更正误报",
+            reported_fully_closed=True,
+            reported_no_open_orders=True,
+            checked_exchange_state=True,
+            execution_feedback_id=complete.feedback_id,
+            clarified_feedback_ids=(unknown.feedback_id,),
+            corrected_feedback_ids=(partial.feedback_id,),
+        ),
+    )
+    async with migrated_database.session_factory() as session:
+        relation = await session.scalar(
+            select(ManualPlanResolutionClarificationRecord).where(
+                ManualPlanResolutionClarificationRecord.feedback_id == partial.feedback_id
+            )
+        )
+    assert relation is not None
+    with pytest.raises(DBAPIError):
+        async with migrated_database.session_factory() as session, session.begin():
+            await session.execute(
+                update(ManualPlanResolutionClarificationRecord)
+                .where(ManualPlanResolutionClarificationRecord.id == relation.id)
+                .values(relation_kind="clarified")
+            )
+
+
+@pytest.mark.asyncio
+async def test_default_sql_fixture_completes_adoption_at_utc_midnight(
+    migrated_database: MigratedDatabase,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+
+    import tests.persistence.manual_plan_support as support
+
+    next_day = datetime.now(UTC).date() + timedelta(days=1)
+    midnight = datetime.combine(next_day, datetime.min.time(), tzinfo=UTC).replace(hour=0, minute=2)
+    monkeypatch.setattr(support, "SQL_NOW", midnight)
+    monkeypatch.setattr(sys.modules[__name__], "NOW", midnight)
+    workspace = uuid4()
+    _, _, fixture = await _adopt_plan(migrated_database, workspace, build_fixture())
+    view = await _plans(migrated_database).read(workspace, fixture.plan.plan_id)
+    assert view is not None and view.commitment is not None
+    assert view.commitment.state is PlanCommitmentState.ACTIVE

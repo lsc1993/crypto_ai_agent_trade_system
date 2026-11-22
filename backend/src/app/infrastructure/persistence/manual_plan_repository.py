@@ -811,6 +811,7 @@ class SqlAlchemyManualPlanRepository:
                 new_profile_ref = resolution.new_profile_ref
                 clarified_feedback_ids = resolution.effective_clarified_feedback_ids()
                 corrected_feedback_ids = resolution.effective_corrected_feedback_ids()
+                risk_feedback_ids: tuple[UUID, ...] | None = None
                 if resolution.kind is CommitmentResolutionKind.CARRIED_BY_DECLARED_EXPOSURE:
                     await _validate_carryover(
                         session,
@@ -823,7 +824,7 @@ class SqlAlchemyManualPlanRepository:
                         corrected_feedback_ids=corrected_feedback_ids,
                     )
                 elif resolution.kind is CommitmentResolutionKind.CLOSED_AFTER_EXECUTION:
-                    await _validate_closed_feedback(
+                    risk_feedback_ids = await _validate_closed_feedback(
                         session,
                         workspace_id=workspace_id,
                         plan_id=plan_row.id,
@@ -905,7 +906,21 @@ class SqlAlchemyManualPlanRepository:
                     plan_id=plan_row.id,
                     resolution_id=resolution_id,
                     now=now,
+                    feedback_ids=risk_feedback_ids,
                 )
+                remaining_risk = await session.scalar(
+                    select(ManualPlanRiskFeedbackRecord)
+                    .where(
+                        ManualPlanRiskFeedbackRecord.plan_id == plan_row.id,
+                        ManualPlanRiskFeedbackRecord.resolved_at.is_(None),
+                    )
+                    .order_by(ManualPlanRiskFeedbackRecord.feedback_sequence.desc())
+                    .limit(1)
+                )
+                if remaining_risk is not None:
+                    commitment.risk_hold = True
+                    commitment.risk_hold_feedback_id = remaining_risk.feedback_id
+                    commitment.risk_hold_feedback_sequence = remaining_risk.feedback_sequence
                 pool.generation = new_generation
                 pool.updated_at = now
                 return CommitmentResolutionReceipt(
@@ -1653,13 +1668,17 @@ async def _resolve_risk_feedback(
     plan_id: UUID,
     resolution_id: UUID,
     now: datetime,
+    feedback_ids: tuple[UUID, ...] | None = None,
 ) -> None:
+    conditions = [
+        ManualPlanRiskFeedbackRecord.plan_id == plan_id,
+        ManualPlanRiskFeedbackRecord.resolved_at.is_(None),
+    ]
+    if feedback_ids is not None:
+        conditions.append(ManualPlanRiskFeedbackRecord.feedback_id.in_(feedback_ids))
     await session.execute(
         update(ManualPlanRiskFeedbackRecord)
-        .where(
-            ManualPlanRiskFeedbackRecord.plan_id == plan_id,
-            ManualPlanRiskFeedbackRecord.resolved_at.is_(None),
-        )
+        .where(*conditions)
         .values(resolved_at=now, resolution_id=resolution_id)
     )
 
@@ -1738,7 +1757,7 @@ async def _validate_closed_feedback(
     feedback_id: UUID | None,
     clarified_feedback_ids: tuple[UUID, ...] = (),
     corrected_feedback_ids: tuple[UUID, ...] = (),
-) -> None:
+) -> tuple[UUID, ...]:
     if feedback_id is None:
         raise ManualPlanConflictError(
             "已执行平仓缺少执行反馈",
@@ -1787,9 +1806,9 @@ async def _validate_closed_feedback(
             "执行反馈不是完整闭合样本",
             code="plan_closed_feedback_incomplete",
         )
-    # 平仓依据必须覆盖当前全部待协调成交。只比较反馈序号会让“较晚上报、
-    # 但退出时间更早”的完整样本结清更晚发生的部分成交；这里按成交时间
-    # 逐笔校验，无法证明覆盖的未知/无入场时间风险也保持阻断。
+    # 按成交归属核对：closed 只结算与其入场时间/价格/数量一致的 open 风险组。
+    # 同一组的多条进度反馈一起结算，不同成交组保留；另两笔成交的退出量不能
+    # 互相抵充（BB1），而两笔各自补齐时可以逐笔结算（BB3）。
     risk_rows = list(
         (
             await session.scalars(
@@ -1822,9 +1841,7 @@ async def _validate_closed_feedback(
             risk_by_feedback=risk_by_feedback,
             code="plan_closed_feedback_incomplete",
         )
-    # 同一入场事实的多次进度反馈只取最新一条，避免把累计退出重复相加；
-    # 不同入场事实按剩余数量累加，closed 必须解释全部已知数量。
-    groups: dict[tuple[object, ...], tuple[int, Decimal]] = {}
+    groups: dict[tuple[object, ...], list[ManualPlanRiskFeedbackRecord]] = {}
     for risk_row in risk_rows:
         if risk_row.feedback_id in clarified_set or risk_row.feedback_id in corrected_set:
             continue
@@ -1846,39 +1863,84 @@ async def _validate_closed_feedback(
                 "平仓依据未覆盖无入场事实的待协调风险",
                 code="plan_closed_feedback_incomplete",
             )
-        if risk_feedback.exit_at is not None:
-            if (
-                feedback.exit_at < risk_feedback.entry_at
-                or feedback.exit_at < risk_feedback.exit_at
-            ):
-                raise ManualPlanConflictError(
-                    "平仓依据未覆盖较晚发生的待协调成交",
-                    code="plan_closed_feedback_incomplete",
-                )
-        elif (
-            feedback.entry_at != risk_feedback.entry_at
-            or feedback.entry_price != risk_feedback.entry_price
-        ):
-            raise ManualPlanConflictError(
-                "仅报告入场的风险未得到同一笔完整成交解释",
-                code="plan_closed_feedback_incomplete",
-            )
-        exited = risk_feedback.exit_quantity or Decimal("0")
-        outstanding = max(risk_feedback.entry_quantity - exited, Decimal("0"))
         key = (
             risk_feedback.entry_at,
             risk_feedback.entry_price,
             risk_feedback.entry_quantity,
         )
-        previous = groups.get(key)
-        if previous is None or risk_row.feedback_sequence > previous[0]:
-            groups[key] = (risk_row.feedback_sequence, outstanding)
-    total_outstanding = sum((item[1] for item in groups.values()), Decimal("0"))
-    if feedback.exit_quantity < total_outstanding:
+        groups.setdefault(key, []).append(risk_row)
+    closed_key = (feedback.entry_at, feedback.entry_price, feedback.entry_quantity)
+    matched_group = groups.get(closed_key)
+    if matched_group is None and groups:
         raise ManualPlanConflictError(
-            "平仓依据未解释全部待协调成交数量",
+            "平仓依据不能结算其他入场事实的风险",
             code="plan_closed_feedback_incomplete",
         )
+    matched_rows = [*clarified_set, *corrected_set]
+    if matched_group is not None:
+        # 检查该组的每笔风险都已被 closed 的退出时间覆盖，并确认数量足够。
+        latest_sequence = -1
+        latest_risk: ManualPlanFeedbackRecord | None = None
+        for risk_row in matched_group:
+            risk_feedback_row = await session.get(ManualPlanFeedbackRecord, risk_row.feedback_id)
+            if risk_feedback_row is None:
+                raise ManualPlanConflictError(
+                    "风险反馈不存在",
+                    code="plan_closed_feedback_incomplete",
+                )
+            try:
+                risk_feedback = ExecutionFeedback.model_validate(risk_feedback_row.document)
+            except (ValidationError, ValueError, TypeError) as error:
+                raise ManualPlanConflictError(
+                    "风险反馈正文不合法",
+                    code="plan_closed_feedback_incomplete",
+                ) from error
+            if risk_feedback.entry_at is None or risk_feedback.entry_quantity is None:
+                raise ManualPlanConflictError(
+                    "平仓依据未覆盖无入场事实的待协调风险",
+                    code="plan_closed_feedback_incomplete",
+                )
+            if feedback.exit_at < risk_feedback.entry_at or (
+                risk_feedback.exit_at is not None and feedback.exit_at < risk_feedback.exit_at
+            ):
+                raise ManualPlanConflictError(
+                    "平仓依据未覆盖较晚发生的待协调成交",
+                    code="plan_closed_feedback_incomplete",
+                )
+            if risk_row.feedback_sequence > latest_sequence:
+                latest_sequence = risk_row.feedback_sequence
+                latest_risk = risk_feedback_row
+        if latest_risk is None:
+            raise ManualPlanConflictError(
+                "平仓依据没有可结算的风险事实",
+                code="plan_closed_feedback_incomplete",
+            )
+        try:
+            latest_feedback = ExecutionFeedback.model_validate(latest_risk.document)
+        except (ValidationError, ValueError, TypeError) as error:
+            raise ManualPlanConflictError(
+                "风险反馈正文不合法",
+                code="plan_closed_feedback_incomplete",
+            ) from error
+        # 同一成交的累计进度只取最新剩余量，并用高精度上下文避免默认
+        # Decimal 精度把 1e11 + 1e-18 这类组合误判为足够。
+        entry_quantity = latest_feedback.entry_quantity
+        if entry_quantity is None:
+            raise ManualPlanConflictError(
+                "平仓依据没有可结算的入场数量",
+                code="plan_closed_feedback_incomplete",
+            )
+        with localcontext() as context:
+            context.prec = CALCULATION_PRECISION
+            exited = latest_feedback.exit_quantity or Decimal("0")
+            outstanding = max(entry_quantity - exited, Decimal("0"))
+            if feedback.exit_quantity < outstanding:
+                raise ManualPlanConflictError(
+                    "平仓依据未解释全部待协调成交数量",
+                    code="plan_closed_feedback_incomplete",
+                )
+        matched_rows.extend(row.feedback_id for row in matched_group)
+    return tuple(dict.fromkeys(matched_rows))
 
 
 def carryover_is_covered(

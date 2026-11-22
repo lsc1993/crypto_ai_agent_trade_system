@@ -635,6 +635,7 @@ def upgrade() -> None:
         "manual_plan_adoptions",
         "manual_plan_commitment_resolutions",
         "manual_plan_feedback",
+        "manual_plan_resolution_clarifications",
     ):
         op.execute(
             f"""
@@ -778,14 +779,23 @@ def upgrade() -> None:
             ) THEN
                 IF NEW.state = OLD.state THEN
                     IF NEW.resolution_id IS DISTINCT FROM OLD.resolution_id THEN
-                        -- 允许用新的完整依据替换迟到风险处理，必须清除旧 hold 并前进处理序号。
+                        -- 同一终态可用更晚依据继续结算剩余风险；hold 形状由
+                        -- commitment 表级约束保证，处理序号必须前进。
                         IF NEW.resolved_at IS NULL OR NEW.resolution_kind IS NULL
-                           OR NEW.risk_hold IS TRUE
-                           OR NEW.risk_hold_feedback_id IS NOT NULL
                            OR new_resolution_order IS NULL
                            OR old_resolution_order IS NULL
                            OR new_resolution_order <= old_resolution_order THEN
                             RAISE EXCEPTION 'new same-state basis is invalid';
+                        END IF;
+                        IF NEW.risk_hold IS TRUE
+                           AND (NEW.risk_hold_feedback_id IS NULL
+                                OR NEW.risk_hold_feedback_sequence IS NULL) THEN
+                            RAISE EXCEPTION 'same-state basis hold shape is invalid';
+                        END IF;
+                        IF NEW.risk_hold IS NOT TRUE
+                           AND (NEW.risk_hold_feedback_id IS NOT NULL
+                                OR NEW.risk_hold_feedback_sequence IS NOT NULL) THEN
+                            RAISE EXCEPTION 'same-state basis hold shape is invalid';
                         END IF;
                         RETURN NEW;
                     END IF;

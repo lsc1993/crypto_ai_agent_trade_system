@@ -54,8 +54,12 @@ SQL_NOW = datetime.now(UTC).replace(microsecond=0) + timedelta(hours=2)
 
 def build_sql_request(**kwargs: Any) -> PlanningRequest:
     kwargs.setdefault("evaluated_at", SQL_NOW)
-    kwargs.setdefault("declared_at", SQL_NOW - timedelta(minutes=5))
+    kwargs.setdefault("declared_at", SQL_NOW)
     declared_at = kwargs["declared_at"]
+    kwargs.setdefault("rules_observed_at", SQL_NOW)
+    quote_overrides = dict(kwargs.get("quote_overrides") or {})
+    quote_overrides.setdefault("observed_at", SQL_NOW)
+    kwargs["quote_overrides"] = quote_overrides
     profile_overrides = dict(kwargs.get("profile_overrides") or {})
     # 风险日期必须跟随资料声明日，UTC 零点后的声明不能使用次日日期。
     profile_overrides.setdefault("daily_risk_as_of", declared_at.date())
