@@ -568,6 +568,9 @@ def upgrade() -> None:
             IF TG_OP = 'DELETE' THEN
                 RAISE EXCEPTION 'manual plan risk feedback is immutable';
             END IF;
+            PERFORM pg_advisory_xact_lock(
+                hashtextextended(NEW.plan_id::text, 0)
+            );
             IF TG_OP = 'INSERT' THEN
                 IF NEW.resolution_id IS NOT NULL THEN
                     EXECUTE format(
@@ -651,22 +654,22 @@ def upgrade() -> None:
 
                            OR execution_feedback_sequence < NEW.feedback_sequence
 
-                           OR (risk_document->>'trade_ref')
-
-                              IS DISTINCT FROM (execution_document->>'trade_ref')
-
-                           OR (risk_document->>'entry_at')
-
-                              IS DISTINCT FROM (execution_document->>'entry_at')
-
-                           OR (risk_document->>'entry_price')
-
-                              IS DISTINCT FROM (execution_document->>'entry_price')
-
-                           OR (risk_document->>'entry_quantity')
-
-                              IS DISTINCT FROM (execution_document->>'entry_quantity')
-
+                           OR (
+    (execution_document->>'trade_ref') IS NOT NULL
+    AND (risk_document->>'trade_ref')
+        IS DISTINCT FROM (execution_document->>'trade_ref')
+)
+OR (
+    (execution_document->>'trade_ref') IS NULL
+    AND (
+        (risk_document->>'entry_at')
+            IS DISTINCT FROM (execution_document->>'entry_at')
+        OR (risk_document->>'entry_price')
+            IS DISTINCT FROM (execution_document->>'entry_price')
+        OR (risk_document->>'entry_quantity')
+            IS DISTINCT FROM (execution_document->>'entry_quantity')
+    )
+)
                         THEN
 
                             RAISE EXCEPTION
@@ -775,22 +778,22 @@ def upgrade() -> None:
 
                        OR execution_feedback_sequence < NEW.feedback_sequence
 
-                       OR (risk_document->>'trade_ref')
-
-                          IS DISTINCT FROM (execution_document->>'trade_ref')
-
-                       OR (risk_document->>'entry_at')
-
-                          IS DISTINCT FROM (execution_document->>'entry_at')
-
-                       OR (risk_document->>'entry_price')
-
-                          IS DISTINCT FROM (execution_document->>'entry_price')
-
-                       OR (risk_document->>'entry_quantity')
-
-                          IS DISTINCT FROM (execution_document->>'entry_quantity')
-
+                       OR (
+    (execution_document->>'trade_ref') IS NOT NULL
+    AND (risk_document->>'trade_ref')
+        IS DISTINCT FROM (execution_document->>'trade_ref')
+)
+OR (
+    (execution_document->>'trade_ref') IS NULL
+    AND (
+        (risk_document->>'entry_at')
+            IS DISTINCT FROM (execution_document->>'entry_at')
+        OR (risk_document->>'entry_price')
+            IS DISTINCT FROM (execution_document->>'entry_price')
+        OR (risk_document->>'entry_quantity')
+            IS DISTINCT FROM (execution_document->>'entry_quantity')
+    )
+)
                     THEN
 
                         RAISE EXCEPTION
@@ -824,8 +827,17 @@ def upgrade() -> None:
         DECLARE
             commitment_state varchar(32);
             commitment_hold boolean;
+            current_resolved_at timestamp with time zone;
         BEGIN
-            IF NEW.resolved_at IS NULL THEN
+            PERFORM pg_advisory_xact_lock(
+                hashtextextended(NEW.plan_id::text, 0)
+            );
+            EXECUTE format(
+                'SELECT resolved_at FROM %I.manual_plan_risk_feedback '
+                'WHERE id = $1',
+                TG_TABLE_SCHEMA
+            ) INTO current_resolved_at USING NEW.id;
+            IF current_resolved_at IS NULL THEN
                 EXECUTE format(
                     'SELECT state, risk_hold FROM %I.manual_plan_commitments '
                     'WHERE plan_id = $1',
@@ -1055,6 +1067,9 @@ def upgrade() -> None:
             IF TG_OP = 'DELETE' THEN
                 RAISE EXCEPTION 'manual plan commitment is immutable';
             END IF;
+            PERFORM pg_advisory_xact_lock(
+                hashtextextended(NEW.plan_id::text, 0)
+            );
             IF (to_jsonb(OLD) - 'state' - 'updated_at' - 'resolved_at' - 'resolution_id'
                               - 'resolution_kind' - 'risk_hold' - 'risk_hold_feedback_id'
                               - 'risk_hold_feedback_sequence' - 'last_resolution_sequence')

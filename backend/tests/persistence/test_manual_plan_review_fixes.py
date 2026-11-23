@@ -4493,3 +4493,49 @@ async def test_closed_can_clarify_later_unknown_feedback(
         ),
     )
     assert receipt.remaining_risk is False
+
+
+@pytest.mark.asyncio
+async def test_same_trade_ref_can_fill_missing_entry_price(
+    migrated_database: MigratedDatabase,
+) -> None:
+    workspace = uuid4()
+    repository = _plans(migrated_database)
+    _, plan_ref, _ = await _adopt_plan(migrated_database, workspace, build_fixture())
+    await repository.record_feedback(
+        workspace,
+        _feedback(
+            plan_ref,
+            expected_generation=1,
+            entry_price=None,
+            exit_quantity=Decimal("0.2"),
+            entry_at=NOW,
+            exit_at=NOW + timedelta(seconds=10),
+            trade_ref="trade-a",
+        ),
+    )
+    complete = await repository.record_feedback(
+        workspace,
+        _feedback(
+            plan_ref,
+            expected_generation=2,
+            entry_at=NOW,
+            exit_at=NOW + timedelta(seconds=20),
+            trade_ref="trade-a",
+        ),
+    )
+    receipt = await repository.resolve_commitment(
+        workspace,
+        CommitmentResolution(
+            request_id=uuid4(),
+            plan_ref=plan_ref,
+            expected_pool_generation=3,
+            kind=CommitmentResolutionKind.CLOSED_AFTER_EXECUTION,
+            user_statement="同引用补齐入场价并平仓",
+            reported_fully_closed=True,
+            reported_no_open_orders=True,
+            checked_exchange_state=True,
+            execution_feedback_id=complete.feedback_id,
+        ),
+    )
+    assert receipt.remaining_risk is False
