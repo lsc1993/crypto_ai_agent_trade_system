@@ -1,10 +1,10 @@
-# T13 第十六次复审请求：GG1–GG4 修复
+# T13 第十七次复审请求：HH1–HH3 修复
 
 - 审查单元：T13（D4-P）
 - 前序结论：连续 `changes_requested`
 - 第九次受审实现：`1fa32854cd364e5f50d7d5767c13de1925c9d705`
 - 第九次复审材料：`1d1f8885ae2979214e17e19321de19434fed1546`
-- 本轮修复实现 tip：`0af7e0b7cc7a5c53f27642a23cb66ec8c2519c3b`（`fix: enforce T13 audit and open-risk consistency`）
+- 本轮修复实现 tip：`76a55325a3d8e63625e3abafa3a4f03b18dfbaf6`（`fix: align T13 fill identity and risk locking`）
 - 开发自测：`verified`；正式审查：`awaiting_review`
 - 日期：2026-11-19
 - 执行模型：环境提供 `PI_PROVIDER=deepseek`、`PI_MODEL=deepseek-flash`、`PI_REASONING_LEVEL=max`；模型自评不构成验收。
@@ -19,9 +19,9 @@
 | base | `e23528bd99bc99411968af616eef686b56b117fa` |
 | 第九次复审 tip | `1fa32854cd364e5f50d7d5767c13de1925c9d705` |
 | 第九次复审材料 | `1d1f8885ae2979214e17e19321de19434fed1546` |
-| 本轮修复 tip | `0af7e0b7cc7a5c53f27642a23cb66ec8c2519c3b` |
-| 本轮修复代码范围 | `1fa3285..0af7e0b`：9 个后端实现/测试文件，+2323/-79 |
-| 累计代码范围 | `e23528b..0af7e0b`：20 个后端源码/测试/迁移文件，+12956/-45 |
+| 本轮修复 tip | `76a55325a3d8e63625e3abafa3a4f03b18dfbaf6` |
+| 本轮修复代码范围 | `1fa3285..76a5532`：9 个后端实现/测试文件，+2384/-79 |
+| 累计代码范围 | `e23528b..76a5532`：20 个后端源码/测试/迁移文件，+13017/-45 |
 | 迁移 head | `0028_manual_plans` |
 | 主工作区 | `D:/project_git/crypto_ai_agent_trade_system`（`main`，干净；未合并/推送/部署） |
 
@@ -81,7 +81,15 @@
 | GG3/P2 已知成交冒作澄清 | 风险触发器先验证 clarified 必须是未知反馈、corrected 必须是已执行反馈，再给予序号/身份豁免；延迟约束要求声明的澄清/更正必须存在对应审计关联。 |
 | GG4/P2 同引用晚到未知澄清 | 同组成交的后续反馈扫描跳过本次显式声明的 clarified/corrected ID，带引用的晚到未知可正常协调；未声明后续普通风险仍使旧依据失效。回归：`test_closed_can_clarify_later_unknown_feedback`。 |
 
-## 8. 关键实现
+## 8. HH1–HH3 修复
+
+| 发现 | 修复与回归 |
+| --- | --- |
+| HH1 同引用补齐入场事实 | 数据库 closed 身份检查在存在 trade_ref 时只比较稳定引用，不再要求历史入场字段相等；无引用仍比较入场事实。回归：`test_same_trade_ref_can_fill_missing_entry_price`。 |
+| HH2 并发 open/hold 漏拦 | 风险行触发器与占用触发器按 plan_id 获取事务级 advisory lock，固定并发写入顺序；延迟检查读取当前行版本。 |
+| HH3 同事务误拒 | open-risk 延迟触发器在提交时重新查询风险行的当前 `resolved_at`，不再使用 INSERT 事件的旧值；同事务先插入后结算不再误拒。 |
+
+## 9. 关键实现
 
 - closed 风险覆盖现在同时检查时间与数量：同一入场事实取最新进度，不同入场事实累加剩余量；`feedback.exit_quantity` 必须解释全部 active 风险。
 - 仅入场反馈若已确认执行，可由同一入场价/时间的完整成交补齐；没有入场时间的未知仍必须走 `clarified_feedback_id`/`clarified_feedback_ids`。
@@ -89,24 +97,24 @@
 - `clarified_feedback_ids` 经契约去重后逐条校验，resolution 记录保留首条兼容字段，join 表保存全部澄清关系；原始未知反馈与风险行不被删除。
 - SQL 资料风险日期改用声明日；`SQL_NOW` 的 UTC 零点边界不再产生“声明日早于风险日期”的无效请求。
 
-## 9. 验证证据
+## 10. 验证证据
 
 执行目录除特别说明外为 `D:/project_git/t13/backend`；`TEST_DATABASE_URL` 只在测试进程注入。
 
 | 检查 | 完整命令 | 退出码 | 实际结果 |
 | --- | --- | --- | --- |
-| T13 聚焦（单元 + SQL） | `TEST_DATABASE_URL` 注入；`uv run --locked --no-sync pytest tests/trade_planning/test_readiness.py tests/trade_planning/test_feedback.py tests/trade_planning/test_planning_service.py tests/persistence/test_manual_plan_commitments.py tests/persistence/test_manual_plan_revalidation.py tests/persistence/test_manual_plan_review_fixes.py -q --basetemp=../.tmp/pytest/t13-gg-focused` | 0 | 129 passed / 0 failed / 0 skipped |
-| 阶段回归 | `TEST_DATABASE_URL` 注入；`uv run --locked --no-sync pytest tests/trade_planning tests/research/strategies tests/persistence/test_strategy_catalog.py tests/persistence/test_planning_inputs.py tests/persistence/test_agent_segments.py tests/persistence/test_agent_interactions.py tests/persistence/test_agent_segment_recovery.py tests/persistence/test_manual_plan_commitments.py tests/persistence/test_manual_plan_revalidation.py tests/persistence/test_manual_plan_review_fixes.py tests/persistence/test_migrations.py tests/security -q --basetemp=../.tmp/pytest/t13-gg-stage` | 0 | 380 passed / 0 failed / 0 skipped |
-| 后端 full | 根目录 `D:/project_git/t13`：`TEST_DATABASE_URL` 注入；`uv run --project backend --locked --no-sync python scripts/verify.py full --component backend --timeout 3000 --report .tmp/quality/t13-gg-full-backend.json` | 0 | `verification=passed`；1642 collected / 1642 passed / 0 failed / 0 skipped / 0 collection errors |
+| T13 聚焦（单元 + SQL） | `TEST_DATABASE_URL` 注入；`uv run --locked --no-sync pytest tests/trade_planning/test_readiness.py tests/trade_planning/test_feedback.py tests/trade_planning/test_planning_service.py tests/persistence/test_manual_plan_commitments.py tests/persistence/test_manual_plan_revalidation.py tests/persistence/test_manual_plan_review_fixes.py -q --basetemp=../.tmp/pytest/t13-hh-focused` | 0 | 130 passed / 0 failed / 0 skipped |
+| 阶段回归 | `TEST_DATABASE_URL` 注入；`uv run --locked --no-sync pytest tests/trade_planning tests/research/strategies tests/persistence/test_strategy_catalog.py tests/persistence/test_planning_inputs.py tests/persistence/test_agent_segments.py tests/persistence/test_agent_interactions.py tests/persistence/test_agent_segment_recovery.py tests/persistence/test_manual_plan_commitments.py tests/persistence/test_manual_plan_revalidation.py tests/persistence/test_manual_plan_review_fixes.py tests/persistence/test_migrations.py tests/security -q --basetemp=../.tmp/pytest/t13-hh-stage` | 0 | 381 passed / 0 failed / 0 skipped |
+| 后端 full | 根目录 `D:/project_git/t13`：`TEST_DATABASE_URL` 注入；`uv run --project backend --locked --no-sync python scripts/verify.py full --component backend --timeout 3000 --report .tmp/quality/t13-hh-full-backend.json` | 0 | `verification=passed`；1643 collected / 1643 passed / 0 failed / 0 skipped / 0 collection errors |
 | Ruff / 格式 / Pyright | `ruff check .`；`ruff format --check .`；`pyright` | 0 | 全通过；Pyright 0 errors |
 | 架构 / 迁移 | `python -m scripts.check_architecture`；`alembic heads` | 0 | architecture `status=passed`、`files_scanned=98`、`findings=[]`；head `0028_manual_plans` |
-| quick 后端 | 根目录 `D:/project_git/t13`：`TEST_DATABASE_URL` 注入；`uv run --project backend --locked --no-sync python scripts/verify.py quick --component backend --report .tmp/quality/t13-gg-quick-final.json` | 0 | 1308 passed / 0 failed / 0 skipped |
+| quick 后端 | 根目录 `D:/project_git/t13`：`TEST_DATABASE_URL` 注入；`uv run --project backend --locked --no-sync python scripts/verify.py quick --component backend --report .tmp/quality/t13-hh-quick-final.json` | 0 | 1308 passed / 0 failed / 0 skipped |
 
-证据：`.tmp/quality/t13-gg-full-backend.json`、`.tmp/pytest/t13-gg-focused`、`.tmp/pytest/t13-gg-stage`。
+证据：`.tmp/quality/t13-hh-full-backend.json`、`.tmp/pytest/t13-hh-focused`、`.tmp/pytest/t13-hh-stage`。
 
 测试库为临时 PostgreSQL 17 容器，本机回环、固定测试库/受限角色，通过 `scripts.check_test_database` 只读身份预检；未指向业务库，验证后回收。
 
-## 10. 未验证与重点复审
+## 11. 未验证与重点复审
 
 - 未执行前端、HTTP/SSE、浏览器 e2e、生产 lifespan/worker/MCP 装配；未调用真实模型/MCP/私有账户/交易执行；无真实收益证据。
 - 请重点复核 AA1 数量分组、AA2 仅入场补齐、AA3 相同时间戳的代次校验、AA4 多条澄清 join 审计、AA5 UTC 零点日期。
