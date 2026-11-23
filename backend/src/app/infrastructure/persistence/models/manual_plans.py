@@ -488,6 +488,9 @@ class ManualPlanCommitmentResolutionRecord(Base):
     declared_corrected_feedback_ids: Mapped[list[UUID]] = mapped_column(
         ARRAY(PostgreSQLUUID(as_uuid=True)), nullable=False, server_default=text("'{}'::uuid[]")
     )
+    declared_settled_feedback_ids: Mapped[list[UUID]] = mapped_column(
+        ARRAY(PostgreSQLUUID(as_uuid=True)), nullable=False, server_default=text("'{}'::uuid[]")
+    )
     remaining_risk: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default=text("false")
     )

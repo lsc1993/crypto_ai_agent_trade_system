@@ -297,6 +297,12 @@ def upgrade() -> None:
             server_default=sa.text("'{}'::uuid[]"),
         ),
         sa.Column(
+            "declared_settled_feedback_ids",
+            postgresql.ARRAY(postgresql.UUID(as_uuid=True)),
+            nullable=False,
+            server_default=sa.text("'{}'::uuid[]"),
+        ),
+        sa.Column(
             "remaining_risk",
             sa.Boolean(),
             nullable=False,
@@ -550,6 +556,10 @@ def upgrade() -> None:
             resolution_created_at timestamp with time zone;
             resolution_generation integer;
             feedback_generation integer;
+            resolution_kind varchar(32);
+            execution_feedback_id uuid;
+            settled_feedback_ids uuid[];
+            execution_feedback_sequence integer;
         BEGIN
             IF TG_OP = 'DELETE' THEN
                 RAISE EXCEPTION 'manual plan risk feedback is immutable';
@@ -557,19 +567,38 @@ def upgrade() -> None:
             IF TG_OP = 'INSERT' THEN
                 IF NEW.resolution_id IS NOT NULL THEN
                     EXECUTE format(
-                        'SELECT r.created_at, r.pool_generation, f.pool_generation '
+                        'SELECT r.created_at, r.pool_generation, f.pool_generation, '
+                        'r.kind, r.execution_feedback_id, '
+                        'r.declared_settled_feedback_ids '
                         'FROM %I.manual_plan_commitment_resolutions r '
                         'JOIN %I.manual_plan_feedback f ON f.id = $2 '
                         'WHERE r.id = $1',
                         TG_TABLE_SCHEMA, TG_TABLE_SCHEMA
                     ) INTO resolution_created_at, resolution_generation,
-                           feedback_generation
+                           feedback_generation, resolution_kind,
+                           execution_feedback_id, settled_feedback_ids
                       USING NEW.resolution_id, NEW.feedback_id;
                     IF resolution_created_at IS NULL
                        OR resolution_created_at < NEW.created_at
-                       OR resolution_generation <= feedback_generation THEN
+                       OR resolution_generation <= feedback_generation
+                       OR NOT COALESCE(
+                           NEW.feedback_id = ANY(settled_feedback_ids), false
+                       ) THEN
                         RAISE EXCEPTION
                             'risk feedback cannot bind an older resolution';
+                    END IF;
+                    IF resolution_kind = 'closed_after_execution' THEN
+                        EXECUTE format(
+                            'SELECT sequence FROM %I.manual_plan_feedback '
+                            'WHERE id = $1',
+                            TG_TABLE_SCHEMA
+                        ) INTO execution_feedback_sequence
+                          USING execution_feedback_id;
+                        IF execution_feedback_sequence IS NULL
+                           OR execution_feedback_sequence < NEW.feedback_sequence THEN
+                            RAISE EXCEPTION
+                                'closed basis is older than risk feedback';
+                        END IF;
                     END IF;
                 END IF;
                 RETURN NEW;
@@ -590,19 +619,38 @@ def upgrade() -> None:
             -- 挂到早于它的旧未执行/承接记录。
             IF NEW.resolution_id IS NOT NULL THEN
                 EXECUTE format(
-                    'SELECT r.created_at, r.pool_generation, f.pool_generation '
+                    'SELECT r.created_at, r.pool_generation, f.pool_generation, '
+                    'r.kind, r.execution_feedback_id, '
+                    'r.declared_settled_feedback_ids '
                     'FROM %I.manual_plan_commitment_resolutions r '
                     'JOIN %I.manual_plan_feedback f ON f.id = $2 '
                     'WHERE r.id = $1',
                     TG_TABLE_SCHEMA, TG_TABLE_SCHEMA
                 ) INTO resolution_created_at, resolution_generation,
-                       feedback_generation
+                       feedback_generation, resolution_kind,
+                       execution_feedback_id, settled_feedback_ids
                   USING NEW.resolution_id, NEW.feedback_id;
                 IF resolution_created_at IS NULL
                    OR resolution_created_at < NEW.created_at
-                   OR resolution_generation <= feedback_generation THEN
+                   OR resolution_generation <= feedback_generation
+                   OR NOT COALESCE(
+                       NEW.feedback_id = ANY(settled_feedback_ids), false
+                   ) THEN
                     RAISE EXCEPTION
                         'risk feedback cannot bind an older resolution';
+                END IF;
+                IF resolution_kind = 'closed_after_execution' THEN
+                    EXECUTE format(
+                        'SELECT sequence FROM %I.manual_plan_feedback '
+                        'WHERE id = $1',
+                        TG_TABLE_SCHEMA
+                    ) INTO execution_feedback_sequence
+                      USING execution_feedback_id;
+                    IF execution_feedback_sequence IS NULL
+                       OR execution_feedback_sequence < NEW.feedback_sequence THEN
+                        RAISE EXCEPTION
+                            'closed basis is older than risk feedback';
+                    END IF;
                 END IF;
             END IF;
             RETURN NEW;
