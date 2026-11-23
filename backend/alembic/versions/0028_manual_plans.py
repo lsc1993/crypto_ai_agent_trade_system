@@ -559,7 +559,11 @@ def upgrade() -> None:
             resolution_kind varchar(32);
             execution_feedback_id uuid;
             settled_feedback_ids uuid[];
+            clarified_feedback_ids uuid[];
+            corrected_feedback_ids uuid[];
             execution_feedback_sequence integer;
+            execution_document jsonb;
+            risk_document jsonb;
         BEGIN
             IF TG_OP = 'DELETE' THEN
                 RAISE EXCEPTION 'manual plan risk feedback is immutable';
@@ -568,16 +572,38 @@ def upgrade() -> None:
                 IF NEW.resolution_id IS NOT NULL THEN
                     EXECUTE format(
                         'SELECT r.created_at, r.pool_generation, f.pool_generation, '
+
                         'r.kind, r.execution_feedback_id, '
-                        'r.declared_settled_feedback_ids '
+
+                        'r.declared_settled_feedback_ids, '
+
+                        'r.declared_clarified_feedback_ids, '
+
+                        'r.declared_corrected_feedback_ids, ef.document, f.document '
+
                         'FROM %I.manual_plan_commitment_resolutions r '
+
+                        'LEFT JOIN %I.manual_plan_feedback ef '
+
+                        'ON ef.id = r.execution_feedback_id '
+
                         'JOIN %I.manual_plan_feedback f ON f.id = $2 '
+
                         'WHERE r.id = $1',
-                        TG_TABLE_SCHEMA, TG_TABLE_SCHEMA
-                    ) INTO resolution_created_at, resolution_generation,
-                           feedback_generation, resolution_kind,
-                           execution_feedback_id, settled_feedback_ids
-                      USING NEW.resolution_id, NEW.feedback_id;
+
+                        TG_TABLE_SCHEMA, TG_TABLE_SCHEMA, TG_TABLE_SCHEMA
+
+                        ) INTO resolution_created_at, resolution_generation,
+
+                               feedback_generation, resolution_kind,
+
+                               execution_feedback_id, settled_feedback_ids,
+
+                               clarified_feedback_ids, corrected_feedback_ids,
+
+                               execution_document, risk_document
+
+                          USING NEW.resolution_id, NEW.feedback_id;
                     IF resolution_created_at IS NULL
                        OR resolution_created_at < NEW.created_at
                        OR resolution_generation <= feedback_generation
@@ -587,18 +613,58 @@ def upgrade() -> None:
                         RAISE EXCEPTION
                             'risk feedback cannot bind an older resolution';
                     END IF;
-                    IF resolution_kind = 'closed_after_execution' THEN
+                    IF resolution_kind = 'closed_after_execution'
+
+                       AND NOT COALESCE(
+
+                           NEW.feedback_id = ANY(clarified_feedback_ids)
+
+                           OR NEW.feedback_id = ANY(corrected_feedback_ids),
+
+                           false
+
+                       ) THEN
+
                         EXECUTE format(
+
                             'SELECT sequence FROM %I.manual_plan_feedback '
+
                             'WHERE id = $1',
+
                             TG_TABLE_SCHEMA
+
                         ) INTO execution_feedback_sequence
+
                           USING execution_feedback_id;
+
                         IF execution_feedback_sequence IS NULL
-                           OR execution_feedback_sequence < NEW.feedback_sequence THEN
+
+                           OR execution_feedback_sequence < NEW.feedback_sequence
+
+                           OR (risk_document->>'tradeRef')
+
+                              IS DISTINCT FROM (execution_document->>'tradeRef')
+
+                           OR (risk_document->>'entryAt')
+
+                              IS DISTINCT FROM (execution_document->>'entryAt')
+
+                           OR (risk_document->>'entryPrice')
+
+                              IS DISTINCT FROM (execution_document->>'entryPrice')
+
+                           OR (risk_document->>'entryQuantity')
+
+                              IS DISTINCT FROM (execution_document->>'entryQuantity')
+
+                        THEN
+
                             RAISE EXCEPTION
-                                'closed basis is older than risk feedback';
+
+                                'closed basis does not cover risk fill';
+
                         END IF;
+
                     END IF;
                 END IF;
                 RETURN NEW;
@@ -620,16 +686,38 @@ def upgrade() -> None:
             IF NEW.resolution_id IS NOT NULL THEN
                 EXECUTE format(
                     'SELECT r.created_at, r.pool_generation, f.pool_generation, '
+
                     'r.kind, r.execution_feedback_id, '
-                    'r.declared_settled_feedback_ids '
+
+                    'r.declared_settled_feedback_ids, '
+
+                    'r.declared_clarified_feedback_ids, '
+
+                    'r.declared_corrected_feedback_ids, ef.document, f.document '
+
                     'FROM %I.manual_plan_commitment_resolutions r '
+
+                    'LEFT JOIN %I.manual_plan_feedback ef '
+
+                    'ON ef.id = r.execution_feedback_id '
+
                     'JOIN %I.manual_plan_feedback f ON f.id = $2 '
+
                     'WHERE r.id = $1',
-                    TG_TABLE_SCHEMA, TG_TABLE_SCHEMA
-                ) INTO resolution_created_at, resolution_generation,
-                       feedback_generation, resolution_kind,
-                       execution_feedback_id, settled_feedback_ids
-                  USING NEW.resolution_id, NEW.feedback_id;
+
+                    TG_TABLE_SCHEMA, TG_TABLE_SCHEMA, TG_TABLE_SCHEMA
+
+                    ) INTO resolution_created_at, resolution_generation,
+
+                           feedback_generation, resolution_kind,
+
+                           execution_feedback_id, settled_feedback_ids,
+
+                           clarified_feedback_ids, corrected_feedback_ids,
+
+                           execution_document, risk_document
+
+                      USING NEW.resolution_id, NEW.feedback_id;
                 IF resolution_created_at IS NULL
                    OR resolution_created_at < NEW.created_at
                    OR resolution_generation <= feedback_generation
@@ -639,18 +727,58 @@ def upgrade() -> None:
                     RAISE EXCEPTION
                         'risk feedback cannot bind an older resolution';
                 END IF;
-                IF resolution_kind = 'closed_after_execution' THEN
+                IF resolution_kind = 'closed_after_execution'
+
+                   AND NOT COALESCE(
+
+                       NEW.feedback_id = ANY(clarified_feedback_ids)
+
+                       OR NEW.feedback_id = ANY(corrected_feedback_ids),
+
+                       false
+
+                   ) THEN
+
                     EXECUTE format(
+
                         'SELECT sequence FROM %I.manual_plan_feedback '
+
                         'WHERE id = $1',
+
                         TG_TABLE_SCHEMA
+
                     ) INTO execution_feedback_sequence
+
                       USING execution_feedback_id;
+
                     IF execution_feedback_sequence IS NULL
-                       OR execution_feedback_sequence < NEW.feedback_sequence THEN
+
+                       OR execution_feedback_sequence < NEW.feedback_sequence
+
+                       OR (risk_document->>'tradeRef')
+
+                          IS DISTINCT FROM (execution_document->>'tradeRef')
+
+                       OR (risk_document->>'entryAt')
+
+                          IS DISTINCT FROM (execution_document->>'entryAt')
+
+                       OR (risk_document->>'entryPrice')
+
+                          IS DISTINCT FROM (execution_document->>'entryPrice')
+
+                       OR (risk_document->>'entryQuantity')
+
+                          IS DISTINCT FROM (execution_document->>'entryQuantity')
+
+                    THEN
+
                         RAISE EXCEPTION
-                            'closed basis is older than risk feedback';
+
+                            'closed basis does not cover risk fill';
+
                     END IF;
+
                 END IF;
             END IF;
             RETURN NEW;
@@ -711,11 +839,15 @@ def upgrade() -> None:
                 RAISE EXCEPTION 'clarification relation cannot predate feedback';
             END IF;
             IF NEW.relation_kind = 'clarified'
-               AND NOT (NEW.feedback_id = ANY(resolution_clarified_ids)) THEN
+               AND NOT COALESCE(
+                   NEW.feedback_id = ANY(resolution_clarified_ids), false
+               ) THEN
                 RAISE EXCEPTION 'clarified relation was not declared by request';
             END IF;
             IF NEW.relation_kind = 'corrected'
-               AND NOT (NEW.feedback_id = ANY(resolution_corrected_ids)) THEN
+               AND NOT COALESCE(
+                   NEW.feedback_id = ANY(resolution_corrected_ids), false
+               ) THEN
                 RAISE EXCEPTION 'corrected relation was not declared by request';
             END IF;
             IF NEW.relation_kind = 'clarified' AND feedback_executed IS NOT NULL THEN
@@ -821,6 +953,19 @@ def upgrade() -> None:
                               - 'resolution_kind' - 'risk_hold' - 'risk_hold_feedback_id'
                               - 'risk_hold_feedback_sequence' - 'last_resolution_sequence') THEN
                 RAISE EXCEPTION 'manual plan commitment identity is immutable';
+            END IF;
+            IF NEW.state IN (
+                'released_unexecuted', 'resolved_to_declaration',
+                'resolved_after_execution'
+            ) AND NEW.risk_hold IS NOT TRUE THEN
+                EXECUTE format(
+                    'SELECT count(*) FROM %I.manual_plan_risk_feedback '
+                    'WHERE plan_id = $1 AND resolved_at IS NULL',
+                    TG_TABLE_SCHEMA
+                ) INTO open_risk_count USING NEW.plan_id;
+                IF open_risk_count > 0 THEN
+                    RAISE EXCEPTION 'terminal commitment has open risk';
+                END IF;
             END IF;
             IF OLD.resolution_id IS NOT NULL
                AND OLD.resolution_kind = 'closed_after_execution' THEN

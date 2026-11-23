@@ -890,19 +890,8 @@ class SqlAlchemyManualPlanRepository:
                     )
                 )
                 await session.flush()
-                if resolution.kind is CommitmentResolutionKind.UNEXECUTED_NO_ORDERS:
-                    commitment.state = PlanCommitmentState.RELEASED_UNEXECUTED.value
-                elif resolution.kind is CommitmentResolutionKind.CARRIED_BY_DECLARED_EXPOSURE:
-                    commitment.state = PlanCommitmentState.RESOLVED_TO_DECLARATION.value
-                else:
-                    commitment.state = PlanCommitmentState.RESOLVED_AFTER_EXECUTION.value
-                commitment.resolved_at = now
-                commitment.updated_at = now
-                commitment.resolution_id = resolution_id
-                commitment.resolution_kind = resolution.kind.value
-                commitment.risk_hold = False
-                commitment.risk_hold_feedback_id = None
-                commitment.risk_hold_feedback_sequence = None
+                # 先结算风险行，再更新占用：数据库触发器需要在占用转终态
+                # 时看到真实的剩余风险，防止 hold=false 与 open 行矛盾。
                 await _resolve_risk_feedback(
                     session,
                     plan_id=plan_row.id,
@@ -919,10 +908,24 @@ class SqlAlchemyManualPlanRepository:
                     .order_by(ManualPlanRiskFeedbackRecord.feedback_sequence.desc())
                     .limit(1)
                 )
+                if resolution.kind is CommitmentResolutionKind.UNEXECUTED_NO_ORDERS:
+                    commitment.state = PlanCommitmentState.RELEASED_UNEXECUTED.value
+                elif resolution.kind is CommitmentResolutionKind.CARRIED_BY_DECLARED_EXPOSURE:
+                    commitment.state = PlanCommitmentState.RESOLVED_TO_DECLARATION.value
+                else:
+                    commitment.state = PlanCommitmentState.RESOLVED_AFTER_EXECUTION.value
+                commitment.resolved_at = now
+                commitment.updated_at = now
+                commitment.resolution_id = resolution_id
+                commitment.resolution_kind = resolution.kind.value
                 if remaining_risk is not None:
                     commitment.risk_hold = True
                     commitment.risk_hold_feedback_id = remaining_risk.feedback_id
                     commitment.risk_hold_feedback_sequence = remaining_risk.feedback_sequence
+                else:
+                    commitment.risk_hold = False
+                    commitment.risk_hold_feedback_id = None
+                    commitment.risk_hold_feedback_sequence = None
                 # 先落实际结算，再写澄清/更正关联；数据库触发器会核对风险行
                 # 确实由本次 resolution 结算，防止给历史处理追加不实关联。
                 for relation_kind, feedback_ids in (
@@ -1845,6 +1848,22 @@ async def _validate_closed_feedback(
             )
         ).all()
     )
+    historical_bases: dict[tuple[object, ...], set[tuple[object, ...]]] = {}
+    for historical_row in feedback_rows:
+        try:
+            historical_feedback = ExecutionFeedback.model_validate(historical_row.document)
+        except (ValidationError, ValueError, TypeError):
+            continue
+        if historical_feedback.entry_at is None or historical_feedback.entry_quantity is None:
+            continue
+        historical_base = (
+            historical_feedback.entry_at,
+            historical_feedback.entry_price,
+            historical_feedback.entry_quantity,
+        )
+        historical_bases.setdefault(historical_base, set()).add(
+            _feedback_identity(historical_feedback)
+        )
     closed_identity = _feedback_identity(feedback)
     for other_row in feedback_rows:
         if other_row.sequence <= row.sequence:
@@ -1939,7 +1958,7 @@ async def _validate_closed_feedback(
             feedback.entry_price,
             feedback.entry_quantity,
         )
-        base_candidates = base_identities.get(closed_base, set())
+        base_candidates = historical_bases.get(closed_base, set())
         if len(base_candidates) != 1 or closed_identity not in base_candidates:
             raise ManualPlanConflictError(
                 "无成交引用的同参数风险归属不唯一，不能自动结算",
