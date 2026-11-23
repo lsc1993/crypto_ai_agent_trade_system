@@ -1,10 +1,10 @@
-# T13 第十一次复审请求：AA1–AA5 与 BB1–BB5 修复
+# T13 第十二次复审请求：CC1–CC4 修复
 
 - 审查单元：T13（D4-P）
 - 前序结论：连续 `changes_requested`
 - 第九次受审实现：`1fa32854cd364e5f50d7d5767c13de1925c9d705`
 - 第九次复审材料：`1d1f8885ae2979214e17e19321de19434fed1546`
-- 本轮修复实现 tip：`56347c1426939d828865c2098ec5fccff4ea46ae`（`fix: attribute T13 closed risk to matching fills`）
+- 本轮修复实现 tip：`8b1195e5089bffb771873e5a51d447776013f879`（`fix: distinguish T13 fills and expose residual risk`）
 - 开发自测：`verified`；正式审查：`awaiting_review`
 - 日期：2026-11-19
 - 执行模型：环境提供 `PI_PROVIDER=deepseek`、`PI_MODEL=deepseek-flash`、`PI_REASONING_LEVEL=max`；模型自评不构成验收。
@@ -19,9 +19,9 @@
 | base | `e23528bd99bc99411968af616eef686b56b117fa` |
 | 第九次复审 tip | `1fa32854cd364e5f50d7d5767c13de1925c9d705` |
 | 第九次复审材料 | `1d1f8885ae2979214e17e19321de19434fed1546` |
-| 本轮修复 tip | `56347c1426939d828865c2098ec5fccff4ea46ae` |
-| 本轮修复代码范围 | `1fa3285..56347c1`：7 个后端实现/测试文件，+914/-43 |
-| 累计代码范围 | `e23528b..56347c1`：20 个后端源码/测试/迁移文件，+11583/-45 |
+| 本轮修复 tip | `8b1195e5089bffb771873e5a51d447776013f879` |
+| 本轮修复代码范围 | `1fa3285..8b1195e`：9 个后端实现/测试文件，+1359/-52 |
+| 累计代码范围 | `e23528b..8b1195e`：20 个后端源码/测试/迁移文件，+12019/-45 |
 | 迁移 head | `0028_manual_plans` |
 | 主工作区 | `D:/project_git/crypto_ai_agent_trade_system`（`main`，干净；未合并/推送/部署） |
 
@@ -37,15 +37,14 @@
 | AA4/P2 多条未知无法一次协调 | `clarified_feedback_ids` 支持一次绑定多条旧未知；新增 `manual_plan_resolution_clarifications` 审计 join 表，逐条保存处理/反馈关联。仍对每条要求同计划、open、无成交时间；未澄清行继续阻断。回归：`test_resolution_can_clarify_multiple_unknown_feedback`；单条 closed/carried 用例保持通过。 |
 | AA5/P2 UTC 零点边界 | `build_sql_request` 的 `daily_risk_as_of` 从资料声明日派生，而不是从评估时刻派生；00:00–00:04 UTC 声明前一日资料时不再构造失败。回归：`test_build_sql_request_handles_utc_midnight`；专门过期资料用例保留。 |
 
-## 3. BB1–BB5 修复
+## 3. CC1–CC4 修复
 
 | 发现 | 修复与回归 |
 | --- | --- |
-| BB1/P1 另一笔成交退出被重复使用 | closed 只结算与自身入场时间/价格/数量一致的 open 风险组；不同成交组保留，不能互相抵充。回归：`test_closed_cannot_use_another_trades_exit_to_cover_remaining_risk`。 |
-| BB2/P2 Decimal 精度依赖 | 风险剩余量计算使用 `CALCULATION_PRECISION` 的高精度上下文；分组数量比较不再依赖调用者精度。 |
-| BB3/P2 两笔仅入场反馈无法逐笔补齐 | 同一 closed 处理只结算匹配的成交组；第一笔补齐后第二笔仍保留 hold，第二笔补齐后再结算。回归：`test_two_entry_only_feedback_can_close_in_two_steps`。 |
-| BB4/P2 审计关联可改写 | `manual_plan_resolution_clarifications` 纳入历史不可变触发器，关联类型、目标与行身份不可更新/删除。回归：`test_resolution_audit_relation_is_immutable`。 |
-| BB5/P2 零点默认夹具被昨日风险拒绝 | SQL 默认资料声明、报价观测和规则观测使用同一测试时刻；风险日期取声明日。零点默认采纳与显式昨日资料拒绝各有回归。回归：`test_default_sql_fixture_completes_adoption_at_utc_midnight`、`test_build_sql_request_handles_utc_midnight`。 |
+| CC1/P1 同参数独立成交被合并 | 分组身份加入结构化 `trade_ref`；无 trade_ref 时退出量下降视为另一笔成交，不能合并结算。平 A 后 B 的剩余风险保留并继续阻断。回归：`test_same_parameter_trades_are_not_merged_when_quantity_falls`、`test_trade_ref_distinguishes_same_parameter_trades`。 |
+| CC2/P2 全计划最新反馈限制过早平仓 | 只要求所选反馈是其**成交组**的最新完整反馈，不再要求全计划最新；支持先保存 A/B 两份完整反馈，再逐笔办理。同组后续反馈仍使旧依据失效。回归：`test_older_complete_feedback_can_close_its_own_trade`。 |
+| CC3/P2 回执无法区分部分结算 | 处理记录新增 `remaining_risk`，`CommitmentResolutionReceipt.remaining_risk` 与 `PlanCommitment.risk_hold` 暴露剩余风险；重放读取历史记录中的结果。回归：`test_same_parameter_trades_are_not_merged_when_quantity_falls` 及回执/视图断言。 |
+| CC4/P2 已完成处理可追加不实审计关联 | 新增关联插入触发器：处理必须是 closed/carried，反馈必须先于处理、代次不超前，未知/已知性质匹配，且风险行确实由本条 resolution 结算；不可向旧处理追加关联。回归：`test_audit_relation_cannot_attach_to_old_resolution`。 |
 
 ## 4. 关键实现
 
@@ -61,14 +60,14 @@
 
 | 检查 | 完整命令 | 退出码 | 实际结果 |
 | --- | --- | --- | --- |
-| T13 聚焦（单元 + SQL） | `TEST_DATABASE_URL` 注入；`uv run --locked --no-sync pytest tests/trade_planning/test_readiness.py tests/trade_planning/test_feedback.py tests/trade_planning/test_planning_service.py tests/persistence/test_manual_plan_commitments.py tests/persistence/test_manual_plan_revalidation.py tests/persistence/test_manual_plan_review_fixes.py -q --basetemp=../.tmp/pytest/t13-bb-focused2` | 0 | 117 passed / 0 failed / 0 skipped |
-| 阶段回归 | `TEST_DATABASE_URL` 注入；`uv run --locked --no-sync pytest tests/trade_planning tests/research/strategies tests/persistence/test_strategy_catalog.py tests/persistence/test_planning_inputs.py tests/persistence/test_agent_segments.py tests/persistence/test_agent_interactions.py tests/persistence/test_agent_segment_recovery.py tests/persistence/test_manual_plan_commitments.py tests/persistence/test_manual_plan_revalidation.py tests/persistence/test_manual_plan_review_fixes.py tests/persistence/test_migrations.py tests/security -q --basetemp=../.tmp/pytest/t13-bb-stage` | 0 | 368 passed / 0 failed / 0 skipped |
-| 后端 full | 根目录 `D:/project_git/t13`：`TEST_DATABASE_URL` 注入；`uv run --project backend --locked --no-sync python scripts/verify.py full --component backend --timeout 3000 --report .tmp/quality/t13-bb-full-backend.json` | 0 | `verification=passed`；1630 collected / 1630 passed / 0 failed / 0 skipped / 0 collection errors |
+| T13 聚焦（单元 + SQL） | `TEST_DATABASE_URL` 注入；`uv run --locked --no-sync pytest tests/trade_planning/test_readiness.py tests/trade_planning/test_feedback.py tests/trade_planning/test_planning_service.py tests/persistence/test_manual_plan_commitments.py tests/persistence/test_manual_plan_revalidation.py tests/persistence/test_manual_plan_review_fixes.py -q --basetemp=../.tmp/pytest/t13-cc-focused` | 0 | 121 passed / 0 failed / 0 skipped |
+| 阶段回归 | `TEST_DATABASE_URL` 注入；`uv run --locked --no-sync pytest tests/trade_planning tests/research/strategies tests/persistence/test_strategy_catalog.py tests/persistence/test_planning_inputs.py tests/persistence/test_agent_segments.py tests/persistence/test_agent_interactions.py tests/persistence/test_agent_segment_recovery.py tests/persistence/test_manual_plan_commitments.py tests/persistence/test_manual_plan_revalidation.py tests/persistence/test_manual_plan_review_fixes.py tests/persistence/test_migrations.py tests/security -q --basetemp=../.tmp/pytest/t13-cc-stage` | 0 | 372 passed / 0 failed / 0 skipped |
+| 后端 full | 根目录 `D:/project_git/t13`：`TEST_DATABASE_URL` 注入；`uv run --project backend --locked --no-sync python scripts/verify.py full --component backend --timeout 3000 --report .tmp/quality/t13-cc-full-backend.json` | 0 | `verification=passed`；1634 collected / 1634 passed / 0 failed / 0 skipped / 0 collection errors |
 | Ruff / 格式 / Pyright | `ruff check .`；`ruff format --check .`；`pyright` | 0 | 全通过；Pyright 0 errors |
 | 架构 / 迁移 | `python -m scripts.check_architecture`；`alembic heads` | 0 | architecture `status=passed`、`files_scanned=98`、`findings=[]`；head `0028_manual_plans` |
-| quick 后端 | 根目录 `D:/project_git/t13`：`TEST_DATABASE_URL` 注入；`uv run --project backend --locked --no-sync python scripts/verify.py quick --component backend --report .tmp/quality/t13-bb-quick-final.json` | 0 | 1308 passed / 0 failed / 0 skipped |
+| quick 后端 | 根目录 `D:/project_git/t13`：`TEST_DATABASE_URL` 注入；`uv run --project backend --locked --no-sync python scripts/verify.py quick --component backend --report .tmp/quality/t13-cc-quick-final.json` | 0 | 1308 passed / 0 failed / 0 skipped |
 
-证据：`.tmp/quality/t13-bb-full-backend.json`、`.tmp/pytest/t13-bb-focused2`、`.tmp/pytest/t13-bb-stage`。
+证据：`.tmp/quality/t13-cc-full-backend.json`、`.tmp/pytest/t13-cc-focused`、`.tmp/pytest/t13-cc-stage`。
 
 测试库为临时 PostgreSQL 17 容器，本机回环、固定测试库/受限角色，通过 `scripts.check_test_database` 只读身份预检；未指向业务库，验证后回收。
 
