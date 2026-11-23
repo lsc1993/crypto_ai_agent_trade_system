@@ -613,8 +613,18 @@ def upgrade() -> None:
                         RAISE EXCEPTION
                             'risk feedback cannot bind an older resolution';
                     END IF;
+                    IF COALESCE(
+                        NEW.feedback_id = ANY(clarified_feedback_ids), false
+                    ) AND (risk_document->>'executed') IS NOT NULL THEN
+                        RAISE EXCEPTION 'known feedback cannot be clarified';
+                    END IF;
+                    IF COALESCE(
+                        NEW.feedback_id = ANY(corrected_feedback_ids), false
+                    ) AND (risk_document->>'executed')
+                        IS DISTINCT FROM 'true' THEN
+                        RAISE EXCEPTION 'unknown feedback cannot be corrected';
+                    END IF;
                     IF resolution_kind = 'closed_after_execution'
-
                        AND NOT COALESCE(
 
                            NEW.feedback_id = ANY(clarified_feedback_ids)
@@ -641,21 +651,21 @@ def upgrade() -> None:
 
                            OR execution_feedback_sequence < NEW.feedback_sequence
 
-                           OR (risk_document->>'tradeRef')
+                           OR (risk_document->>'trade_ref')
 
-                              IS DISTINCT FROM (execution_document->>'tradeRef')
+                              IS DISTINCT FROM (execution_document->>'trade_ref')
 
-                           OR (risk_document->>'entryAt')
+                           OR (risk_document->>'entry_at')
 
-                              IS DISTINCT FROM (execution_document->>'entryAt')
+                              IS DISTINCT FROM (execution_document->>'entry_at')
 
-                           OR (risk_document->>'entryPrice')
+                           OR (risk_document->>'entry_price')
 
-                              IS DISTINCT FROM (execution_document->>'entryPrice')
+                              IS DISTINCT FROM (execution_document->>'entry_price')
 
-                           OR (risk_document->>'entryQuantity')
+                           OR (risk_document->>'entry_quantity')
 
-                              IS DISTINCT FROM (execution_document->>'entryQuantity')
+                              IS DISTINCT FROM (execution_document->>'entry_quantity')
 
                         THEN
 
@@ -727,8 +737,18 @@ def upgrade() -> None:
                     RAISE EXCEPTION
                         'risk feedback cannot bind an older resolution';
                 END IF;
+                IF COALESCE(
+                    NEW.feedback_id = ANY(clarified_feedback_ids), false
+                ) AND (risk_document->>'executed') IS NOT NULL THEN
+                    RAISE EXCEPTION 'known feedback cannot be clarified';
+                END IF;
+                IF COALESCE(
+                    NEW.feedback_id = ANY(corrected_feedback_ids), false
+                ) AND (risk_document->>'executed')
+                    IS DISTINCT FROM 'true' THEN
+                    RAISE EXCEPTION 'unknown feedback cannot be corrected';
+                END IF;
                 IF resolution_kind = 'closed_after_execution'
-
                    AND NOT COALESCE(
 
                        NEW.feedback_id = ANY(clarified_feedback_ids)
@@ -755,21 +775,21 @@ def upgrade() -> None:
 
                        OR execution_feedback_sequence < NEW.feedback_sequence
 
-                       OR (risk_document->>'tradeRef')
+                       OR (risk_document->>'trade_ref')
 
-                          IS DISTINCT FROM (execution_document->>'tradeRef')
+                          IS DISTINCT FROM (execution_document->>'trade_ref')
 
-                       OR (risk_document->>'entryAt')
+                       OR (risk_document->>'entry_at')
 
-                          IS DISTINCT FROM (execution_document->>'entryAt')
+                          IS DISTINCT FROM (execution_document->>'entry_at')
 
-                       OR (risk_document->>'entryPrice')
+                       OR (risk_document->>'entry_price')
 
-                          IS DISTINCT FROM (execution_document->>'entryPrice')
+                          IS DISTINCT FROM (execution_document->>'entry_price')
 
-                       OR (risk_document->>'entryQuantity')
+                       OR (risk_document->>'entry_quantity')
 
-                          IS DISTINCT FROM (execution_document->>'entryQuantity')
+                          IS DISTINCT FROM (execution_document->>'entry_quantity')
 
                     THEN
 
@@ -791,6 +811,45 @@ def upgrade() -> None:
         CREATE TRIGGER trg_manual_plan_risk_feedback_validate_update
         BEFORE INSERT OR UPDATE OR DELETE ON manual_plan_risk_feedback
         FOR EACH ROW EXECUTE FUNCTION validate_manual_plan_risk_feedback_update();
+        """
+    )
+
+    # 占用终态与 open 风险必须在事务提交时一致；允许同一事务先插风险再置 hold。
+    op.execute(
+        """
+        CREATE FUNCTION validate_open_risk_commitment()
+        RETURNS trigger
+        LANGUAGE plpgsql
+        AS $$
+        DECLARE
+            commitment_state varchar(32);
+            commitment_hold boolean;
+        BEGIN
+            IF NEW.resolved_at IS NULL THEN
+                EXECUTE format(
+                    'SELECT state, risk_hold FROM %I.manual_plan_commitments '
+                    'WHERE plan_id = $1',
+                    TG_TABLE_SCHEMA
+                ) INTO commitment_state, commitment_hold USING NEW.plan_id;
+                IF commitment_state IN (
+                    'released_unexecuted', 'resolved_to_declaration',
+                    'resolved_after_execution'
+                ) AND commitment_hold IS NOT TRUE THEN
+                    RAISE EXCEPTION
+                        'terminal commitment cannot accept open risk';
+                END IF;
+            END IF;
+            RETURN NEW;
+        END;
+        $$;
+        """
+    )
+    op.execute(
+        """
+        CREATE CONSTRAINT TRIGGER trg_manual_plan_open_risk_commitment
+        AFTER INSERT OR UPDATE ON manual_plan_risk_feedback
+        DEFERRABLE INITIALLY DEFERRED
+        FOR EACH ROW EXECUTE FUNCTION validate_open_risk_commitment();
         """
     )
 
@@ -875,6 +934,57 @@ def upgrade() -> None:
         CREATE TRIGGER trg_manual_plan_resolution_clarification_validate_insert
         BEFORE INSERT ON manual_plan_resolution_clarifications
         FOR EACH ROW EXECUTE FUNCTION validate_manual_plan_resolution_clarification_insert();
+        """
+    )
+
+    # 声明了澄清/更正的终态处理，提交时必须存在对应不可变关联行。
+    op.execute(
+        """
+        CREATE FUNCTION validate_manual_plan_resolution_relations()
+        RETURNS trigger
+        LANGUAGE plpgsql
+        AS $$
+        DECLARE
+            declared_id uuid;
+            relation_count integer;
+        BEGIN
+            IF NEW.declared_clarified_feedback_ids IS NOT NULL THEN
+                FOREACH declared_id IN ARRAY NEW.declared_clarified_feedback_ids LOOP
+                    EXECUTE format(
+                        'SELECT count(*) FROM %I.manual_plan_resolution_clarifications '
+                        'WHERE resolution_id = $1 AND feedback_id = $2 '
+                        'AND relation_kind = ''clarified''',
+                        TG_TABLE_SCHEMA
+                    ) INTO relation_count USING NEW.id, declared_id;
+                    IF relation_count <> 1 THEN
+                        RAISE EXCEPTION 'clarified declaration lacks audit relation';
+                    END IF;
+                END LOOP;
+            END IF;
+            IF NEW.declared_corrected_feedback_ids IS NOT NULL THEN
+                FOREACH declared_id IN ARRAY NEW.declared_corrected_feedback_ids LOOP
+                    EXECUTE format(
+                        'SELECT count(*) FROM %I.manual_plan_resolution_clarifications '
+                        'WHERE resolution_id = $1 AND feedback_id = $2 '
+                        'AND relation_kind = ''corrected''',
+                        TG_TABLE_SCHEMA
+                    ) INTO relation_count USING NEW.id, declared_id;
+                    IF relation_count <> 1 THEN
+                        RAISE EXCEPTION 'corrected declaration lacks audit relation';
+                    END IF;
+                END LOOP;
+            END IF;
+            RETURN NEW;
+        END;
+        $$;
+        """
+    )
+    op.execute(
+        """
+        CREATE CONSTRAINT TRIGGER trg_manual_plan_resolution_relations
+        AFTER INSERT ON manual_plan_commitment_resolutions
+        DEFERRABLE INITIALLY DEFERRED
+        FOR EACH ROW EXECUTE FUNCTION validate_manual_plan_resolution_relations();
         """
     )
 

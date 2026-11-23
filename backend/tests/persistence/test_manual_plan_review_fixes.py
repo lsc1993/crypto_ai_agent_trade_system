@@ -4449,6 +4449,7 @@ async def test_closed_can_clarify_later_unknown_feedback(
             exit_quantity=Decimal("0.4"),
             entry_at=NOW,
             exit_at=NOW + timedelta(seconds=10),
+            trade_ref="trade-a",
         ),
     )
     complete = await repository.record_feedback(
@@ -4458,6 +4459,7 @@ async def test_closed_can_clarify_later_unknown_feedback(
             expected_generation=2,
             entry_at=NOW,
             exit_at=NOW + timedelta(seconds=20),
+            trade_ref="trade-a",
         ),
     )
     unknown = await repository.record_feedback(
@@ -4472,6 +4474,7 @@ async def test_closed_can_clarify_later_unknown_feedback(
             exit_quantity=None,
             exit_price=None,
             exit_fee=None,
+            trade_ref="trade-a",
         ),
     )
     receipt = await repository.resolve_commitment(

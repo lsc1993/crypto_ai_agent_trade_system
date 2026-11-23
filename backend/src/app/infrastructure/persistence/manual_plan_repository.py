@@ -534,8 +534,6 @@ class SqlAlchemyManualPlanRepository:
                     original_state == PlanCommitmentState.RELEASED_UNEXECUTED.value
                     and feedback.executed is not False
                 )
-                # 先落 open 风险行再更新占用；触发器在 reopen 时要求能看到
-                # 本次新风险，否则会话 flush 顺序会把合法迟到风险误判为旧事实。
                 if risk_new:
                     session.add(
                         ManualPlanRiskFeedbackRecord(
@@ -1869,6 +1867,8 @@ async def _validate_closed_feedback(
         if other_row.sequence <= row.sequence:
             continue
         if other_row.id == row.id:
+            continue
+        if other_row.id in set(clarified_feedback_ids) | set(corrected_feedback_ids):
             continue
         try:
             other_feedback = ExecutionFeedback.model_validate(other_row.document)
