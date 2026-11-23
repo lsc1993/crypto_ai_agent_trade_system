@@ -285,6 +285,18 @@ def upgrade() -> None:
         sa.Column("execution_feedback_id", postgresql.UUID(as_uuid=True)),
         sa.Column("clarified_feedback_id", postgresql.UUID(as_uuid=True)),
         sa.Column(
+            "declared_clarified_feedback_ids",
+            postgresql.ARRAY(postgresql.UUID(as_uuid=True)),
+            nullable=False,
+            server_default=sa.text("'{}'::uuid[]"),
+        ),
+        sa.Column(
+            "declared_corrected_feedback_ids",
+            postgresql.ARRAY(postgresql.UUID(as_uuid=True)),
+            nullable=False,
+            server_default=sa.text("'{}'::uuid[]"),
+        ),
+        sa.Column(
             "remaining_risk",
             sa.Boolean(),
             nullable=False,
@@ -617,16 +629,20 @@ def upgrade() -> None:
             resolution_kind varchar(32);
             resolution_created_at timestamp with time zone;
             resolution_generation integer;
+            resolution_clarified_ids uuid[];
+            resolution_corrected_ids uuid[];
             feedback_executed boolean;
             feedback_created_at timestamp with time zone;
             feedback_generation integer;
             bound_resolution_id uuid;
         BEGIN
             EXECUTE format(
-                'SELECT kind, created_at, pool_generation '
+                'SELECT kind, created_at, pool_generation, '
+                'declared_clarified_feedback_ids, declared_corrected_feedback_ids '
                 'FROM %I.manual_plan_commitment_resolutions WHERE id = $1',
                 TG_TABLE_SCHEMA
-            ) INTO resolution_kind, resolution_created_at, resolution_generation
+            ) INTO resolution_kind, resolution_created_at, resolution_generation,
+                   resolution_clarified_ids, resolution_corrected_ids
               USING NEW.resolution_id;
             EXECUTE format(
                 'SELECT executed, created_at, pool_generation '
@@ -645,6 +661,14 @@ def upgrade() -> None:
             IF feedback_created_at > resolution_created_at
                OR feedback_generation > resolution_generation THEN
                 RAISE EXCEPTION 'clarification relation cannot predate feedback';
+            END IF;
+            IF NEW.relation_kind = 'clarified'
+               AND NOT (NEW.feedback_id = ANY(resolution_clarified_ids)) THEN
+                RAISE EXCEPTION 'clarified relation was not declared by request';
+            END IF;
+            IF NEW.relation_kind = 'corrected'
+               AND NOT (NEW.feedback_id = ANY(resolution_corrected_ids)) THEN
+                RAISE EXCEPTION 'corrected relation was not declared by request';
             END IF;
             IF NEW.relation_kind = 'clarified' AND feedback_executed IS NOT NULL THEN
                 RAISE EXCEPTION 'clarified relation requires unknown feedback';
@@ -826,15 +850,6 @@ def upgrade() -> None:
                 IF old_resolution_seq IS NOT NULL
                    AND (new_risk_seq IS NULL OR new_risk_seq <= old_resolution_seq) THEN
                     RAISE EXCEPTION 'reopen requires newer risk feedback';
-                END IF;
-            END IF;
-            IF NEW.resolution_id IS DISTINCT FROM OLD.resolution_id
-               AND NEW.resolution_id IS NOT NULL
-               AND NEW.resolution_kind = 'closed_after_execution'
-               AND OLD.risk_hold_feedback_id IS NOT NULL THEN
-                IF new_resolution_seq IS NULL OR old_risk_seq IS NULL
-                   OR new_resolution_seq < old_risk_seq THEN
-                    RAISE EXCEPTION 'new resolution does not cover current risk';
                 END IF;
             END IF;
             -- 迟到执行反馈可以从未执行释放回到 unresolved 重新占用；

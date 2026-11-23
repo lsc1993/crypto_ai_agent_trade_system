@@ -962,7 +962,12 @@ async def test_unreconciled_risk_survives_other_plan_release_until_closed(
     _, plan_b_ref, _ = await _adopt_plan(migrated_database, workspace, fixture_b, seed=False)
     await repository.record_feedback(
         workspace,
-        _feedback(plan_a_ref, expected_generation=2, exit_quantity=Decimal("0.4")),
+        _feedback(
+            plan_a_ref,
+            expected_generation=2,
+            exit_quantity=Decimal("0.4"),
+            trade_ref="trade-a",
+        ),
     )
 
     with pytest.raises(ManualPlanConflictError) as error:
@@ -982,7 +987,8 @@ async def test_unreconciled_risk_survives_other_plan_release_until_closed(
     assert error.value.code == "plan_risk_unreconciled"
 
     complete = await repository.record_feedback(
-        workspace, _feedback(plan_a_ref, expected_generation=3)
+        workspace,
+        _feedback(plan_a_ref, expected_generation=3, trade_ref="trade-a"),
     )
     await repository.resolve_commitment(
         workspace,
@@ -1342,7 +1348,12 @@ async def test_adoption_rejects_pool_risk_hold_until_a_reconciled(
     _, plan_b_ref, _ = await _adopt_plan(migrated_database, workspace, fixture_b, seed=False)
     await repository.record_feedback(
         workspace,
-        _feedback(plan_a_ref, expected_generation=2, exit_quantity=Decimal("0.4")),
+        _feedback(
+            plan_a_ref,
+            expected_generation=2,
+            exit_quantity=Decimal("0.4"),
+            trade_ref="trade-a",
+        ),
     )
     b_complete = await repository.record_feedback(
         workspace, _feedback(plan_b_ref, expected_generation=3)
@@ -1368,7 +1379,8 @@ async def test_adoption_rejects_pool_risk_hold_until_a_reconciled(
     assert view_c.readiness is not PlanReadiness.READY_FOR_MANUAL_EXECUTION
 
     a_complete = await repository.record_feedback(
-        workspace, _feedback(plan_a_ref, expected_generation=5)
+        workspace,
+        _feedback(plan_a_ref, expected_generation=5, trade_ref="trade-a"),
     )
     await repository.resolve_commitment(
         workspace,
@@ -3646,6 +3658,7 @@ async def test_same_parameter_trades_are_not_merged_when_quantity_falls(
             expected_generation=1,
             exit_quantity=Decimal("0.8"),
             entry_at=NOW,
+            trade_ref="trade-a",
             exit_at=NOW + timedelta(seconds=30),
         ),
     )
@@ -3656,6 +3669,7 @@ async def test_same_parameter_trades_are_not_merged_when_quantity_falls(
             expected_generation=2,
             exit_quantity=Decimal("0.1"),
             entry_at=NOW,
+            trade_ref="trade-b",
             exit_at=NOW + timedelta(seconds=31),
         ),
     )
@@ -3666,6 +3680,7 @@ async def test_same_parameter_trades_are_not_merged_when_quantity_falls(
             expected_generation=3,
             entry_at=NOW,
             exit_at=NOW + timedelta(seconds=40),
+            trade_ref="trade-a",
         ),
     )
     receipt = await repository.resolve_commitment(
@@ -3901,3 +3916,264 @@ async def test_trade_ref_distinguishes_same_parameter_trades(
         ),
     )
     assert receipt.remaining_risk is True
+
+
+@pytest.mark.asyncio
+async def test_same_parameter_without_trade_ref_remains_blocked(
+    migrated_database: MigratedDatabase,
+) -> None:
+    workspace = uuid4()
+    repository = _plans(migrated_database)
+    _, plan_ref, _ = await _adopt_plan(migrated_database, workspace, build_fixture())
+    await repository.record_feedback(
+        workspace,
+        _feedback(
+            plan_ref,
+            expected_generation=1,
+            exit_quantity=Decimal("0.1"),
+            entry_at=NOW,
+            exit_at=NOW + timedelta(seconds=10),
+        ),
+    )
+    await repository.record_feedback(
+        workspace,
+        _feedback(
+            plan_ref,
+            expected_generation=2,
+            exit_quantity=Decimal("0.8"),
+            entry_at=NOW,
+            exit_at=NOW + timedelta(seconds=11),
+        ),
+    )
+    complete = await repository.record_feedback(
+        workspace,
+        _feedback(
+            plan_ref,
+            expected_generation=3,
+            entry_at=NOW,
+            exit_at=NOW + timedelta(seconds=20),
+        ),
+    )
+    with pytest.raises(ManualPlanConflictError) as error:
+        await repository.resolve_commitment(
+            workspace,
+            CommitmentResolution(
+                request_id=uuid4(),
+                plan_ref=plan_ref,
+                expected_pool_generation=4,
+                kind=CommitmentResolutionKind.CLOSED_AFTER_EXECUTION,
+                user_statement="无引用同参数不能自动结算",
+                reported_fully_closed=True,
+                reported_no_open_orders=True,
+                checked_exchange_state=True,
+                execution_feedback_id=complete.feedback_id,
+            ),
+        )
+    assert error.value.code == "plan_closed_feedback_incomplete"
+
+
+@pytest.mark.asyncio
+async def test_same_trade_ref_later_fact_invalidates_complete_basis(
+    migrated_database: MigratedDatabase,
+) -> None:
+    workspace = uuid4()
+    repository = _plans(migrated_database)
+    _, plan_ref, _ = await _adopt_plan(migrated_database, workspace, build_fixture())
+    await repository.record_feedback(
+        workspace,
+        _feedback(
+            plan_ref,
+            expected_generation=1,
+            exit_quantity=Decimal("0.4"),
+            entry_at=NOW,
+            exit_at=NOW + timedelta(seconds=10),
+            trade_ref="trade-a",
+        ),
+    )
+    complete = await repository.record_feedback(
+        workspace,
+        _feedback(
+            plan_ref,
+            expected_generation=2,
+            entry_at=NOW,
+            exit_at=NOW + timedelta(seconds=20),
+            trade_ref="trade-a",
+        ),
+    )
+    await repository.record_feedback(
+        workspace,
+        _feedback(
+            plan_ref,
+            expected_generation=3,
+            exit_quantity=Decimal("0.2"),
+            entry_at=NOW,
+            exit_at=NOW + timedelta(seconds=30),
+            trade_ref="trade-a",
+        ),
+    )
+    with pytest.raises(ManualPlanConflictError) as error:
+        await repository.resolve_commitment(
+            workspace,
+            CommitmentResolution(
+                request_id=uuid4(),
+                plan_ref=plan_ref,
+                expected_pool_generation=4,
+                kind=CommitmentResolutionKind.CLOSED_AFTER_EXECUTION,
+                user_statement="同引用后续事实使旧完整依据失效",
+                reported_fully_closed=True,
+                reported_no_open_orders=True,
+                checked_exchange_state=True,
+                execution_feedback_id=complete.feedback_id,
+            ),
+        )
+    assert error.value.code == "plan_closed_feedback_incomplete"
+
+
+@pytest.mark.asyncio
+async def test_normal_resolution_cannot_append_undeclared_correction(
+    migrated_database: MigratedDatabase,
+) -> None:
+    from app.infrastructure.persistence.models.manual_plans import (
+        ManualPlanCommitmentResolutionRecord,
+        ManualPlanResolutionClarificationRecord,
+    )
+
+    factory = migrated_database.session_factory
+    workspace = uuid4()
+    repository = _plans(migrated_database)
+    _, plan_ref, _ = await _adopt_plan(migrated_database, workspace, build_fixture())
+    partial = await repository.record_feedback(
+        workspace,
+        _feedback(
+            plan_ref,
+            expected_generation=1,
+            exit_quantity=Decimal("0.4"),
+            entry_at=NOW,
+            exit_at=NOW + timedelta(seconds=10),
+        ),
+    )
+    complete = await repository.record_feedback(
+        workspace,
+        _feedback(
+            plan_ref,
+            expected_generation=2,
+            entry_at=NOW,
+            exit_at=NOW + timedelta(seconds=20),
+        ),
+    )
+    receipt = await repository.resolve_commitment(
+        workspace,
+        CommitmentResolution(
+            request_id=uuid4(),
+            plan_ref=plan_ref,
+            expected_pool_generation=3,
+            kind=CommitmentResolutionKind.CLOSED_AFTER_EXECUTION,
+            user_statement="正常结算",
+            reported_fully_closed=True,
+            reported_no_open_orders=True,
+            checked_exchange_state=True,
+            execution_feedback_id=complete.feedback_id,
+        ),
+    )
+    async with factory() as session:
+        resolution = await session.scalar(
+            select(ManualPlanCommitmentResolutionRecord).where(
+                ManualPlanCommitmentResolutionRecord.request_id == receipt.request_id
+            )
+        )
+    assert resolution is not None
+    with pytest.raises(DBAPIError):
+        async with factory() as session, session.begin():
+            session.add(
+                ManualPlanResolutionClarificationRecord(
+                    id=uuid4(),
+                    resolution_id=resolution.id,
+                    feedback_id=partial.feedback_id,
+                    relation_kind="corrected",
+                    plan_id=resolution.plan_id,
+                    workspace_id=workspace,
+                    created_at=NOW + timedelta(seconds=1),
+                )
+            )
+            await session.flush()
+
+
+@pytest.mark.asyncio
+async def test_two_trade_groups_can_close_after_complete_feedback_order(
+    migrated_database: MigratedDatabase,
+) -> None:
+    workspace = uuid4()
+    repository = _plans(migrated_database)
+    _, plan_ref, _ = await _adopt_plan(migrated_database, workspace, build_fixture())
+    await repository.record_feedback(
+        workspace,
+        _feedback(
+            plan_ref,
+            expected_generation=1,
+            exit_quantity=Decimal("0.4"),
+            entry_at=NOW,
+            exit_at=NOW + timedelta(seconds=10),
+            trade_ref="trade-a",
+        ),
+    )
+    first_complete = await repository.record_feedback(
+        workspace,
+        _feedback(
+            plan_ref,
+            expected_generation=2,
+            entry_at=NOW,
+            exit_at=NOW + timedelta(seconds=20),
+            trade_ref="trade-a",
+        ),
+    )
+    await repository.record_feedback(
+        workspace,
+        _feedback(
+            plan_ref,
+            expected_generation=3,
+            exit_quantity=Decimal("0.4"),
+            entry_at=NOW + timedelta(minutes=1),
+            exit_at=NOW + timedelta(minutes=1, seconds=10),
+            trade_ref="trade-b",
+        ),
+    )
+    second_complete = await repository.record_feedback(
+        workspace,
+        _feedback(
+            plan_ref,
+            expected_generation=4,
+            entry_at=NOW + timedelta(minutes=1),
+            exit_at=NOW + timedelta(minutes=1, seconds=20),
+            trade_ref="trade-b",
+        ),
+    )
+    first_receipt = await repository.resolve_commitment(
+        workspace,
+        CommitmentResolution(
+            request_id=uuid4(),
+            plan_ref=plan_ref,
+            expected_pool_generation=5,
+            kind=CommitmentResolutionKind.CLOSED_AFTER_EXECUTION,
+            user_statement="先结算 A 组",
+            reported_fully_closed=True,
+            reported_no_open_orders=True,
+            checked_exchange_state=True,
+            execution_feedback_id=first_complete.feedback_id,
+        ),
+    )
+    assert first_receipt.remaining_risk is True
+    second_receipt = await repository.resolve_commitment(
+        workspace,
+        CommitmentResolution(
+            request_id=uuid4(),
+            plan_ref=plan_ref,
+            expected_pool_generation=6,
+            kind=CommitmentResolutionKind.CLOSED_AFTER_EXECUTION,
+            user_statement="再结算 B 组",
+            reported_fully_closed=True,
+            reported_no_open_orders=True,
+            checked_exchange_state=True,
+            execution_feedback_id=second_complete.feedback_id,
+        ),
+    )
+    assert second_receipt.remaining_risk is False

@@ -881,6 +881,8 @@ class SqlAlchemyManualPlanRepository:
                         clarified_feedback_id=(
                             clarified_feedback_ids[0] if clarified_feedback_ids else None
                         ),
+                        declared_clarified_feedback_ids=list(clarified_feedback_ids),
+                        declared_corrected_feedback_ids=list(corrected_feedback_ids),
                         remaining_risk=resolution_remaining_risk,
                         created_at=now,
                     )
@@ -1771,9 +1773,12 @@ async def _validate_clarified_unknown(
 
 
 def _feedback_identity(feedback: ExecutionFeedback) -> tuple[object, ...]:
-    # trade_ref 是结构化成交标识；缺省时才退回入场事实，供累计进度去重。
+    # 有稳定引用时只看引用，避免同组补报未执行/数量变化被误当成另一笔。
+    # 没有引用时只能按完整入场事实归组；同参数多行视为归属不唯一。
+    if feedback.trade_ref is not None:
+        return ("trade_ref", feedback.trade_ref)
     return (
-        feedback.trade_ref,
+        None,
         feedback.entry_at,
         feedback.entry_price,
         feedback.entry_quantity,
@@ -1888,10 +1893,7 @@ async def _validate_closed_feedback(
             risk_by_feedback=risk_by_feedback,
             code="plan_closed_feedback_incomplete",
         )
-    groups: list[list[ManualPlanRiskFeedbackRecord]] = []
-    group_identities: list[tuple[object, ...]] = []
-    group_exits: list[Decimal | None] = []
-    group_indices: dict[tuple[object, ...], list[int]] = {}
+    groups: dict[tuple[object, ...], list[ManualPlanRiskFeedbackRecord]] = {}
     for risk_row in risk_rows:
         if risk_row.feedback_id in clarified_set or risk_row.feedback_id in corrected_set:
             continue
@@ -1913,44 +1915,19 @@ async def _validate_closed_feedback(
                 "平仓依据未覆盖无入场事实的待协调风险",
                 code="plan_closed_feedback_incomplete",
             )
-        identity = _feedback_identity(risk_feedback)
-        candidates = group_indices.setdefault(identity, [])
-        target_index = candidates[-1] if candidates else None
-        # 无结构化成交标识时，退出量回退说明这是另一笔成交；同组累计进度
-        # 通常单调增加。相同入场参数但无法判断的记录保留为独立组，绝不
-        # 仅因参数相同就合并结算（CC1）。
-        previous_exit = group_exits[target_index] if target_index is not None else None
-        if (
-            target_index is not None
-            and risk_feedback.trade_ref is None
-            and previous_exit is not None
-            and risk_feedback.exit_quantity is not None
-            and risk_feedback.exit_quantity < previous_exit
-        ):
-            target_index = None
-        if target_index is None:
-            target_index = len(groups)
-            groups.append([])
-            group_identities.append(identity)
-            group_exits.append(risk_feedback.exit_quantity)
-            candidates.append(target_index)
-        else:
-            if risk_feedback.exit_quantity is not None:
-                group_exits[target_index] = risk_feedback.exit_quantity
-        groups[target_index].append(risk_row)
+        groups.setdefault(_feedback_identity(risk_feedback), []).append(risk_row)
     closed_identity = _feedback_identity(feedback)
-    candidates = group_indices.get(closed_identity, [])
-    if not candidates and groups:
+    matched_group = groups.get(closed_identity)
+    if matched_group is None and groups:
         raise ManualPlanConflictError(
             "平仓依据不能结算其他入场事实的风险",
             code="plan_closed_feedback_incomplete",
         )
-    matched_index = (
-        max(candidates, key=lambda index: group_exits[index] or Decimal("-1"))
-        if candidates
-        else None
-    )
-    matched_group = groups[matched_index] if matched_index is not None else None
+    if feedback.trade_ref is None and matched_group is not None and len(matched_group) > 1:
+        raise ManualPlanConflictError(
+            "无成交引用的同参数风险归属不唯一，不能自动结算",
+            code="plan_closed_feedback_incomplete",
+        )
     matched_rows = [*clarified_set, *corrected_set]
     if matched_group is not None:
         # 检查该组的每笔风险都已被 closed 的退出时间覆盖，并确认数量足够。

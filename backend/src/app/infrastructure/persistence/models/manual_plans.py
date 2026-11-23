@@ -17,7 +17,7 @@ from sqlalchemy import (
     UniqueConstraint,
     text,
 )
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.dialects.postgresql import UUID as PostgreSQLUUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -482,6 +482,12 @@ class ManualPlanCommitmentResolutionRecord(Base):
     new_profile_sha256: Mapped[str | None] = mapped_column(String(64))
     execution_feedback_id: Mapped[UUID | None] = mapped_column(PostgreSQLUUID(as_uuid=True))
     clarified_feedback_id: Mapped[UUID | None] = mapped_column(PostgreSQLUUID(as_uuid=True))
+    declared_clarified_feedback_ids: Mapped[list[UUID]] = mapped_column(
+        ARRAY(PostgreSQLUUID(as_uuid=True)), nullable=False, server_default=text("'{}'::uuid[]")
+    )
+    declared_corrected_feedback_ids: Mapped[list[UUID]] = mapped_column(
+        ARRAY(PostgreSQLUUID(as_uuid=True)), nullable=False, server_default=text("'{}'::uuid[]")
+    )
     remaining_risk: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default=text("false")
     )
