@@ -482,6 +482,9 @@ class ManualPlanCommitmentResolutionRecord(Base):
     new_profile_sha256: Mapped[str | None] = mapped_column(String(64))
     execution_feedback_id: Mapped[UUID | None] = mapped_column(PostgreSQLUUID(as_uuid=True))
     clarified_feedback_id: Mapped[UUID | None] = mapped_column(PostgreSQLUUID(as_uuid=True))
+    remaining_risk: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 

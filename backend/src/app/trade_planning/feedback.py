@@ -63,6 +63,8 @@ class ExecutionFeedback(AgentModel):
     other_fee: DecimalText | None = None
     entry_at: UtcDateTime | None = None
     exit_at: UtcDateTime | None = None
+    # 用户可提供稳定的成交参考，用于区分同参数的不同成交和归并同一成交的进度。
+    trade_ref: str | None = Field(default=None, min_length=1, max_length=64)
     deviations: tuple[FeedbackDeviation, ...] = Field(default=(), max_length=16)
     source_type: Literal["user_reported"] = "user_reported"
 

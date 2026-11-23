@@ -832,6 +832,21 @@ class SqlAlchemyManualPlanRepository:
                         clarified_feedback_ids=clarified_feedback_ids,
                         corrected_feedback_ids=corrected_feedback_ids,
                     )
+                resolution_remaining_risk = False
+                if resolution.kind is CommitmentResolutionKind.CLOSED_AFTER_EXECUTION:
+                    active_feedback_ids = set(
+                        (
+                            await session.scalars(
+                                select(ManualPlanRiskFeedbackRecord.feedback_id).where(
+                                    ManualPlanRiskFeedbackRecord.plan_id == plan_row.id,
+                                    ManualPlanRiskFeedbackRecord.resolved_at.is_(None),
+                                )
+                            )
+                        ).all()
+                    )
+                    resolution_remaining_risk = bool(
+                        active_feedback_ids - set(risk_feedback_ids or ())
+                    )
                 new_generation = pool.generation + 1
                 resolution_id = uuid4()
                 previous_resolution_sequence = await session.scalar(
@@ -866,28 +881,11 @@ class SqlAlchemyManualPlanRepository:
                         clarified_feedback_id=(
                             clarified_feedback_ids[0] if clarified_feedback_ids else None
                         ),
+                        remaining_risk=resolution_remaining_risk,
                         created_at=now,
                     )
                 )
                 await session.flush()
-                for relation_kind, feedback_ids in (
-                    ("clarified", clarified_feedback_ids),
-                    ("corrected", corrected_feedback_ids),
-                ):
-                    for feedback_id in feedback_ids:
-                        session.add(
-                            ManualPlanResolutionClarificationRecord(
-                                id=uuid4(),
-                                resolution_id=resolution_id,
-                                feedback_id=feedback_id,
-                                relation_kind=relation_kind,
-                                plan_id=plan_row.id,
-                                workspace_id=workspace_id,
-                                created_at=now,
-                            )
-                        )
-                if clarified_feedback_ids or corrected_feedback_ids:
-                    await session.flush()
                 if resolution.kind is CommitmentResolutionKind.UNEXECUTED_NO_ORDERS:
                     commitment.state = PlanCommitmentState.RELEASED_UNEXECUTED.value
                 elif resolution.kind is CommitmentResolutionKind.CARRIED_BY_DECLARED_EXPOSURE:
@@ -921,6 +919,26 @@ class SqlAlchemyManualPlanRepository:
                     commitment.risk_hold = True
                     commitment.risk_hold_feedback_id = remaining_risk.feedback_id
                     commitment.risk_hold_feedback_sequence = remaining_risk.feedback_sequence
+                # 先落实际结算，再写澄清/更正关联；数据库触发器会核对风险行
+                # 确实由本次 resolution 结算，防止给历史处理追加不实关联。
+                for relation_kind, feedback_ids in (
+                    ("clarified", clarified_feedback_ids),
+                    ("corrected", corrected_feedback_ids),
+                ):
+                    for feedback_id in feedback_ids:
+                        session.add(
+                            ManualPlanResolutionClarificationRecord(
+                                id=uuid4(),
+                                resolution_id=resolution_id,
+                                feedback_id=feedback_id,
+                                relation_kind=relation_kind,
+                                plan_id=plan_row.id,
+                                workspace_id=workspace_id,
+                                created_at=now,
+                            )
+                        )
+                if clarified_feedback_ids or corrected_feedback_ids:
+                    await session.flush()
                 pool.generation = new_generation
                 pool.updated_at = now
                 return CommitmentResolutionReceipt(
@@ -930,6 +948,7 @@ class SqlAlchemyManualPlanRepository:
                     kind=resolution.kind,
                     state=PlanCommitmentState(commitment.state),
                     pool_generation=new_generation,
+                    remaining_risk=resolution_remaining_risk,
                     recorded_at=now,
                 )
         except (
@@ -1554,6 +1573,7 @@ async def _commitment_from_row(
         created_at=row.created_at,
         updated_at=row.updated_at,
         resolved_at=row.resolved_at,
+        risk_hold=row.risk_hold,
     )
 
 
@@ -1592,6 +1612,7 @@ def _resolution_receipt(
         kind=kind,
         state=state,
         pool_generation=row.pool_generation,
+        remaining_risk=row.remaining_risk,
         recorded_at=row.created_at,
     )
 
@@ -1749,6 +1770,16 @@ async def _validate_clarified_unknown(
         )
 
 
+def _feedback_identity(feedback: ExecutionFeedback) -> tuple[object, ...]:
+    # trade_ref 是结构化成交标识；缺省时才退回入场事实，供累计进度去重。
+    return (
+        feedback.trade_ref,
+        feedback.entry_at,
+        feedback.entry_price,
+        feedback.entry_quantity,
+    )
+
+
 async def _validate_closed_feedback(
     session: AsyncSession,
     *,
@@ -1770,18 +1801,9 @@ async def _validate_closed_feedback(
             ManualPlanFeedbackRecord.plan_id == plan_id,
         )
     )
-    latest = await session.scalar(
-        select(ManualPlanFeedbackRecord)
-        .where(
-            ManualPlanFeedbackRecord.workspace_id == workspace_id,
-            ManualPlanFeedbackRecord.plan_id == plan_id,
-        )
-        .order_by(ManualPlanFeedbackRecord.sequence.desc())
-        .limit(1)
-    )
-    if row is None or latest is None or latest.id != row.id:
+    if row is None:
         raise ManualPlanConflictError(
-            "已执行平仓引用的反馈不是最新记录",
+            "已执行平仓反馈不存在",
             code="plan_closed_feedback_incomplete",
         )
     try:
@@ -1806,6 +1828,31 @@ async def _validate_closed_feedback(
             "执行反馈不是完整闭合样本",
             code="plan_closed_feedback_incomplete",
         )
+    feedback_rows = list(
+        (
+            await session.scalars(
+                select(ManualPlanFeedbackRecord).where(
+                    ManualPlanFeedbackRecord.workspace_id == workspace_id,
+                    ManualPlanFeedbackRecord.plan_id == plan_id,
+                )
+            )
+        ).all()
+    )
+    closed_identity = _feedback_identity(feedback)
+    for other_row in feedback_rows:
+        if other_row.sequence <= row.sequence:
+            continue
+        if other_row.id == row.id:
+            continue
+        try:
+            other_feedback = ExecutionFeedback.model_validate(other_row.document)
+        except (ValidationError, ValueError, TypeError):
+            continue
+        if _feedback_identity(other_feedback) == closed_identity:
+            raise ManualPlanConflictError(
+                "已执行平仓引用的反馈已被同组成交的后续反馈取代",
+                code="plan_closed_feedback_incomplete",
+            )
     # 按成交归属核对：closed 只结算与其入场时间/价格/数量一致的 open 风险组。
     # 同一组的多条进度反馈一起结算，不同成交组保留；另两笔成交的退出量不能
     # 互相抵充（BB1），而两笔各自补齐时可以逐笔结算（BB3）。
@@ -1841,7 +1888,10 @@ async def _validate_closed_feedback(
             risk_by_feedback=risk_by_feedback,
             code="plan_closed_feedback_incomplete",
         )
-    groups: dict[tuple[object, ...], list[ManualPlanRiskFeedbackRecord]] = {}
+    groups: list[list[ManualPlanRiskFeedbackRecord]] = []
+    group_identities: list[tuple[object, ...]] = []
+    group_exits: list[Decimal | None] = []
+    group_indices: dict[tuple[object, ...], list[int]] = {}
     for risk_row in risk_rows:
         if risk_row.feedback_id in clarified_set or risk_row.feedback_id in corrected_set:
             continue
@@ -1863,19 +1913,44 @@ async def _validate_closed_feedback(
                 "平仓依据未覆盖无入场事实的待协调风险",
                 code="plan_closed_feedback_incomplete",
             )
-        key = (
-            risk_feedback.entry_at,
-            risk_feedback.entry_price,
-            risk_feedback.entry_quantity,
-        )
-        groups.setdefault(key, []).append(risk_row)
-    closed_key = (feedback.entry_at, feedback.entry_price, feedback.entry_quantity)
-    matched_group = groups.get(closed_key)
-    if matched_group is None and groups:
+        identity = _feedback_identity(risk_feedback)
+        candidates = group_indices.setdefault(identity, [])
+        target_index = candidates[-1] if candidates else None
+        # 无结构化成交标识时，退出量回退说明这是另一笔成交；同组累计进度
+        # 通常单调增加。相同入场参数但无法判断的记录保留为独立组，绝不
+        # 仅因参数相同就合并结算（CC1）。
+        previous_exit = group_exits[target_index] if target_index is not None else None
+        if (
+            target_index is not None
+            and risk_feedback.trade_ref is None
+            and previous_exit is not None
+            and risk_feedback.exit_quantity is not None
+            and risk_feedback.exit_quantity < previous_exit
+        ):
+            target_index = None
+        if target_index is None:
+            target_index = len(groups)
+            groups.append([])
+            group_identities.append(identity)
+            group_exits.append(risk_feedback.exit_quantity)
+            candidates.append(target_index)
+        else:
+            if risk_feedback.exit_quantity is not None:
+                group_exits[target_index] = risk_feedback.exit_quantity
+        groups[target_index].append(risk_row)
+    closed_identity = _feedback_identity(feedback)
+    candidates = group_indices.get(closed_identity, [])
+    if not candidates and groups:
         raise ManualPlanConflictError(
             "平仓依据不能结算其他入场事实的风险",
             code="plan_closed_feedback_incomplete",
         )
+    matched_index = (
+        max(candidates, key=lambda index: group_exits[index] or Decimal("-1"))
+        if candidates
+        else None
+    )
+    matched_group = groups[matched_index] if matched_index is not None else None
     matched_rows = [*clarified_set, *corrected_set]
     if matched_group is not None:
         # 检查该组的每笔风险都已被 closed 的退出时间覆盖，并确认数量足够。

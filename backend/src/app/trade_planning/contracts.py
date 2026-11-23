@@ -831,6 +831,8 @@ class PlanCommitment(AgentModel):
     created_at: UtcDateTime
     updated_at: UtcDateTime
     resolved_at: UtcDateTime | None = None
+    # 已解决占用仍可能有其他独立成交的未协调风险；调用方不能只看 state。
+    risk_hold: bool = False
 
     @field_validator("created_at", "updated_at", "resolved_at")
     @classmethod

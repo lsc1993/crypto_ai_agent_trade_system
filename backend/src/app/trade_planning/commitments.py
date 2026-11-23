@@ -146,6 +146,7 @@ class CommitmentResolutionReceipt(AgentModel):
     kind: CommitmentResolutionKind
     state: PlanCommitmentState
     pool_generation: int = Field(ge=0)
+    remaining_risk: bool = False
     recorded_at: UtcDateTime
 
     @field_validator("recorded_at")

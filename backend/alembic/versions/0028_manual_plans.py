@@ -284,6 +284,12 @@ def upgrade() -> None:
         sa.Column("new_profile_sha256", sa.String(64)),
         sa.Column("execution_feedback_id", postgresql.UUID(as_uuid=True)),
         sa.Column("clarified_feedback_id", postgresql.UUID(as_uuid=True)),
+        sa.Column(
+            "remaining_risk",
+            sa.Boolean(),
+            nullable=False,
+            server_default=sa.text("false"),
+        ),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
         sa.CheckConstraint(f"kind IN ({_RESOLUTION_KINDS})", name="ck_manual_plan_resolution_kind"),
         sa.CheckConstraint("pool_generation >= 0", name="ck_manual_plan_resolution_generation"),
@@ -597,6 +603,74 @@ def upgrade() -> None:
         CREATE TRIGGER trg_manual_plan_risk_feedback_validate_update
         BEFORE INSERT OR UPDATE OR DELETE ON manual_plan_risk_feedback
         FOR EACH ROW EXECUTE FUNCTION validate_manual_plan_risk_feedback_update();
+        """
+    )
+
+    # 澄清/更正关联必须指向实际结算该反馈的处理，且不能事后挂到旧处理。
+    op.execute(
+        """
+        CREATE FUNCTION validate_manual_plan_resolution_clarification_insert()
+        RETURNS trigger
+        LANGUAGE plpgsql
+        AS $$
+        DECLARE
+            resolution_kind varchar(32);
+            resolution_created_at timestamp with time zone;
+            resolution_generation integer;
+            feedback_executed boolean;
+            feedback_created_at timestamp with time zone;
+            feedback_generation integer;
+            bound_resolution_id uuid;
+        BEGIN
+            EXECUTE format(
+                'SELECT kind, created_at, pool_generation '
+                'FROM %I.manual_plan_commitment_resolutions WHERE id = $1',
+                TG_TABLE_SCHEMA
+            ) INTO resolution_kind, resolution_created_at, resolution_generation
+              USING NEW.resolution_id;
+            EXECUTE format(
+                'SELECT executed, created_at, pool_generation '
+                'FROM %I.manual_plan_feedback WHERE id = $1',
+                TG_TABLE_SCHEMA
+            ) INTO feedback_executed, feedback_created_at, feedback_generation
+              USING NEW.feedback_id;
+            IF resolution_kind IS NULL OR feedback_created_at IS NULL THEN
+                RAISE EXCEPTION 'clarification relation target is missing';
+            END IF;
+            IF resolution_kind NOT IN (
+                'closed_after_execution', 'carried_by_declared_exposure'
+            ) THEN
+                RAISE EXCEPTION 'clarification relation requires terminal resolution';
+            END IF;
+            IF feedback_created_at > resolution_created_at
+               OR feedback_generation > resolution_generation THEN
+                RAISE EXCEPTION 'clarification relation cannot predate feedback';
+            END IF;
+            IF NEW.relation_kind = 'clarified' AND feedback_executed IS NOT NULL THEN
+                RAISE EXCEPTION 'clarified relation requires unknown feedback';
+            END IF;
+            IF NEW.relation_kind = 'corrected' AND feedback_executed IS NOT TRUE THEN
+                RAISE EXCEPTION 'corrected relation requires executed feedback';
+            END IF;
+            EXECUTE format(
+                'SELECT resolution_id FROM %I.manual_plan_risk_feedback '
+                'WHERE plan_id = $1 AND feedback_id = $2',
+                TG_TABLE_SCHEMA
+            ) INTO bound_resolution_id
+              USING NEW.plan_id, NEW.feedback_id;
+            IF bound_resolution_id IS DISTINCT FROM NEW.resolution_id THEN
+                RAISE EXCEPTION 'clarification relation is not the settling resolution';
+            END IF;
+            RETURN NEW;
+        END;
+        $$;
+        """
+    )
+    op.execute(
+        """
+        CREATE TRIGGER trg_manual_plan_resolution_clarification_validate_insert
+        BEFORE INSERT ON manual_plan_resolution_clarifications
+        FOR EACH ROW EXECUTE FUNCTION validate_manual_plan_resolution_clarification_insert();
         """
     )
 

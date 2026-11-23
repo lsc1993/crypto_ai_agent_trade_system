@@ -188,6 +188,7 @@ def _feedback(
     expected_generation: int = 1,
     entry_at: datetime | None = None,
     exit_at: datetime | None = None,
+    trade_ref: str | None = None,
     omit_exit_at: bool | None = False,
 ) -> ExecutionFeedback:
     return ExecutionFeedback(
@@ -203,6 +204,7 @@ def _feedback(
         exit_fee=exit_fee,
         funding_fee=Decimal("0.05"),
         other_fee=Decimal("0.05"),
+        trade_ref=trade_ref,
         entry_at=((NOW if entry_at is None else entry_at) if executed is True else None),
         exit_at=(
             None
@@ -3622,3 +3624,280 @@ async def test_default_sql_fixture_completes_adoption_at_utc_midnight(
     view = await _plans(migrated_database).read(workspace, fixture.plan.plan_id)
     assert view is not None and view.commitment is not None
     assert view.commitment.state is PlanCommitmentState.ACTIVE
+
+
+@pytest.mark.asyncio
+async def test_same_parameter_trades_are_not_merged_when_quantity_falls(
+    migrated_database: MigratedDatabase,
+) -> None:
+    from app.infrastructure.persistence.models.manual_plans import (
+        ManualPlanCommitmentRecord,
+        ManualPlanRiskFeedbackRecord,
+    )
+
+    factory = migrated_database.session_factory
+    workspace = uuid4()
+    repository = _plans(migrated_database)
+    _, plan_ref, fixture = await _adopt_plan(migrated_database, workspace, build_fixture())
+    await repository.record_feedback(
+        workspace,
+        _feedback(
+            plan_ref,
+            expected_generation=1,
+            exit_quantity=Decimal("0.8"),
+            entry_at=NOW,
+            exit_at=NOW + timedelta(seconds=30),
+        ),
+    )
+    await repository.record_feedback(
+        workspace,
+        _feedback(
+            plan_ref,
+            expected_generation=2,
+            exit_quantity=Decimal("0.1"),
+            entry_at=NOW,
+            exit_at=NOW + timedelta(seconds=31),
+        ),
+    )
+    complete = await repository.record_feedback(
+        workspace,
+        _feedback(
+            plan_ref,
+            expected_generation=3,
+            entry_at=NOW,
+            exit_at=NOW + timedelta(seconds=40),
+        ),
+    )
+    receipt = await repository.resolve_commitment(
+        workspace,
+        CommitmentResolution(
+            request_id=uuid4(),
+            plan_ref=plan_ref,
+            expected_pool_generation=4,
+            kind=CommitmentResolutionKind.CLOSED_AFTER_EXECUTION,
+            user_statement="只结算第一笔同参数成交",
+            reported_fully_closed=True,
+            reported_no_open_orders=True,
+            checked_exchange_state=True,
+            execution_feedback_id=complete.feedback_id,
+        ),
+    )
+    assert receipt.remaining_risk is True
+    async with factory() as session:
+        commitment = await session.scalar(
+            select(ManualPlanCommitmentRecord).where(
+                ManualPlanCommitmentRecord.plan_id == fixture.plan.plan_id
+            )
+        )
+        open_risk = list(
+            (
+                await session.scalars(
+                    select(ManualPlanRiskFeedbackRecord).where(
+                        ManualPlanRiskFeedbackRecord.plan_id == fixture.plan.plan_id,
+                        ManualPlanRiskFeedbackRecord.resolved_at.is_(None),
+                    )
+                )
+            ).all()
+        )
+    assert commitment is not None and commitment.risk_hold is True
+    assert len(open_risk) == 1
+    view = await repository.read(workspace, fixture.plan.plan_id)
+    assert view is not None and view.commitment is not None
+    assert view.commitment.risk_hold is True
+
+
+@pytest.mark.asyncio
+async def test_older_complete_feedback_can_close_its_own_trade(
+    migrated_database: MigratedDatabase,
+) -> None:
+    workspace = uuid4()
+    repository = _plans(migrated_database)
+    _, plan_ref, _ = await _adopt_plan(migrated_database, workspace, build_fixture())
+    first_entry = NOW
+    second_entry = NOW + timedelta(minutes=1)
+    await repository.record_feedback(
+        workspace,
+        _feedback(
+            plan_ref,
+            expected_generation=1,
+            entry_at=first_entry,
+            omit_exit_at=True,
+        ),
+    )
+    await repository.record_feedback(
+        workspace,
+        _feedback(
+            plan_ref,
+            expected_generation=2,
+            entry_at=second_entry,
+            omit_exit_at=True,
+        ),
+    )
+    first_complete = await repository.record_feedback(
+        workspace,
+        _feedback(
+            plan_ref,
+            expected_generation=3,
+            entry_at=first_entry,
+            exit_at=first_entry + timedelta(minutes=1),
+        ),
+    )
+    second_complete = await repository.record_feedback(
+        workspace,
+        _feedback(
+            plan_ref,
+            expected_generation=4,
+            entry_at=second_entry,
+            exit_at=second_entry + timedelta(minutes=1),
+        ),
+    )
+    first_receipt = await repository.resolve_commitment(
+        workspace,
+        CommitmentResolution(
+            request_id=uuid4(),
+            plan_ref=plan_ref,
+            expected_pool_generation=5,
+            kind=CommitmentResolutionKind.CLOSED_AFTER_EXECUTION,
+            user_statement="用较早成交的原完整反馈结算",
+            reported_fully_closed=True,
+            reported_no_open_orders=True,
+            checked_exchange_state=True,
+            execution_feedback_id=first_complete.feedback_id,
+        ),
+    )
+    assert first_receipt.remaining_risk is True
+    second_receipt = await repository.resolve_commitment(
+        workspace,
+        CommitmentResolution(
+            request_id=uuid4(),
+            plan_ref=plan_ref,
+            expected_pool_generation=6,
+            kind=CommitmentResolutionKind.CLOSED_AFTER_EXECUTION,
+            user_statement="再结算较晚成交",
+            reported_fully_closed=True,
+            reported_no_open_orders=True,
+            checked_exchange_state=True,
+            execution_feedback_id=second_complete.feedback_id,
+        ),
+    )
+    assert second_receipt.remaining_risk is False
+
+
+@pytest.mark.asyncio
+async def test_audit_relation_cannot_attach_to_old_resolution(
+    migrated_database: MigratedDatabase,
+) -> None:
+    from app.infrastructure.persistence.models.manual_plans import (
+        ManualPlanCommitmentResolutionRecord,
+        ManualPlanResolutionClarificationRecord,
+    )
+
+    factory = migrated_database.session_factory
+    workspace = uuid4()
+    repository = _plans(migrated_database)
+    _, plan_ref, fixture = await _adopt_plan(migrated_database, workspace, build_fixture())
+    await repository.resolve_commitment(
+        workspace,
+        CommitmentResolution(
+            request_id=uuid4(),
+            plan_ref=plan_ref,
+            expected_pool_generation=1,
+            kind=CommitmentResolutionKind.UNEXECUTED_NO_ORDERS,
+            user_statement="先释放",
+            reported_unexecuted=True,
+            reported_no_open_orders=True,
+            checked_exchange_state=True,
+        ),
+    )
+    unknown = await repository.record_feedback(
+        workspace,
+        _feedback(
+            plan_ref,
+            expected_generation=2,
+            executed=None,
+            entry_quantity=None,
+            entry_price=None,
+            entry_fee=None,
+            exit_quantity=None,
+            exit_price=None,
+            exit_fee=None,
+        ),
+    )
+    async with factory() as session:
+        old_resolution = await session.scalar(
+            select(ManualPlanCommitmentResolutionRecord).where(
+                ManualPlanCommitmentResolutionRecord.plan_id == fixture.plan.plan_id,
+                ManualPlanCommitmentResolutionRecord.sequence == 1,
+            )
+        )
+    assert old_resolution is not None
+    with pytest.raises(DBAPIError):
+        async with factory() as session, session.begin():
+            session.add(
+                ManualPlanResolutionClarificationRecord(
+                    id=uuid4(),
+                    resolution_id=old_resolution.id,
+                    feedback_id=unknown.feedback_id,
+                    relation_kind="corrected",
+                    plan_id=fixture.plan.plan_id,
+                    workspace_id=workspace,
+                    created_at=NOW + timedelta(seconds=1),
+                )
+            )
+            await session.flush()
+
+
+@pytest.mark.asyncio
+async def test_trade_ref_distinguishes_same_parameter_trades(
+    migrated_database: MigratedDatabase,
+) -> None:
+    workspace = uuid4()
+    repository = _plans(migrated_database)
+    _, plan_ref, _ = await _adopt_plan(migrated_database, workspace, build_fixture())
+    await repository.record_feedback(
+        workspace,
+        _feedback(
+            plan_ref,
+            expected_generation=1,
+            exit_quantity=Decimal("0.1"),
+            entry_at=NOW,
+            exit_at=NOW + timedelta(seconds=10),
+            trade_ref="trade-a",
+        ),
+    )
+    await repository.record_feedback(
+        workspace,
+        _feedback(
+            plan_ref,
+            expected_generation=2,
+            exit_quantity=Decimal("0.1"),
+            entry_at=NOW,
+            exit_at=NOW + timedelta(seconds=11),
+            trade_ref="trade-b",
+        ),
+    )
+    complete = await repository.record_feedback(
+        workspace,
+        _feedback(
+            plan_ref,
+            expected_generation=3,
+            entry_at=NOW,
+            exit_at=NOW + timedelta(seconds=20),
+            trade_ref="trade-a",
+        ),
+    )
+    receipt = await repository.resolve_commitment(
+        workspace,
+        CommitmentResolution(
+            request_id=uuid4(),
+            plan_ref=plan_ref,
+            expected_pool_generation=4,
+            kind=CommitmentResolutionKind.CLOSED_AFTER_EXECUTION,
+            user_statement="仅结算 trade-a",
+            reported_fully_closed=True,
+            reported_no_open_orders=True,
+            checked_exchange_state=True,
+            execution_feedback_id=complete.feedback_id,
+        ),
+    )
+    assert receipt.remaining_risk is True
