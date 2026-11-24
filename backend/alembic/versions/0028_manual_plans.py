@@ -1046,6 +1046,7 @@ OR (
         DECLARE
             execution_document jsonb;
             matching_risks integer;
+            candidate_identities integer;
         BEGIN
             IF NEW.kind <> 'closed_after_execution' THEN
                 RETURN NEW;
@@ -1078,6 +1079,27 @@ OR (
                     NEW.declared_corrected_feedback_ids;
             IF matching_risks > 1 THEN
                 RAISE EXCEPTION 'untagged closed basis has multiple risk facts';
+            END IF;
+            EXECUTE format(
+                'SELECT count(DISTINCT COALESCE(f.document->>''trade_ref'', ''untagged'')) '
+                'FROM %I.manual_plan_feedback f '
+                'WHERE f.plan_id = $1 '
+                'AND NOT COALESCE(f.id = ANY($2::uuid[]) '
+                'OR f.id = ANY($3::uuid[]), false) '
+                'AND NOT EXISTS (SELECT 1 FROM %I.manual_plan_resolution_clarifications c '
+                'WHERE c.feedback_id = f.id AND c.relation_kind = ''corrected'') '
+                'AND f.document->>''entry_at'' IS NOT DISTINCT FROM $4 '
+                'AND f.document->>''entry_price'' IS NOT DISTINCT FROM $5 '
+                'AND f.document->>''entry_quantity'' IS NOT DISTINCT FROM $6',
+                TG_TABLE_SCHEMA, TG_TABLE_SCHEMA
+            ) INTO candidate_identities
+              USING NEW.plan_id, NEW.declared_clarified_feedback_ids,
+                    NEW.declared_corrected_feedback_ids,
+                    execution_document->>'entry_at',
+                    execution_document->>'entry_price',
+                    execution_document->>'entry_quantity';
+            IF candidate_identities > 1 THEN
+                RAISE EXCEPTION 'untagged basis has multiple trade identities';
             END IF;
             RETURN NEW;
         END;
@@ -1157,6 +1179,7 @@ OR (
             clarified_ids uuid[];
             corrected_ids uuid[];
             matching_risks integer;
+            candidate_identities integer;
         BEGIN
             IF NEW.resolution_id IS NULL THEN
                 RETURN NEW;
@@ -1193,6 +1216,26 @@ OR (
                     execution_document->>'entry_quantity';
             IF matching_risks > 1 THEN
                 RAISE EXCEPTION 'untagged closed basis has multiple risk facts';
+            END IF;
+            EXECUTE format(
+                'SELECT count(DISTINCT COALESCE(f.document->>''trade_ref'', ''untagged'')) '
+                'FROM %I.manual_plan_feedback f '
+                'WHERE f.plan_id = $1 '
+                'AND NOT COALESCE(f.id = ANY($2::uuid[]) '
+                'OR f.id = ANY($3::uuid[]), false) '
+                'AND NOT EXISTS (SELECT 1 FROM %I.manual_plan_resolution_clarifications c '
+                'WHERE c.feedback_id = f.id AND c.relation_kind = ''corrected'') '
+                'AND f.document->>''entry_at'' IS NOT DISTINCT FROM $4 '
+                'AND f.document->>''entry_price'' IS NOT DISTINCT FROM $5 '
+                'AND f.document->>''entry_quantity'' IS NOT DISTINCT FROM $6',
+                TG_TABLE_SCHEMA, TG_TABLE_SCHEMA
+            ) INTO candidate_identities
+              USING NEW.plan_id, clarified_ids, corrected_ids,
+                    execution_document->>'entry_at',
+                    execution_document->>'entry_price',
+                    execution_document->>'entry_quantity';
+            IF candidate_identities > 1 THEN
+                RAISE EXCEPTION 'untagged basis has multiple trade identities';
             END IF;
             RETURN NEW;
         END;

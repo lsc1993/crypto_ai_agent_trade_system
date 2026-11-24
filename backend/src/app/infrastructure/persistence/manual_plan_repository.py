@@ -1862,6 +1862,26 @@ async def _validate_closed_feedback(
         historical_bases.setdefault(historical_base, set()).add(
             _feedback_identity(historical_feedback)
         )
+    history_entry_max: dict[tuple[object, ...], Decimal] = {}
+    history_exit_max: dict[tuple[object, ...], Decimal] = {}
+    for historical_row in feedback_rows:
+        if historical_row.id in set(clarified_feedback_ids) | set(corrected_feedback_ids):
+            continue
+        try:
+            historical_feedback = ExecutionFeedback.model_validate(historical_row.document)
+        except (ValidationError, ValueError, TypeError):
+            continue
+        identity = _feedback_identity(historical_feedback)
+        if historical_feedback.entry_quantity is not None:
+            history_entry_max[identity] = max(
+                history_entry_max.get(identity, Decimal("0")),
+                historical_feedback.entry_quantity,
+            )
+        if historical_feedback.exit_quantity is not None:
+            history_exit_max[identity] = max(
+                history_exit_max.get(identity, Decimal("0")),
+                historical_feedback.exit_quantity,
+            )
     closed_identity = _feedback_identity(feedback)
     for other_row in feedback_rows:
         if other_row.sequence <= row.sequence:
@@ -1978,10 +1998,7 @@ async def _validate_closed_feedback(
             )
     matched_rows = [*clarified_set, *corrected_set]
     if matched_group is not None:
-        # 检查该组的每笔风险都已被 closed 的退出时间覆盖，并确认数量足够。
-        latest_sequence = -1
-        latest_risk: ManualPlanFeedbackRecord | None = None
-        max_entry_quantity: Decimal | None = None
+        # 检查该组的每笔风险都已被 closed 的退出时间覆盖。
         for risk_row in matched_group:
             risk_feedback_row = await session.get(ManualPlanFeedbackRecord, risk_row.feedback_id)
             if risk_feedback_row is None:
@@ -2012,43 +2029,18 @@ async def _validate_closed_feedback(
                     "平仓依据未覆盖较晚发生的待协调成交",
                     code="plan_closed_feedback_incomplete",
                 )
-            if risk_feedback.entry_quantity is not None and (
-                max_entry_quantity is None or risk_feedback.entry_quantity > max_entry_quantity
-            ):
-                max_entry_quantity = risk_feedback.entry_quantity
-            if risk_row.feedback_sequence > latest_sequence:
-                latest_sequence = risk_row.feedback_sequence
-                latest_risk = risk_feedback_row
-        if latest_risk is None:
+        max_entry = history_entry_max.get(closed_identity)
+        max_exit = history_exit_max.get(closed_identity)
+        if max_entry is not None and feedback.entry_quantity < max_entry:
             raise ManualPlanConflictError(
-                "平仓依据没有可结算的风险事实",
+                "平仓依据未覆盖历史累计入场数量",
                 code="plan_closed_feedback_incomplete",
             )
-        try:
-            latest_feedback = ExecutionFeedback.model_validate(latest_risk.document)
-        except (ValidationError, ValueError, TypeError) as error:
+        if max_exit is not None and feedback.exit_quantity < max_exit:
             raise ManualPlanConflictError(
-                "风险反馈正文不合法",
+                "平仓依据未覆盖历史累计退出数量",
                 code="plan_closed_feedback_incomplete",
-            ) from error
-        # 同一成交的累计进度只取最新剩余量，并用高精度上下文避免默认
-        # Decimal 精度把 1e11 + 1e-18 这类组合误判为足够。
-        entry_quantity = max_entry_quantity
-        if entry_quantity is not None:
-            with localcontext() as context:
-                context.prec = CALCULATION_PRECISION
-                exited = latest_feedback.exit_quantity or Decimal("0")
-                if exited > entry_quantity:
-                    raise ManualPlanConflictError(
-                        "累计退出数量超过已报告入场数量",
-                        code="plan_closed_feedback_incomplete",
-                    )
-                outstanding = entry_quantity - exited
-                if feedback.exit_quantity < outstanding:
-                    raise ManualPlanConflictError(
-                        "平仓依据未解释全部待协调成交数量",
-                        code="plan_closed_feedback_incomplete",
-                    )
+            )
         matched_rows.extend(row.feedback_id for row in matched_group)
     return tuple(dict.fromkeys(matched_rows))
 
