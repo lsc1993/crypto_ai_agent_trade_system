@@ -2038,7 +2038,12 @@ async def _validate_closed_feedback(
             with localcontext() as context:
                 context.prec = CALCULATION_PRECISION
                 exited = latest_feedback.exit_quantity or Decimal("0")
-                outstanding = max(entry_quantity - exited, Decimal("0"))
+                if exited > entry_quantity:
+                    raise ManualPlanConflictError(
+                        "累计退出数量超过已报告入场数量",
+                        code="plan_closed_feedback_incomplete",
+                    )
+                outstanding = entry_quantity - exited
                 if feedback.exit_quantity < outstanding:
                     raise ManualPlanConflictError(
                         "平仓依据未解释全部待协调成交数量",

@@ -630,7 +630,16 @@ def upgrade() -> None:
                     ) AND (risk_document->>'executed')
                         IS DISTINCT FROM 'true' THEN
                         RAISE EXCEPTION 'unknown feedback cannot be corrected';
-                    END IF;
+                        END IF;
+                        IF resolution_kind IN (
+                            'closed_after_execution', 'carried_by_declared_exposure'
+                        ) AND NOT COALESCE(
+                            NEW.feedback_id = ANY(clarified_feedback_ids)
+                            OR NEW.feedback_id = ANY(corrected_feedback_ids),
+                            false
+                        ) AND (risk_document->>'executed') IS DISTINCT FROM 'true' THEN
+                            RAISE EXCEPTION 'unknown risk requires clarification';
+                        END IF;
                     IF resolution_kind = 'closed_after_execution'
                        AND (execution_document->>'trade_ref') IS NULL
                        AND NOT COALESCE(
@@ -645,6 +654,9 @@ def upgrade() -> None:
         'SELECT count(*) FROM %I.manual_plan_risk_feedback rf '
         'JOIN %I.manual_plan_feedback f ON f.id = rf.feedback_id '
         'WHERE rf.plan_id = $1 AND rf.feedback_id = ANY($2::uuid[]) '
+        'AND NOT COALESCE('
+        'rf.feedback_id = ANY($6::uuid[]) '
+        'OR rf.feedback_id = ANY($7::uuid[]), false) '
         'AND f.document->>''entry_at'' IS NOT DISTINCT FROM $3 '
         'AND f.document->>''entry_price'' IS NOT DISTINCT FROM $4 '
         'AND f.document->>''entry_quantity'' IS NOT DISTINCT FROM $5',
@@ -653,7 +665,8 @@ def upgrade() -> None:
       USING NEW.plan_id, settled_feedback_ids,
             execution_document->>'entry_at',
             execution_document->>'entry_price',
-            execution_document->>'entry_quantity';
+            execution_document->>'entry_quantity',
+            clarified_feedback_ids, corrected_feedback_ids;
                         IF same_identity_count > 1 THEN
                             RAISE EXCEPTION 'untagged basis has ambiguous open risk';
                         END IF;
@@ -781,7 +794,16 @@ OR (
                 ) AND (risk_document->>'executed')
                     IS DISTINCT FROM 'true' THEN
                     RAISE EXCEPTION 'unknown feedback cannot be corrected';
-                END IF;
+                    END IF;
+                    IF resolution_kind IN (
+                        'closed_after_execution', 'carried_by_declared_exposure'
+                    ) AND NOT COALESCE(
+                        NEW.feedback_id = ANY(clarified_feedback_ids)
+                        OR NEW.feedback_id = ANY(corrected_feedback_ids),
+                        false
+                    ) AND (risk_document->>'executed') IS DISTINCT FROM 'true' THEN
+                        RAISE EXCEPTION 'unknown risk requires clarification';
+                    END IF;
                 IF resolution_kind = 'closed_after_execution'
                    AND (execution_document->>'trade_ref') IS NULL
                    AND NOT COALESCE(
@@ -796,6 +818,9 @@ OR (
         'SELECT count(*) FROM %I.manual_plan_risk_feedback rf '
         'JOIN %I.manual_plan_feedback f ON f.id = rf.feedback_id '
         'WHERE rf.plan_id = $1 AND rf.feedback_id = ANY($2::uuid[]) '
+        'AND NOT COALESCE('
+        'rf.feedback_id = ANY($6::uuid[]) '
+        'OR rf.feedback_id = ANY($7::uuid[]), false) '
         'AND f.document->>''entry_at'' IS NOT DISTINCT FROM $3 '
         'AND f.document->>''entry_price'' IS NOT DISTINCT FROM $4 '
         'AND f.document->>''entry_quantity'' IS NOT DISTINCT FROM $5',
@@ -804,7 +829,8 @@ OR (
       USING NEW.plan_id, settled_feedback_ids,
             execution_document->>'entry_at',
             execution_document->>'entry_price',
-            execution_document->>'entry_quantity';
+            execution_document->>'entry_quantity',
+            clarified_feedback_ids, corrected_feedback_ids;
                     IF same_identity_count > 1 THEN
                         RAISE EXCEPTION 'untagged basis has ambiguous open risk';
                     END IF;
@@ -1036,7 +1062,9 @@ OR (
                 'SELECT count(*) FROM %I.manual_plan_risk_feedback rf '
                 'JOIN %I.manual_plan_feedback f ON f.id = rf.feedback_id '
                 'WHERE rf.plan_id = $1 '
-                'AND (f.document->>''trade_ref'') IS NULL '
+                'AND NOT COALESCE('
+                'rf.feedback_id = ANY($5::uuid[]) '
+                'OR rf.feedback_id = ANY($6::uuid[]), false) '
                 'AND f.document->>''entry_at'' IS NOT DISTINCT FROM $2 '
                 'AND f.document->>''entry_price'' IS NOT DISTINCT FROM $3 '
                 'AND f.document->>''entry_quantity'' IS NOT DISTINCT FROM $4',
@@ -1045,7 +1073,9 @@ OR (
               USING NEW.plan_id,
                     execution_document->>'entry_at',
                     execution_document->>'entry_price',
-                    execution_document->>'entry_quantity';
+                    execution_document->>'entry_quantity',
+                    NEW.declared_clarified_feedback_ids,
+                    NEW.declared_corrected_feedback_ids;
             IF matching_risks > 1 THEN
                 RAISE EXCEPTION 'untagged closed basis has multiple risk facts';
             END IF;
@@ -1111,6 +1141,70 @@ OR (
         AFTER INSERT ON manual_plan_commitment_resolutions
         DEFERRABLE INITIALLY DEFERRED
         FOR EACH ROW EXECUTE FUNCTION validate_manual_plan_resolution_relations();
+        """
+    )
+
+    # 风险行追加/结算时复核无引用 closed 的最终唯一候选，覆盖跨事务补挂。
+    op.execute(
+        """
+        CREATE FUNCTION validate_untagged_risk_uniqueness()
+        RETURNS trigger
+        LANGUAGE plpgsql
+        AS $$
+        DECLARE
+            resolution_kind varchar(32);
+            execution_document jsonb;
+            clarified_ids uuid[];
+            corrected_ids uuid[];
+            matching_risks integer;
+        BEGIN
+            IF NEW.resolution_id IS NULL THEN
+                RETURN NEW;
+            END IF;
+            EXECUTE format(
+                'SELECT r.kind, f.document, r.declared_clarified_feedback_ids, '
+                'r.declared_corrected_feedback_ids '
+                'FROM %I.manual_plan_commitment_resolutions r '
+                'LEFT JOIN %I.manual_plan_feedback f '
+                'ON f.id = r.execution_feedback_id WHERE r.id = $1',
+                TG_TABLE_SCHEMA, TG_TABLE_SCHEMA
+            ) INTO resolution_kind, execution_document, clarified_ids, corrected_ids
+              USING NEW.resolution_id;
+            IF resolution_kind <> 'closed_after_execution'
+               OR execution_document IS NULL
+               OR (execution_document->>'trade_ref') IS NOT NULL THEN
+                RETURN NEW;
+            END IF;
+            EXECUTE format(
+                'SELECT count(*) FROM %I.manual_plan_risk_feedback rf '
+                'JOIN %I.manual_plan_feedback f ON f.id = rf.feedback_id '
+                'WHERE rf.plan_id = $1 '
+                'AND NOT COALESCE('
+                'rf.feedback_id = ANY($2::uuid[]) '
+                'OR rf.feedback_id = ANY($3::uuid[]), false) '
+                'AND f.document->>''entry_at'' IS NOT DISTINCT FROM $4 '
+                'AND f.document->>''entry_price'' IS NOT DISTINCT FROM $5 '
+                'AND f.document->>''entry_quantity'' IS NOT DISTINCT FROM $6',
+                TG_TABLE_SCHEMA, TG_TABLE_SCHEMA
+            ) INTO matching_risks
+              USING NEW.plan_id, clarified_ids, corrected_ids,
+                    execution_document->>'entry_at',
+                    execution_document->>'entry_price',
+                    execution_document->>'entry_quantity';
+            IF matching_risks > 1 THEN
+                RAISE EXCEPTION 'untagged closed basis has multiple risk facts';
+            END IF;
+            RETURN NEW;
+        END;
+        $$;
+        """
+    )
+    op.execute(
+        """
+        CREATE CONSTRAINT TRIGGER trg_manual_plan_untagged_risk
+        AFTER INSERT OR UPDATE ON manual_plan_risk_feedback
+        DEFERRABLE INITIALLY DEFERRED
+        FOR EACH ROW EXECUTE FUNCTION validate_untagged_risk_uniqueness();
         """
     )
 
