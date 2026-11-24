@@ -1932,12 +1932,14 @@ async def _validate_closed_feedback(
                 "风险反馈正文不合法",
                 code="plan_closed_feedback_incomplete",
             ) from error
-        if risk_feedback.entry_at is None or risk_feedback.entry_quantity is None:
+        identity = _feedback_identity(risk_feedback)
+        if risk_feedback.trade_ref is None and (
+            risk_feedback.entry_at is None or risk_feedback.entry_quantity is None
+        ):
             raise ManualPlanConflictError(
                 "平仓依据未覆盖无入场事实的待协调风险",
                 code="plan_closed_feedback_incomplete",
             )
-        identity = _feedback_identity(risk_feedback)
         groups.setdefault(identity, []).append(risk_row)
         base = (
             risk_feedback.entry_at,
@@ -1988,13 +1990,17 @@ async def _validate_closed_feedback(
                     "风险反馈正文不合法",
                     code="plan_closed_feedback_incomplete",
                 ) from error
-            if risk_feedback.entry_at is None or risk_feedback.entry_quantity is None:
+            if risk_feedback.trade_ref is None and (
+                risk_feedback.entry_at is None or risk_feedback.entry_quantity is None
+            ):
                 raise ManualPlanConflictError(
                     "平仓依据未覆盖无入场事实的待协调风险",
                     code="plan_closed_feedback_incomplete",
                 )
-            if feedback.exit_at < risk_feedback.entry_at or (
-                risk_feedback.exit_at is not None and feedback.exit_at < risk_feedback.exit_at
+            if (
+                risk_feedback.entry_at is not None
+                and (feedback.exit_at < risk_feedback.entry_at)
+                or (risk_feedback.exit_at is not None and feedback.exit_at < risk_feedback.exit_at)
             ):
                 raise ManualPlanConflictError(
                     "平仓依据未覆盖较晚发生的待协调成交",
@@ -2018,20 +2024,16 @@ async def _validate_closed_feedback(
         # 同一成交的累计进度只取最新剩余量，并用高精度上下文避免默认
         # Decimal 精度把 1e11 + 1e-18 这类组合误判为足够。
         entry_quantity = latest_feedback.entry_quantity
-        if entry_quantity is None:
-            raise ManualPlanConflictError(
-                "平仓依据没有可结算的入场数量",
-                code="plan_closed_feedback_incomplete",
-            )
-        with localcontext() as context:
-            context.prec = CALCULATION_PRECISION
-            exited = latest_feedback.exit_quantity or Decimal("0")
-            outstanding = max(entry_quantity - exited, Decimal("0"))
-            if feedback.exit_quantity < outstanding:
-                raise ManualPlanConflictError(
-                    "平仓依据未解释全部待协调成交数量",
-                    code="plan_closed_feedback_incomplete",
-                )
+        if entry_quantity is not None:
+            with localcontext() as context:
+                context.prec = CALCULATION_PRECISION
+                exited = latest_feedback.exit_quantity or Decimal("0")
+                outstanding = max(entry_quantity - exited, Decimal("0"))
+                if feedback.exit_quantity < outstanding:
+                    raise ManualPlanConflictError(
+                        "平仓依据未解释全部待协调成交数量",
+                        code="plan_closed_feedback_incomplete",
+                    )
         matched_rows.extend(row.feedback_id for row in matched_group)
     return tuple(dict.fromkeys(matched_rows))
 

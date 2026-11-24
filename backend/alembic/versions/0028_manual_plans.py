@@ -564,9 +564,13 @@ def upgrade() -> None:
             execution_feedback_sequence integer;
             execution_document jsonb;
             risk_document jsonb;
+            same_identity_count integer;
         BEGIN
             IF TG_OP = 'DELETE' THEN
                 RAISE EXCEPTION 'manual plan risk feedback is immutable';
+            END IF;
+            IF current_setting('transaction_isolation') <> 'read committed' THEN
+                RAISE EXCEPTION 'unsupported transaction isolation level';
             END IF;
             PERFORM pg_advisory_xact_lock(
                 hashtextextended(NEW.plan_id::text, 0)
@@ -626,6 +630,28 @@ def upgrade() -> None:
                     ) AND (risk_document->>'executed')
                         IS DISTINCT FROM 'true' THEN
                         RAISE EXCEPTION 'unknown feedback cannot be corrected';
+                    END IF;
+                    IF resolution_kind = 'closed_after_execution'
+                       AND (execution_document->>'trade_ref') IS NULL THEN
+                        IF (risk_document->>'trade_ref') IS NOT NULL THEN
+                            RAISE EXCEPTION 'untagged basis cannot settle referenced risk';
+                        END IF;
+                        EXECUTE format(
+        'SELECT count(*) FROM %I.manual_plan_risk_feedback rf '
+        'JOIN %I.manual_plan_feedback f ON f.id = rf.feedback_id '
+        'WHERE rf.plan_id = $1 AND rf.feedback_id = ANY($2::uuid[]) '
+        'AND f.document->>''entry_at'' IS NOT DISTINCT FROM $3 '
+        'AND f.document->>''entry_price'' IS NOT DISTINCT FROM $4 '
+        'AND f.document->>''entry_quantity'' IS NOT DISTINCT FROM $5',
+        TG_TABLE_SCHEMA, TG_TABLE_SCHEMA
+    ) INTO same_identity_count
+      USING NEW.plan_id, settled_feedback_ids,
+            execution_document->>'entry_at',
+            execution_document->>'entry_price',
+            execution_document->>'entry_quantity';
+                        IF same_identity_count > 1 THEN
+                            RAISE EXCEPTION 'untagged basis has ambiguous open risk';
+                        END IF;
                     END IF;
                     IF resolution_kind = 'closed_after_execution'
                        AND NOT COALESCE(
@@ -752,6 +778,28 @@ OR (
                     RAISE EXCEPTION 'unknown feedback cannot be corrected';
                 END IF;
                 IF resolution_kind = 'closed_after_execution'
+                   AND (execution_document->>'trade_ref') IS NULL THEN
+                    IF (risk_document->>'trade_ref') IS NOT NULL THEN
+                        RAISE EXCEPTION 'untagged basis cannot settle referenced risk';
+                    END IF;
+                    EXECUTE format(
+        'SELECT count(*) FROM %I.manual_plan_risk_feedback rf '
+        'JOIN %I.manual_plan_feedback f ON f.id = rf.feedback_id '
+        'WHERE rf.plan_id = $1 AND rf.feedback_id = ANY($2::uuid[]) '
+        'AND f.document->>''entry_at'' IS NOT DISTINCT FROM $3 '
+        'AND f.document->>''entry_price'' IS NOT DISTINCT FROM $4 '
+        'AND f.document->>''entry_quantity'' IS NOT DISTINCT FROM $5',
+        TG_TABLE_SCHEMA, TG_TABLE_SCHEMA
+    ) INTO same_identity_count
+      USING NEW.plan_id, settled_feedback_ids,
+            execution_document->>'entry_at',
+            execution_document->>'entry_price',
+            execution_document->>'entry_quantity';
+                    IF same_identity_count > 1 THEN
+                        RAISE EXCEPTION 'untagged basis has ambiguous open risk';
+                    END IF;
+                END IF;
+                IF resolution_kind = 'closed_after_execution'
                    AND NOT COALESCE(
 
                        NEW.feedback_id = ANY(clarified_feedback_ids)
@@ -829,6 +877,9 @@ OR (
             commitment_hold boolean;
             current_resolved_at timestamp with time zone;
         BEGIN
+            IF current_setting('transaction_isolation') <> 'read committed' THEN
+                RAISE EXCEPTION 'unsupported transaction isolation level';
+            END IF;
             PERFORM pg_advisory_xact_lock(
                 hashtextextended(NEW.plan_id::text, 0)
             );
@@ -1066,6 +1117,9 @@ OR (
         BEGIN
             IF TG_OP = 'DELETE' THEN
                 RAISE EXCEPTION 'manual plan commitment is immutable';
+            END IF;
+            IF current_setting('transaction_isolation') <> 'read committed' THEN
+                RAISE EXCEPTION 'unsupported transaction isolation level';
             END IF;
             PERFORM pg_advisory_xact_lock(
                 hashtextextended(NEW.plan_id::text, 0)
