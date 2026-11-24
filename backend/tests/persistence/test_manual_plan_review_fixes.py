@@ -2557,10 +2557,15 @@ async def test_cross_terminal_cannot_reference_earlier_resolution(
     )
     await repository.record_feedback(
         workspace,
-        _feedback(plan_a_ref, expected_generation=3, exit_quantity=Decimal("0.4")),
+        _feedback(
+            plan_a_ref,
+            expected_generation=3,
+            exit_quantity=Decimal("0.4"),
+            trade_ref="trade-a",
+        ),
     )
     complete = await repository.record_feedback(
-        workspace, _feedback(plan_a_ref, expected_generation=4)
+        workspace, _feedback(plan_a_ref, expected_generation=4, trade_ref="trade-a")
     )
     await repository.resolve_commitment(
         workspace,
@@ -2578,7 +2583,12 @@ async def test_cross_terminal_cannot_reference_earlier_resolution(
     )
     await repository.record_feedback(
         workspace,
-        _feedback(plan_a_ref, expected_generation=6, exit_quantity=Decimal("0.4")),
+        _feedback(
+            plan_a_ref,
+            expected_generation=6,
+            exit_quantity=Decimal("0.4"),
+            trade_ref="trade-a",
+        ),
     )
 
     async with factory() as session:

@@ -1933,6 +1933,11 @@ async def _validate_closed_feedback(
                 code="plan_closed_feedback_incomplete",
             ) from error
         identity = _feedback_identity(risk_feedback)
+        if risk_feedback.executed is not True:
+            raise ManualPlanConflictError(
+                "未知执行风险必须先显式澄清",
+                code="plan_closed_feedback_incomplete",
+            )
         if risk_feedback.trade_ref is None and (
             risk_feedback.entry_at is None or risk_feedback.entry_quantity is None
         ):
@@ -1976,6 +1981,7 @@ async def _validate_closed_feedback(
         # 检查该组的每笔风险都已被 closed 的退出时间覆盖，并确认数量足够。
         latest_sequence = -1
         latest_risk: ManualPlanFeedbackRecord | None = None
+        max_entry_quantity: Decimal | None = None
         for risk_row in matched_group:
             risk_feedback_row = await session.get(ManualPlanFeedbackRecord, risk_row.feedback_id)
             if risk_feedback_row is None:
@@ -2006,6 +2012,10 @@ async def _validate_closed_feedback(
                     "平仓依据未覆盖较晚发生的待协调成交",
                     code="plan_closed_feedback_incomplete",
                 )
+            if risk_feedback.entry_quantity is not None and (
+                max_entry_quantity is None or risk_feedback.entry_quantity > max_entry_quantity
+            ):
+                max_entry_quantity = risk_feedback.entry_quantity
             if risk_row.feedback_sequence > latest_sequence:
                 latest_sequence = risk_row.feedback_sequence
                 latest_risk = risk_feedback_row
@@ -2023,7 +2033,7 @@ async def _validate_closed_feedback(
             ) from error
         # 同一成交的累计进度只取最新剩余量，并用高精度上下文避免默认
         # Decimal 精度把 1e11 + 1e-18 这类组合误判为足够。
-        entry_quantity = latest_feedback.entry_quantity
+        entry_quantity = max_entry_quantity
         if entry_quantity is not None:
             with localcontext() as context:
                 context.prec = CALCULATION_PRECISION

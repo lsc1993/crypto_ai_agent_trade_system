@@ -632,7 +632,12 @@ def upgrade() -> None:
                         RAISE EXCEPTION 'unknown feedback cannot be corrected';
                     END IF;
                     IF resolution_kind = 'closed_after_execution'
-                       AND (execution_document->>'trade_ref') IS NULL THEN
+                       AND (execution_document->>'trade_ref') IS NULL
+                       AND NOT COALESCE(
+                           NEW.feedback_id = ANY(clarified_feedback_ids)
+                           OR NEW.feedback_id = ANY(corrected_feedback_ids),
+                           false
+                       ) THEN
                         IF (risk_document->>'trade_ref') IS NOT NULL THEN
                             RAISE EXCEPTION 'untagged basis cannot settle referenced risk';
                         END IF;
@@ -778,7 +783,12 @@ OR (
                     RAISE EXCEPTION 'unknown feedback cannot be corrected';
                 END IF;
                 IF resolution_kind = 'closed_after_execution'
-                   AND (execution_document->>'trade_ref') IS NULL THEN
+                   AND (execution_document->>'trade_ref') IS NULL
+                   AND NOT COALESCE(
+                       NEW.feedback_id = ANY(clarified_feedback_ids)
+                       OR NEW.feedback_id = ANY(corrected_feedback_ids),
+                       false
+                   ) THEN
                     IF (risk_document->>'trade_ref') IS NOT NULL THEN
                         RAISE EXCEPTION 'untagged basis cannot settle referenced risk';
                     END IF;
@@ -997,6 +1007,59 @@ OR (
         CREATE TRIGGER trg_manual_plan_resolution_clarification_validate_insert
         BEFORE INSERT ON manual_plan_resolution_clarifications
         FOR EACH ROW EXECUTE FUNCTION validate_manual_plan_resolution_clarification_insert();
+        """
+    )
+
+    # 无引用 closed 依据在提交时必须只能对应同参数的一条风险事实。
+    op.execute(
+        """
+        CREATE FUNCTION validate_untagged_resolution_uniqueness()
+        RETURNS trigger
+        LANGUAGE plpgsql
+        AS $$
+        DECLARE
+            execution_document jsonb;
+            matching_risks integer;
+        BEGIN
+            IF NEW.kind <> 'closed_after_execution' THEN
+                RETURN NEW;
+            END IF;
+            EXECUTE format(
+                'SELECT document FROM %I.manual_plan_feedback WHERE id = $1',
+                TG_TABLE_SCHEMA
+            ) INTO execution_document USING NEW.execution_feedback_id;
+            IF execution_document IS NULL
+               OR (execution_document->>'trade_ref') IS NOT NULL THEN
+                RETURN NEW;
+            END IF;
+            EXECUTE format(
+                'SELECT count(*) FROM %I.manual_plan_risk_feedback rf '
+                'JOIN %I.manual_plan_feedback f ON f.id = rf.feedback_id '
+                'WHERE rf.plan_id = $1 '
+                'AND (f.document->>''trade_ref'') IS NULL '
+                'AND f.document->>''entry_at'' IS NOT DISTINCT FROM $2 '
+                'AND f.document->>''entry_price'' IS NOT DISTINCT FROM $3 '
+                'AND f.document->>''entry_quantity'' IS NOT DISTINCT FROM $4',
+                TG_TABLE_SCHEMA, TG_TABLE_SCHEMA
+            ) INTO matching_risks
+              USING NEW.plan_id,
+                    execution_document->>'entry_at',
+                    execution_document->>'entry_price',
+                    execution_document->>'entry_quantity';
+            IF matching_risks > 1 THEN
+                RAISE EXCEPTION 'untagged closed basis has multiple risk facts';
+            END IF;
+            RETURN NEW;
+        END;
+        $$;
+        """
+    )
+    op.execute(
+        """
+        CREATE CONSTRAINT TRIGGER trg_manual_plan_untagged_resolution
+        AFTER INSERT ON manual_plan_commitment_resolutions
+        DEFERRABLE INITIALLY DEFERRED
+        FOR EACH ROW EXECUTE FUNCTION validate_untagged_resolution_uniqueness();
         """
     )
 
