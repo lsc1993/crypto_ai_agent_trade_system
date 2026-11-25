@@ -1239,6 +1239,8 @@ T07 提交边界未变：未修改 worker/审计协调器；活动时间在返�
 
 2026-11-25 用户传回第二十四次正式复审结论 `approved`（`reviewed_tip=e270d81`、`reviewed_tree=800eb3b`，报告 `T13-rereview-e270d81.md`）：OO1 已关闭，T13 后端模块及测试库迁移通过，可进入 T14。正式通过范围不含 HTTP、前端、生产装配、业务库迁移及真实账户/交易；T14 仍等待用户明确指令。
 
+2026-11-25 按用户指令将 `t13-manual-plans` fast-forward 合并到 `main`（T13 合并 tip `56b65e6`），本次 main 文档提交推送 `origin/main`。
+
 ### T13 测试证据
 
 | 检查 | 目录 | 命令 | 结果 |
