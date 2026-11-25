@@ -1846,6 +1846,16 @@ async def _validate_closed_feedback(
             )
         ).all()
     )
+    corrected_history_ids = set(
+        (
+            await session.scalars(
+                select(ManualPlanResolutionClarificationRecord.feedback_id).where(
+                    ManualPlanResolutionClarificationRecord.plan_id == plan_id,
+                    ManualPlanResolutionClarificationRecord.relation_kind == "corrected",
+                )
+            )
+        ).all()
+    )
     historical_bases: dict[tuple[object, ...], set[tuple[object, ...]]] = {}
     for historical_row in feedback_rows:
         try:
@@ -1888,7 +1898,9 @@ async def _validate_closed_feedback(
             continue
         if other_row.id == row.id:
             continue
-        if other_row.id in set(clarified_feedback_ids) | set(corrected_feedback_ids):
+        if other_row.id in corrected_history_ids or other_row.id in set(
+            clarified_feedback_ids
+        ) | set(corrected_feedback_ids):
             continue
         try:
             other_feedback = ExecutionFeedback.model_validate(other_row.document)
@@ -1997,6 +2009,20 @@ async def _validate_closed_feedback(
                 code="plan_closed_feedback_incomplete",
             )
     matched_rows = [*clarified_set, *corrected_set]
+    # 历史数量与是否存在普通 open 风险行无关；即使本次只澄清未知，
+    # 同一引用的历史完整数量仍必须被覆盖或显式更正。
+    max_entry = history_entry_max.get(closed_identity)
+    max_exit = history_exit_max.get(closed_identity)
+    if max_entry is not None and feedback.entry_quantity < max_entry:
+        raise ManualPlanConflictError(
+            "平仓依据未覆盖历史累计入场数量",
+            code="plan_closed_feedback_incomplete",
+        )
+    if max_exit is not None and feedback.exit_quantity < max_exit:
+        raise ManualPlanConflictError(
+            "平仓依据未覆盖历史累计退出数量",
+            code="plan_closed_feedback_incomplete",
+        )
     if matched_group is not None:
         # 检查该组的每笔风险都已被 closed 的退出时间覆盖。
         for risk_row in matched_group:
@@ -2029,18 +2055,6 @@ async def _validate_closed_feedback(
                     "平仓依据未覆盖较晚发生的待协调成交",
                     code="plan_closed_feedback_incomplete",
                 )
-        max_entry = history_entry_max.get(closed_identity)
-        max_exit = history_exit_max.get(closed_identity)
-        if max_entry is not None and feedback.entry_quantity < max_entry:
-            raise ManualPlanConflictError(
-                "平仓依据未覆盖历史累计入场数量",
-                code="plan_closed_feedback_incomplete",
-            )
-        if max_exit is not None and feedback.exit_quantity < max_exit:
-            raise ManualPlanConflictError(
-                "平仓依据未覆盖历史累计退出数量",
-                code="plan_closed_feedback_incomplete",
-            )
         matched_rows.extend(row.feedback_id for row in matched_group)
     return tuple(dict.fromkeys(matched_rows))
 

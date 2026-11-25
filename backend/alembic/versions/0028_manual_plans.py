@@ -1063,13 +1063,15 @@ OR (
                 'SELECT count(*) FROM %I.manual_plan_risk_feedback rf '
                 'JOIN %I.manual_plan_feedback f ON f.id = rf.feedback_id '
                 'WHERE rf.plan_id = $1 '
+                'AND NOT EXISTS (SELECT 1 FROM %I.manual_plan_resolution_clarifications c '
+                'WHERE c.feedback_id = rf.feedback_id AND c.relation_kind = ''corrected'') '
                 'AND NOT COALESCE('
                 'rf.feedback_id = ANY($5::uuid[]) '
                 'OR rf.feedback_id = ANY($6::uuid[]), false) '
                 'AND f.document->>''entry_at'' IS NOT DISTINCT FROM $2 '
                 'AND f.document->>''entry_price'' IS NOT DISTINCT FROM $3 '
                 'AND f.document->>''entry_quantity'' IS NOT DISTINCT FROM $4',
-                TG_TABLE_SCHEMA, TG_TABLE_SCHEMA
+                TG_TABLE_SCHEMA, TG_TABLE_SCHEMA, TG_TABLE_SCHEMA
             ) INTO matching_risks
               USING NEW.plan_id,
                     execution_document->>'entry_at',
@@ -1081,7 +1083,8 @@ OR (
                 RAISE EXCEPTION 'untagged closed basis has multiple risk facts';
             END IF;
             EXECUTE format(
-                'SELECT count(DISTINCT COALESCE(f.document->>''trade_ref'', ''untagged'')) '
+                'SELECT count(DISTINCT CASE WHEN f.document->>''trade_ref'' IS NULL '
+                'THEN ''null'' ELSE ''ref:'' || (f.document->>''trade_ref'') END) '
                 'FROM %I.manual_plan_feedback f '
                 'WHERE f.plan_id = $1 '
                 'AND NOT COALESCE(f.id = ANY($2::uuid[]) '
@@ -1202,13 +1205,15 @@ OR (
                 'SELECT count(*) FROM %I.manual_plan_risk_feedback rf '
                 'JOIN %I.manual_plan_feedback f ON f.id = rf.feedback_id '
                 'WHERE rf.plan_id = $1 '
+                'AND NOT EXISTS (SELECT 1 FROM %I.manual_plan_resolution_clarifications c '
+                'WHERE c.feedback_id = rf.feedback_id AND c.relation_kind = ''corrected'') '
                 'AND NOT COALESCE('
                 'rf.feedback_id = ANY($2::uuid[]) '
                 'OR rf.feedback_id = ANY($3::uuid[]), false) '
                 'AND f.document->>''entry_at'' IS NOT DISTINCT FROM $4 '
                 'AND f.document->>''entry_price'' IS NOT DISTINCT FROM $5 '
                 'AND f.document->>''entry_quantity'' IS NOT DISTINCT FROM $6',
-                TG_TABLE_SCHEMA, TG_TABLE_SCHEMA
+                TG_TABLE_SCHEMA, TG_TABLE_SCHEMA, TG_TABLE_SCHEMA
             ) INTO matching_risks
               USING NEW.plan_id, clarified_ids, corrected_ids,
                     execution_document->>'entry_at',
@@ -1218,7 +1223,8 @@ OR (
                 RAISE EXCEPTION 'untagged closed basis has multiple risk facts';
             END IF;
             EXECUTE format(
-                'SELECT count(DISTINCT COALESCE(f.document->>''trade_ref'', ''untagged'')) '
+                'SELECT count(DISTINCT CASE WHEN f.document->>''trade_ref'' IS NULL '
+                'THEN ''null'' ELSE ''ref:'' || (f.document->>''trade_ref'') END) '
                 'FROM %I.manual_plan_feedback f '
                 'WHERE f.plan_id = $1 '
                 'AND NOT COALESCE(f.id = ANY($2::uuid[]) '
