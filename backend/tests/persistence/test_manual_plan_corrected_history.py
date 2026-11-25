@@ -14,6 +14,9 @@ import pytest
 from sqlalchemy import func, insert, select, update
 from sqlalchemy.exc import DBAPIError
 
+from app.infrastructure.persistence.manual_plan_repository import (
+    SqlAlchemyManualPlanRepository,
+)
 from app.infrastructure.persistence.models.manual_plans import (
     ManualPlanCommitmentRecord,
     ManualPlanCommitmentResolutionRecord,
@@ -28,11 +31,11 @@ from app.trade_planning.commitments import (
     CommitmentResolutionReceipt,
 )
 from app.trade_planning.contracts import PlanCommitmentState, PlanReadiness
-from app.trade_planning.feedback import ExecutionFeedback
+from app.trade_planning.feedback import ExecutionFeedback, PlanningFeedbackReceipt
 from app.trade_planning.ports import ManualPlanConflictError
 from tests.conftest import MigratedDatabase
 from tests.persistence.manual_plan_support import SQL_NOW as NOW
-from tests.persistence.manual_plan_support import build_fixture
+from tests.persistence.manual_plan_support import PlanFixture, build_fixture
 from tests.persistence.manual_plan_support import build_sql_request as build_request
 from tests.persistence.test_manual_plan_review_fixes import (
     _adopt_plan,  # pyright: ignore[reportPrivateUsage]
@@ -148,6 +151,302 @@ def _resolution_for(
     matches = [row for row in resolutions if row.request_id == request_id]
     assert len(matches) == 1
     return matches[0]
+
+
+# OO1 场景准备：释放计划 -> 记录 A 的迟到完整反馈 -> 用 B 平仓并正式更正 A
+# -> 记录引用 A 的未知反馈。返回更正依据、原更正请求/回执和当前未知风险。
+async def _prepare_corrected_unknown_scenario(
+    database: MigratedDatabase,
+    *,
+    workspace_id: UUID,
+    repository: SqlAlchemyManualPlanRepository,
+) -> tuple[
+    ArtifactRef,
+    PlanFixture,
+    PlanningFeedbackReceipt,
+    CommitmentResolution,
+    CommitmentResolutionReceipt,
+    PlanningFeedbackReceipt,
+]:
+    _, plan_ref, fixture = await _adopt_plan(database, workspace_id, build_fixture())
+    release = CommitmentResolution(
+        request_id=uuid4(),
+        plan_ref=plan_ref,
+        expected_pool_generation=1,
+        kind=CommitmentResolutionKind.UNEXECUTED_NO_ORDERS,
+        user_statement="A 未执行且无挂单",
+        reported_unexecuted=True,
+        reported_no_open_orders=True,
+        checked_exchange_state=True,
+    )
+    await repository.resolve_commitment(workspace_id, release)
+    corrected = await repository.record_feedback(
+        workspace_id,
+        _feedback(
+            plan_ref,
+            expected_generation=2,
+            entry_at=NOW + timedelta(seconds=2),
+            exit_at=NOW + timedelta(seconds=12),
+            trade_ref="trade-a",
+        ),
+    )
+    other = await repository.record_feedback(
+        workspace_id,
+        _feedback(
+            plan_ref,
+            expected_generation=3,
+            entry_at=NOW + timedelta(seconds=3),
+            exit_at=NOW + timedelta(seconds=15),
+            trade_ref="trade-b",
+        ),
+    )
+    correction = _close(
+        plan_ref,
+        expected_generation=4,
+        execution_feedback_id=other.feedback_id,
+        corrected_feedback_ids=(corrected.feedback_id,),
+    )
+    correction_receipt = await repository.resolve_commitment(workspace_id, correction)
+    unknown = await repository.record_feedback(
+        workspace_id,
+        _unknown(plan_ref, expected_generation=5, trade_ref="trade-a"),
+    )
+    return plan_ref, fixture, corrected, correction, correction_receipt, unknown
+
+
+# 仅用于数据库回归：模拟具有表写权限的调用方直接提交同一业务事实。
+# 不经过仓储的 corrected 依据检查，验证数据库自身在提交时的约束。
+async def _direct_close_resolution(
+    database: MigratedDatabase,
+    *,
+    workspace_id: UUID,
+    plan_id: UUID,
+    execution_feedback_id: UUID,
+    clarified_feedback_id: UUID,
+    pool_generation: int,
+) -> UUID:
+    timestamp = NOW + timedelta(seconds=41)
+    async with database.session_factory() as session, session.begin():
+        commitment = await session.scalar(
+            select(ManualPlanCommitmentRecord).where(
+                ManualPlanCommitmentRecord.workspace_id == workspace_id,
+                ManualPlanCommitmentRecord.plan_id == plan_id,
+            )
+        )
+        assert commitment is not None
+        resolution_id = uuid4()
+        await session.execute(
+            insert(ManualPlanCommitmentResolutionRecord).values(
+                id=resolution_id,
+                workspace_id=workspace_id,
+                pool_id=commitment.pool_id,
+                commitment_id=commitment.id,
+                plan_id=plan_id,
+                sequence=3,
+                request_id=uuid4(),
+                request_sha256="c" * 64,
+                kind=CommitmentResolutionKind.CLOSED_AFTER_EXECUTION.value,
+                user_statement="直接写库验证已更正依据",
+                pool_generation=pool_generation,
+                execution_feedback_id=execution_feedback_id,
+                clarified_feedback_id=clarified_feedback_id,
+                declared_settled_feedback_ids=[clarified_feedback_id],
+                declared_clarified_feedback_ids=[clarified_feedback_id],
+                remaining_risk=False,
+                created_at=timestamp,
+            )
+        )
+        await session.flush()
+        await session.execute(
+            update(ManualPlanRiskFeedbackRecord)
+            .where(ManualPlanRiskFeedbackRecord.feedback_id == clarified_feedback_id)
+            .values(resolution_id=resolution_id, resolved_at=timestamp)
+        )
+        await session.execute(
+            insert(ManualPlanResolutionClarificationRecord).values(
+                id=uuid4(),
+                resolution_id=resolution_id,
+                feedback_id=clarified_feedback_id,
+                relation_kind="clarified",
+                plan_id=plan_id,
+                workspace_id=workspace_id,
+                created_at=timestamp,
+            )
+        )
+        await session.execute(
+            update(ManualPlanCommitmentRecord)
+            .where(ManualPlanCommitmentRecord.id == commitment.id)
+            .values(
+                resolution_id=resolution_id,
+                resolved_at=timestamp,
+                resolution_kind=CommitmentResolutionKind.CLOSED_AFTER_EXECUTION.value,
+                state=PlanCommitmentState.RESOLVED_AFTER_EXECUTION.value,
+                risk_hold=False,
+                risk_hold_feedback_id=None,
+                risk_hold_feedback_sequence=None,
+                updated_at=timestamp,
+            )
+        )
+        await session.execute(
+            update(PlanningPoolRecord)
+            .where(PlanningPoolRecord.id == commitment.pool_id)
+            .values(generation=pool_generation, updated_at=timestamp)
+        )
+    return resolution_id
+
+
+# OO1 反向：直接 SQL 事务以历史更正 A 为新平仓依据必须整体回滚。
+# 池代次、未知风险、hold、处理和澄清关联数量保持原值，下一计划继续阻断。
+@pytest.mark.asyncio
+async def test_database_rejects_corrected_close_basis(
+    migrated_database: MigratedDatabase,
+) -> None:
+    workspace_id = uuid4()
+    repository = _plans(migrated_database)
+    (
+        plan_ref,
+        fixture,
+        corrected,
+        correction,
+        correction_receipt,
+        unknown,
+    ) = await _prepare_corrected_unknown_scenario(
+        migrated_database,
+        workspace_id=workspace_id,
+        repository=repository,
+    )
+
+    command = _close(
+        plan_ref,
+        expected_generation=6,
+        execution_feedback_id=corrected.feedback_id,
+        clarified_feedback_ids=(unknown.feedback_id,),
+    )
+    with pytest.raises(ManualPlanConflictError) as error:
+        await repository.resolve_commitment(workspace_id, command)
+    assert error.value.code == "plan_closed_feedback_incomplete"
+
+    (
+        commitment_before,
+        pool_before,
+        open_before,
+        resolutions_before,
+        relations_before,
+    ) = await _snapshot(
+        migrated_database,
+        workspace_id=workspace_id,
+        plan_id=fixture.plan.plan_id,
+    )
+    assert pool_before.generation == 6
+    assert commitment_before.risk_hold is True
+    assert commitment_before.risk_hold_feedback_id == unknown.feedback_id
+    assert open_before == [unknown.feedback_id]
+    assert len(resolutions_before) == 2
+    assert {(row.feedback_id, row.relation_kind) for row in relations_before} == {
+        (corrected.feedback_id, "corrected")
+    }
+
+    with pytest.raises(DBAPIError, match="corrected feedback cannot be a new close basis"):
+        await _direct_close_resolution(
+            migrated_database,
+            workspace_id=workspace_id,
+            plan_id=fixture.plan.plan_id,
+            execution_feedback_id=corrected.feedback_id,
+            clarified_feedback_id=unknown.feedback_id,
+            pool_generation=7,
+        )
+
+    commitment_after, pool_after, open_after, resolutions_after, relations_after = await _snapshot(
+        migrated_database,
+        workspace_id=workspace_id,
+        plan_id=fixture.plan.plan_id,
+    )
+    assert pool_after.generation == 6
+    assert commitment_after.risk_hold is True
+    assert commitment_after.risk_hold_feedback_id == unknown.feedback_id
+    assert open_after == [unknown.feedback_id]
+    assert {row.id for row in resolutions_after} == {row.id for row in resolutions_before}
+    assert {(row.feedback_id, row.relation_kind) for row in relations_after} == {
+        (corrected.feedback_id, "corrected")
+    }
+
+    # 下一计划仍被未协调风险阻断。
+    blocked_fixture = build_fixture(request=build_request(refs_generation=6))
+    await _adopt_plan(migrated_database, workspace_id, blocked_fixture, seed=False)
+    blocked_view = await repository.read(workspace_id, blocked_fixture.plan.plan_id)
+    assert blocked_view is not None and blocked_view.adoption is None
+    assert blocked_view.readiness is not PlanReadiness.READY_FOR_MANUAL_EXECUTION
+
+    # 原更正请求仍按原请求键返回首次回执。
+    assert await repository.resolve_commitment(workspace_id, correction) == correction_receipt
+
+
+# OO1 正向：换成本轮新收到的有效完整反馈后，数据库事务可以结算并恢复采纳。
+# 原更正关联保留，原更正请求仍返回首次回执。
+@pytest.mark.asyncio
+async def test_database_accepts_fresh_close_basis(
+    migrated_database: MigratedDatabase,
+) -> None:
+    workspace_id = uuid4()
+    repository = _plans(migrated_database)
+    (
+        plan_ref,
+        fixture,
+        corrected,
+        correction,
+        correction_receipt,
+        unknown,
+    ) = await _prepare_corrected_unknown_scenario(
+        migrated_database,
+        workspace_id=workspace_id,
+        repository=repository,
+    )
+    fresh = await repository.record_feedback(
+        workspace_id,
+        _feedback(
+            plan_ref,
+            expected_generation=6,
+            entry_at=NOW + timedelta(seconds=2),
+            exit_at=NOW + timedelta(seconds=25),
+            trade_ref="trade-a",
+        ),
+    )
+    assert fresh.pool_generation == 7
+
+    resolution_id = await _direct_close_resolution(
+        migrated_database,
+        workspace_id=workspace_id,
+        plan_id=fixture.plan.plan_id,
+        execution_feedback_id=fresh.feedback_id,
+        clarified_feedback_id=unknown.feedback_id,
+        pool_generation=8,
+    )
+
+    commitment, pool, open_risk_ids, resolutions, relations = await _snapshot(
+        migrated_database,
+        workspace_id=workspace_id,
+        plan_id=fixture.plan.plan_id,
+    )
+    assert pool.generation == 8
+    assert open_risk_ids == []
+    assert commitment.risk_hold is False
+    resolution = next(row for row in resolutions if row.id == resolution_id)
+    assert resolution.execution_feedback_id == fresh.feedback_id
+    assert resolution.declared_settled_feedback_ids == [unknown.feedback_id]
+    assert resolution.declared_clarified_feedback_ids == [unknown.feedback_id]
+    assert {(row.feedback_id, row.relation_kind) for row in relations} == {
+        (corrected.feedback_id, "corrected"),
+        (unknown.feedback_id, "clarified"),
+    }
+    assert await repository.resolve_commitment(workspace_id, correction) == correction_receipt
+
+    # 合法结算推进到代次 8 后，下一计划应能通过正常入口采纳。
+    adopted_fixture = build_fixture(request=build_request(refs_generation=8))
+    await _adopt_plan(migrated_database, workspace_id, adopted_fixture, seed=False)
+    adopted_view = await repository.read(workspace_id, adopted_fixture.plan.plan_id)
+    assert adopted_view is not None and adopted_view.adoption is not None
+    assert adopted_view.commitment is not None
+    assert adopted_view.commitment.state is PlanCommitmentState.ACTIVE
 
 
 # NN1：已正式更正的 A 完整反馈不能再充当后续新结算的平仓依据。

@@ -1169,6 +1169,46 @@ OR (
         """
     )
 
+    # 已正式更正的反馈不能再次成为新 closed 处理的依据。正常仓储在写入前拒绝；
+    # 这一层防止直接表写绕过领域校验。更正关联在 resolution 之后插入，必须用
+    # 延迟约束在提交时读取同一事务的最终关联，才能同时覆盖跨事务和同事务顺序。
+    op.execute(
+        """
+        CREATE FUNCTION validate_closed_resolution_basis_not_corrected()
+        RETURNS trigger
+        LANGUAGE plpgsql
+        AS $$
+        DECLARE
+            corrected_count integer;
+        BEGIN
+            IF NEW.kind <> 'closed_after_execution'
+               OR NEW.execution_feedback_id IS NULL THEN
+                RETURN NEW;
+            END IF;
+            EXECUTE format(
+                'SELECT count(*) FROM %I.manual_plan_resolution_clarifications '
+                'WHERE feedback_id = $1 AND plan_id = $2 AND workspace_id = $3 '
+                'AND relation_kind = ''corrected''',
+                TG_TABLE_SCHEMA
+            ) INTO corrected_count
+              USING NEW.execution_feedback_id, NEW.plan_id, NEW.workspace_id;
+            IF corrected_count > 0 THEN
+                RAISE EXCEPTION 'corrected feedback cannot be a new close basis';
+            END IF;
+            RETURN NEW;
+        END;
+        $$;
+        """
+    )
+    op.execute(
+        """
+        CREATE CONSTRAINT TRIGGER trg_manual_plan_closed_basis_not_corrected
+        AFTER INSERT ON manual_plan_commitment_resolutions
+        DEFERRABLE INITIALLY DEFERRED
+        FOR EACH ROW EXECUTE FUNCTION validate_closed_resolution_basis_not_corrected();
+        """
+    )
+
     # 风险行追加/结算时复核无引用 closed 的最终唯一候选，覆盖跨事务补挂。
     op.execute(
         """
