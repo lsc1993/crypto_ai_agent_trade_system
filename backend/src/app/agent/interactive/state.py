@@ -9,7 +9,7 @@ from uuid import UUID
 
 from pydantic import Field, field_validator, model_validator
 
-from app.agent_runs.segments import SegmentOutcomeKind
+from app.agent_runs.segments import PlanAdoptionProposal, SegmentOutcomeKind
 from app.shared.agent_types import AgentModel, ArtifactRef
 
 _SAFE_REASON = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
@@ -35,6 +35,7 @@ class InteractiveGraphState(AgentModel):
     safe_reason: str | None = None
     preparing_interaction_id: UUID | None = None
     artifact_refs: tuple[ArtifactRef, ...] = Field(default=(), max_length=32)
+    plan_proposal: PlanAdoptionProposal | None = None
 
     @field_validator("safe_reason")
     @classmethod
@@ -63,6 +64,8 @@ class InteractiveGraphState(AgentModel):
             raise ValueError("等待结果必须有 preparing 待办，其他结果不能携带")
         if self.outcome_kind is SegmentOutcomeKind.DEGRADED and self.safe_reason is None:
             raise ValueError("降级结果必须提供安全原因")
+        if self.plan_proposal is not None and self.outcome_kind is not SegmentOutcomeKind.COMPLETED:
+            raise ValueError("只有完成片段可以携带计划采纳提案")
         if self.outcome_kind is None and (self.safe_reason or self.artifact_refs):
             raise ValueError("未形成结果前不能携带原因或产物引用")
         return self

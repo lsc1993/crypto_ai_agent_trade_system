@@ -16,7 +16,11 @@ from sqlalchemy import cast as sql_cast
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.agent.interactive.context import ContextManifest
+from app.agent.interactive.context import (
+    ContextHistory,
+    ContextManifest,
+    ContextUserMessage,
+)
 from app.agent_runs.contracts import (
     RUNNABLE_CAPACITY,
     RUNNABLE_RUN_STATUSES,
@@ -37,10 +41,12 @@ from app.agent_runs.events import (
     appendable_event,
     build_enqueue_events,
 )
+from app.agent_runs.messages import MessageKind
 from app.agent_runs.segments import RunFence, graph_namespace
 from app.infrastructure.persistence.models.agent_interactions import (
     AgentInteractionRecord,
     AgentRunCancelRequestRecord,
+    AgentUserMessageRecord,
 )
 from app.infrastructure.persistence.models.agent_runs import (
     AgentArtifactRecord,
@@ -53,8 +59,16 @@ from app.infrastructure.persistence.models.agent_runs import (
     AgentThreadRecord,
 )
 from app.infrastructure.persistence.models.agent_segments import AgentSegmentRecord
+from app.reports.interactive import PUBLIC_ARTIFACT_TYPES, StoredInteractiveArtifact
 from app.research.evidence import EvidenceEpoch
-from app.shared.agent_types import ArtifactRef, ProductKey, require_utc, sha256_json
+from app.shared.agent_types import (
+    ArtifactRef,
+    JsonObject,
+    ProductKey,
+    VersionRef,
+    require_utc,
+    sha256_json,
+)
 
 _MAX_EVENT_PAGE = 100
 
@@ -213,6 +227,46 @@ class SqlAlchemyAgentRunRepository:
         except SQLAlchemyError:
             raise AgentRunError("storage_unavailable") from None
 
+    # 按工作台分页列出任务快照；每项仍通过同一安全投影重建，不直接序列化 ORM 行。
+    async def list_runs(
+        self,
+        workspace_id: UUID,
+        *,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> tuple[tuple[RunSnapshot, ...], int]:
+        if page < 1 or not 1 <= page_size <= 100:
+            raise AgentRunError("invalid_event_page")
+        try:
+            async with self._factory() as session:
+                total = await session.scalar(
+                    select(func.count())
+                    .select_from(AgentRunRecord)
+                    .where(AgentRunRecord.workspace_id == workspace_id)
+                )
+                ids = list(
+                    (
+                        await session.scalars(
+                            select(AgentRunRecord.id)
+                            .where(AgentRunRecord.workspace_id == workspace_id)
+                            .order_by(AgentRunRecord.created_at.desc(), AgentRunRecord.id.desc())
+                            .offset((page - 1) * page_size)
+                            .limit(page_size)
+                        )
+                    ).all()
+                )
+                snapshots: list[RunSnapshot] = []
+                for run_id in ids:
+                    snapshot = await _load_snapshot(session, workspace_id, run_id)
+                    if snapshot is None:
+                        raise AgentRunError("integrity_violation")
+                    snapshots.append(snapshot)
+                return tuple(snapshots), int(total or 0)
+        except AgentRunError:
+            raise
+        except SQLAlchemyError:
+            raise AgentRunError("storage_unavailable") from None
+
     # 按任务内序号读取安全事件；先校验任务归属，再返回游标分页。
     async def list_events(
         self,
@@ -254,6 +308,65 @@ class SqlAlchemyAgentRunRepository:
             raise
         except SQLAlchemyError:
             raise AgentRunError("storage_unavailable") from None
+
+    # 读取已应用用户消息历史；摘要/工具轮次当前没有独立持久表，明确返回空而不是伪造历史。
+    async def load_context_history(
+        self,
+        fence: RunFence,
+        *,
+        applied_seq: int,
+    ) -> ContextHistory:
+        if applied_seq < 0:
+            raise AgentRunError("invalid_message")
+        try:
+            async with self._factory() as session:
+                run = await session.get(AgentRunRecord, fence.run_id)
+                if (
+                    run is None
+                    or run.workspace_id != fence.workspace_id
+                    or run.revision != fence.revision
+                ):
+                    raise AgentRunError("run_state_conflict")
+                rows = list(
+                    (
+                        await session.scalars(
+                            select(AgentUserMessageRecord)
+                            .where(
+                                AgentUserMessageRecord.workspace_id == fence.workspace_id,
+                                AgentUserMessageRecord.run_id == fence.run_id,
+                                AgentUserMessageRecord.sequence <= applied_seq,
+                                AgentUserMessageRecord.applied_at.is_not(None),
+                            )
+                            .order_by(AgentUserMessageRecord.sequence)
+                        )
+                    ).all()
+                )
+                messages: list[ContextUserMessage] = []
+                for row in rows:
+                    planning_ref = (
+                        None
+                        if row.planning_ref is None
+                        else VersionRef.model_validate(row.planning_ref)
+                    )
+                    messages.append(
+                        ContextUserMessage(
+                            sequence=row.sequence,
+                            kind=MessageKind(row.kind),
+                            text=row.text,
+                            planning_ref=planning_ref,
+                        )
+                    )
+                return ContextHistory(messages=tuple(messages))
+        except AgentRunError:
+            raise
+        except (ValidationError, ValueError, TypeError) as error:
+            raise AgentRunError("integrity_violation") from error
+        except SQLAlchemyError:
+            raise AgentRunError("storage_unavailable") from None
+
+    # ContextHistoryReader 端口别名；保持与 T08 协议同名，调用方不依赖具体方法名。
+    async def load(self, fence: RunFence, *, applied_seq: int) -> ContextHistory:
+        return await self.load_context_history(fence, applied_seq=applied_seq)
 
     # 取消任务：queued/等待态立即终态；running 只置取消标记，由 worker 在边界停止。
     # 请求键在同一工作台内幂等；取消不能重新打开已终态任务，也不操作交易所订单。
@@ -617,7 +730,128 @@ class SqlAlchemyAgentRunRepository:
         except (SQLAlchemyError, ValidationError):
             raise AgentRunError("storage_unavailable") from None
 
-    # 读取内部 context manifest；重新计算文档指纹并拒绝被改写/跨类型/归属不一致的 artifact。
+    # 保存业务产物（市场报告/决策）；只接受公开类型，内部 context_manifest 走独立入口。
+    # 产物 ID 由 run/revision/type/正文指纹稳定派生，重放相同内容返回同一引用。
+    async def save_business_artifact(
+        self,
+        fence: RunFence,
+        *,
+        artifact_type: str,
+        quality: str | None,
+        document: JsonObject,
+    ) -> ArtifactRef:
+        if artifact_type not in PUBLIC_ARTIFACT_TYPES:
+            raise AgentRunError("integrity_violation")
+        if quality not in {None, "complete", "degraded", "unknown"}:
+            raise AgentRunError("integrity_violation")
+        payload = document
+        try:
+            digest = sha256_json(payload)
+        except TypeError as error:
+            raise AgentRunError("integrity_violation") from error
+        artifact_id = uuid5(
+            NAMESPACE_URL,
+            f"business-artifact:{fence.run_id}:{fence.revision}:{artifact_type}:{digest}",
+        )
+        try:
+            async with self._factory() as session, session.begin():
+                await _lock_live_fence(session, fence)
+                existing = await session.get(AgentArtifactRecord, artifact_id)
+                if existing is not None:
+                    if (
+                        existing.workspace_id != fence.workspace_id
+                        or existing.run_id != fence.run_id
+                        or existing.revision != fence.revision
+                        or existing.artifact_type != artifact_type
+                        or existing.quality != quality
+                        or existing.sha256 != digest
+                    ):
+                        raise AgentRunError("integrity_violation")
+                    return ArtifactRef(artifact_id=artifact_id, sha256=digest)
+                session.add(
+                    AgentArtifactRecord(
+                        id=artifact_id,
+                        workspace_id=fence.workspace_id,
+                        run_id=fence.run_id,
+                        revision=fence.revision,
+                        artifact_type=artifact_type,
+                        quality=quality,
+                        sha256=digest,
+                        document=cast(dict[str, object], payload),
+                        parent_artifact_id=None,
+                        created_at=self._now(),
+                    )
+                )
+                await session.flush()
+                return ArtifactRef(artifact_id=artifact_id, sha256=digest)
+        except AgentRunError:
+            raise
+        except IntegrityError:
+            existing = await self._load_artifact_row(
+                fence.workspace_id,
+                fence.run_id,
+                artifact_id,
+            )
+            if (
+                existing is not None
+                and existing.artifact_type == artifact_type
+                and existing.sha256 == digest
+            ):
+                return ArtifactRef(artifact_id=artifact_id, sha256=digest)
+            raise AgentRunError("integrity_violation") from None
+        except SQLAlchemyError:
+            raise AgentRunError("storage_unavailable") from None
+
+    # 列出公开业务产物；内部 context_manifest 永不返回。复算正文指纹并重建安全投影。
+    async def list_business_artifacts(
+        self,
+        workspace_id: UUID,
+        run_id: UUID,
+    ) -> tuple[StoredInteractiveArtifact, ...]:
+        try:
+            async with self._factory() as session:
+                owned = await session.scalar(
+                    select(AgentRunRecord.id).where(
+                        AgentRunRecord.id == run_id,
+                        AgentRunRecord.workspace_id == workspace_id,
+                    )
+                )
+                if owned is None:
+                    raise AgentRunError("run_not_found")
+                rows = list(
+                    (
+                        await session.scalars(
+                            select(AgentArtifactRecord)
+                            .where(
+                                AgentArtifactRecord.workspace_id == workspace_id,
+                                AgentArtifactRecord.run_id == run_id,
+                                AgentArtifactRecord.artifact_type.in_(PUBLIC_ARTIFACT_TYPES),
+                            )
+                            .order_by(AgentArtifactRecord.created_at, AgentArtifactRecord.id)
+                        )
+                    ).all()
+                )
+                return tuple(_stored_artifact(row) for row in rows)
+        except AgentRunError:
+            raise
+        except SQLAlchemyError:
+            raise AgentRunError("storage_unavailable") from None
+
+    async def _load_artifact_row(
+        self,
+        workspace_id: UUID,
+        run_id: UUID,
+        artifact_id: UUID,
+    ) -> AgentArtifactRecord | None:
+        async with self._factory() as session:
+            return await session.scalar(
+                select(AgentArtifactRecord).where(
+                    AgentArtifactRecord.id == artifact_id,
+                    AgentArtifactRecord.workspace_id == workspace_id,
+                    AgentArtifactRecord.run_id == run_id,
+                )
+            )
+
     # 读取端不能只验证 SHA；行 workspace/run/revision 与文档、引用证据必须同时一致。
     async def load_context_manifest(
         self,
@@ -1009,6 +1243,26 @@ def _event_from_row(row: AgentRunEventRecord) -> RunEvent:
             projection_version=row.projection_version,
         )
     except (ValueError, ValidationError, TypeError) as error:
+        raise AgentRunError("integrity_violation") from error
+
+
+# 解析公开业务产物行；未知/内部类型、指纹不一致都按完整性错误拒绝。
+def _stored_artifact(row: AgentArtifactRecord) -> StoredInteractiveArtifact:
+    if row.artifact_type not in PUBLIC_ARTIFACT_TYPES:
+        raise AgentRunError("integrity_violation")
+    try:
+        return StoredInteractiveArtifact(
+            artifact_id=row.id,
+            workspace_id=row.workspace_id,
+            run_id=row.run_id,
+            revision=row.revision,
+            artifact_type=row.artifact_type,
+            quality=row.quality,
+            sha256=row.sha256,
+            document=cast(dict[str, JsonValue], row.document),
+            created_at=row.created_at,
+        )
+    except (ValidationError, ValueError, TypeError) as error:
         raise AgentRunError("integrity_violation") from error
 
 

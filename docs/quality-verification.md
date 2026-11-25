@@ -89,6 +89,16 @@ uv run pytest tests/persistence/test_technical_worker_recovery.py tests/tooling/
 
 实际子进程测试使用阻塞执行器证明 worker/SQL 崩溃恢复；完整模型适配器/Harness 链由其他用例证明。新浏览器上下文只能证明没有客户端缓存依赖，不证明后端操作系统重启。取消时运行状态为 interrupted，已有不可变 Harness 终态可能先记录 workflow_exception/CancelledError，worker 不覆盖它。
 
+## T14 安全产物与受限 API 聚焦
+
+T14 的产物/会话/路由测试可在 `backend/` 聚焦执行：
+
+```powershell
+uv run --locked --no-sync pytest tests/agent/interactive/test_artifacts.py tests/agent/interactive/test_planning_tool.py tests/agent/interactive/test_graph.py tests/api/test_agent_session.py tests/api/test_agent_runs.py tests/api/test_agent_catalogs.py tests/api/test_manual_plans.py tests/reports/test_interactive.py tests/security/test_interactive_projection.py tests/tooling/test_interactive_agent_lifespan.py -q
+```
+
+新增 SQL 回归需要显式 `TEST_DATABASE_URL`：`tests/persistence/test_interactive_artifacts.py` 验证业务产物幂等/内部 manifest 过滤/消息历史，`tests/persistence/test_interactive_assembly.py` 验证生产组件可构造但无 MCP/模型密钥时明确不可用。上述测试使用合成资料和注入替身，不证明真实模型、真实 MCP 发送、前端/浏览器旅程或业务库迁移；完整后端入口仍按上一节执行。
+
 ## 完整 Compose 运行与恢复
 
 独立 HTTP 工厂不是完整生产装配。2026-11-01 另行使用生产 Dockerfile、入口迁移、完整 API lifespan、Nginx 和独立 PostgreSQL 完成合成交易日志验收，包含 API 重启、保卷整套重建及备份恢复到独立空库；记录见[隔离 Compose 验收](superpowers/plans/2026-11-01-isolated-compose-acceptance.md)。没有新增统一入口档位，不能将 `http-e2e` 的通过结果直接解释为这组运行验收通过。

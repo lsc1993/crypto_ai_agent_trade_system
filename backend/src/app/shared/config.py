@@ -42,6 +42,11 @@ class AppSettings(BaseSettings):
     test_database_url: SecretStr | None = None
     deepseek_api_key: SecretStr | None = None
     deepseek_model: Literal["deepseek-v4-flash", "deepseek-v4-pro"] = "deepseek-v4-pro"
+    # T14 功能旗标默认关闭；手动规划依赖交互式运行，关闭时能力接口不会伪装可用。
+    interactive_agent_enabled: bool = False
+    manual_planning_enabled: bool = False
+    # 内部 MCP 只绑定 loopback 固定端口；端口由部署侧指定，测试注入专属端口。
+    agent_internal_api_port: int = Field(default=8000, ge=1024, le=65535)
     news_http_timeout_seconds: int = Field(default=8, ge=1, le=20)
     agent_request_timeout_seconds: int = Field(default=60, ge=5, le=60)
     technical_analysis_max_tokens: int = Field(default=32768, ge=4096, le=65536)
@@ -49,6 +54,13 @@ class AppSettings(BaseSettings):
     technical_analysis_timeout_seconds: int = Field(default=180, ge=30, le=180)
     technical_composition_timeout_seconds: int = Field(default=90, ge=15, le=90)
     technical_run_timeout_seconds: int = Field(default=600, ge=120, le=600)
+
+    # 手动规划是交互式 Agent 的依赖；单独开启会造成没有 worker/产物服务的假可用状态。
+    @model_validator(mode="after")
+    def interactive_dependencies(self) -> "AppSettings":
+        if self.manual_planning_enabled and not self.interactive_agent_enabled:
+            raise ValueError("手动规划启用前必须先启用交互式 Agent")
+        return self
 
     # 校验各模型阶段超时不超过任务截止；返回同一配置实例而不改写用户值。
     @model_validator(mode="after")

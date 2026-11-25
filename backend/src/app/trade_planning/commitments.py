@@ -155,12 +155,23 @@ class CommitmentResolutionReceipt(AgentModel):
         return require_utc(value)
 
 
+# 历史读取视图保留用户声明以便审计，但仍不包含账户/凭证或交易所订单字段。
+class CommitmentResolutionView(CommitmentResolutionReceipt):
+    user_statement: str = Field(min_length=1, max_length=2000)
+
+
 class CommitmentRepository(Protocol):
     async def resolve_commitment(
         self,
         workspace_id: UUID,
         resolution: CommitmentResolution,
     ) -> CommitmentResolutionReceipt: ...
+
+    async def list_commitment_resolutions(
+        self,
+        workspace_id: UUID,
+        plan_id: UUID,
+    ) -> tuple[CommitmentResolutionView, ...]: ...
 
 
 # 服务层只做委托；实际命中/释放与代次推进在 SQL 仓储同一事务完成。
@@ -175,12 +186,20 @@ class CommitmentService:
     ) -> CommitmentResolutionReceipt:
         return await self._repository.resolve_commitment(workspace_id, resolution)
 
+    async def list(
+        self,
+        workspace_id: UUID,
+        plan_id: UUID,
+    ) -> tuple[CommitmentResolutionView, ...]:
+        return await self._repository.list_commitment_resolutions(workspace_id, plan_id)
+
 
 __all__ = [
     "CommitmentRepository",
     "CommitmentResolution",
     "CommitmentResolutionKind",
     "CommitmentResolutionReceipt",
+    "CommitmentResolutionView",
     "CommitmentService",
     "PlanningCommitmentError",
 ]

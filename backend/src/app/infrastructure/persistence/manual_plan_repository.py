@@ -63,6 +63,7 @@ from app.trade_planning.commitments import (
     CommitmentResolution,
     CommitmentResolutionKind,
     CommitmentResolutionReceipt,
+    CommitmentResolutionView,
 )
 from app.trade_planning.contracts import (
     CALCULATION_PRECISION,
@@ -618,6 +619,63 @@ class SqlAlchemyManualPlanRepository:
                 "反馈内容校验失败",
                 code="manual_plan_integrity_violation",
             ) from error
+        except SQLAlchemyError:
+            raise ManualPlanStorageError() from None
+
+    # 读取本地占用处理历史；只返回用户声明与当前占用状态，不复制完整财务计划。
+    async def list_commitment_resolutions(
+        self,
+        workspace_id: UUID,
+        plan_id: UUID,
+    ) -> tuple[CommitmentResolutionView, ...]:
+        try:
+            async with self._factory() as session:
+                owned = await session.scalar(
+                    select(ManualPlanRecord.id).where(
+                        ManualPlanRecord.id == plan_id,
+                        ManualPlanRecord.workspace_id == workspace_id,
+                    )
+                )
+                if owned is None:
+                    raise ManualPlanNotFoundError("手动计划不存在")
+                rows = list(
+                    (
+                        await session.execute(
+                            select(
+                                ManualPlanCommitmentResolutionRecord,
+                                ManualPlanCommitmentRecord.state,
+                            )
+                            .join(
+                                ManualPlanCommitmentRecord,
+                                ManualPlanCommitmentRecord.id
+                                == ManualPlanCommitmentResolutionRecord.commitment_id,
+                            )
+                            .where(
+                                ManualPlanCommitmentResolutionRecord.workspace_id == workspace_id,
+                                ManualPlanCommitmentResolutionRecord.plan_id == plan_id,
+                            )
+                            .order_by(ManualPlanCommitmentResolutionRecord.sequence)
+                        )
+                    ).all()
+                )
+                return tuple(
+                    CommitmentResolutionView(
+                        request_id=resolution.request_id,
+                        plan_id=resolution.plan_id,
+                        commitment_id=resolution.commitment_id,
+                        kind=CommitmentResolutionKind(resolution.kind),
+                        state=PlanCommitmentState(state),
+                        pool_generation=resolution.pool_generation,
+                        remaining_risk=resolution.remaining_risk,
+                        recorded_at=resolution.created_at,
+                        user_statement=resolution.user_statement,
+                    )
+                    for resolution, state in rows
+                )
+        except (ManualPlanNotFoundError, ManualPlanStorageError):
+            raise
+        except (ValidationError, ValueError, TypeError) as error:
+            raise ManualPlanStorageError("占用处理历史读取校验失败") from error
         except SQLAlchemyError:
             raise ManualPlanStorageError() from None
 

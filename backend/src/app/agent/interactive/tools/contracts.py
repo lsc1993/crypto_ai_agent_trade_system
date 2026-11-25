@@ -67,9 +67,15 @@ class ToolArgumentsError(ToolContractError):
         super().__init__("invalid_arguments", message)
 
 
-# 首期工具全部是只读研究能力；不存在模型可调用的写入、账户或订单能力。
+# 工具能力：研究工具只读；T14 规划工具只生成/核验本地计划草案，不产生订单或 TradeIntent。
 class ToolCapability(StrEnum):
     READ_ONLY_RESEARCH = "read_only_research"
+    MANUAL_PLAN_DRAFT = "manual_plan_draft"
+
+
+_ALLOWED_CAPABILITIES = frozenset(
+    {ToolCapability.READ_ONLY_RESEARCH, ToolCapability.MANUAL_PLAN_DRAFT}
+)
 
 
 class ToolQuality(StrEnum):
@@ -147,9 +153,9 @@ class RegisteredTool(AgentModel):
     ) -> tuple[ToolCapability, ...]:
         if len(set(value)) != len(value):
             raise ValueError("工具能力不能重复")
-        # 本批只允许只读研究；未来新增能力必须显式实现守卫和拒绝回归。
-        if set(value) != {ToolCapability.READ_ONLY_RESEARCH}:
-            raise ValueError("首期只允许只读研究工具")
+        # 只允许服务端登记的受控能力；未知能力不能通过模型/目录描述追加。
+        if not set(value) <= _ALLOWED_CAPABILITIES:
+            raise ValueError("工具能力不在登记范围")
         return value
 
     @model_validator(mode="after")

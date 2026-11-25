@@ -6,14 +6,19 @@ from typing import Literal
 from fastapi import APIRouter
 from pydantic import BaseModel
 
+from app.api.routes.agent_runs import router as agent_runs_router
 from app.api.routes.analysis_reports import router as analysis_reports_router
 from app.api.routes.analytics import router as analytics_router
 from app.api.routes.backtests import router as backtests_router
 from app.api.routes.dashboard import router as dashboard_router
+from app.api.routes.knowledge import router as knowledge_router
+from app.api.routes.manual_plans import router as manual_plans_router
 from app.api.routes.market import router as market_router
 from app.api.routes.paper_accounts import router as paper_accounts_router
+from app.api.routes.planning_profiles import router as planning_profiles_router
 from app.api.routes.research_market import router as research_market_router
 from app.api.routes.research_symbols import router as research_symbols_router
+from app.api.routes.strategies import router as strategies_router
 from app.api.routes.technical_reports import router as technical_reports_router
 from app.api.routes.trades import router as trades_router
 
@@ -44,3 +49,9 @@ router.include_router(backtests_router)
 router.include_router(paper_accounts_router)
 router.include_router(trades_router)
 router.include_router(analytics_router)
+# T14 新 Agent/规划资源统一挂在同一 /api/v1 前缀，旧报告/交易契约保持不变。
+router.include_router(agent_runs_router)
+router.include_router(strategies_router)
+router.include_router(knowledge_router)
+router.include_router(planning_profiles_router)
+router.include_router(manual_plans_router)

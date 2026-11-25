@@ -1,0 +1,300 @@
+# T14 生产装配工厂：把 SQL 仓储、预算/证据/上下文、工具/MCP、模型图、规划服务和 API 端口
+# 显式组合为一个 InteractiveComponents；main 只调用本工厂并管理 lifespan，不重复业务装配。
+# 功能关闭或数据库缺失时不构造任何伪服务；MCP 只挂载固定 loopback 只读服务，模型不拿凭据。
+# 本模块不启动真实交易、私有账户或资金操作；真实模型是否可用由注入配置决定并如实暴露。
+from __future__ import annotations
+
+from collections.abc import Sequence
+from datetime import UTC, datetime
+from typing import cast
+from uuid import UUID
+
+import httpx
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.agent.interactive.adapters.planning_ports import (
+    PublicMarketPlanningQuoteSource,
+    StrategyPlanningCandidateSource,
+)
+from app.agent.interactive.adapters.research_evidence import (
+    MarketEvidenceFactProjector,
+    MarketResearchEvidencePort,
+)
+from app.agent.interactive.adapters.technical_strategy import TechnicalStrategyEvaluator
+from app.agent.interactive.artifacts import InteractiveArtifactService
+from app.agent.interactive.components import InteractiveComponents
+from app.agent.interactive.context import ContextBuilder
+from app.agent.interactive.deepseek import DeepSeekToolCallingModel
+from app.agent.interactive.graph import (
+    GraphDependencies,
+    build_interactive_graph,
+)
+from app.agent.interactive.model_port import AnalysisArtifactStager, PlanReviewPort
+from app.agent.interactive.tools.contracts import ToolHandler
+from app.agent.interactive.tools.gateway import ToolGateway
+from app.agent.interactive.tools.planning_tool import PlanningToolHandler
+from app.agent.interactive.tools.registry import ToolRegistry
+from app.agent.interactive.tools.research_tools import (
+    ResearchToolService,
+    strategy_definition_tool,
+)
+from app.agent.interactive.worker import InteractiveAgentWorker
+from app.agent_runs.evidence import EvidenceService
+from app.agent_runs.interactions import InteractionService
+from app.agent_runs.messages import MessageService
+from app.agent_runs.segments import ExecutionContext
+from app.agent_runs.service import AgentRunService
+from app.api.agent_session import AgentSessionManager
+from app.infrastructure.market_rules.binance_usdm import (
+    BinanceUsdmPublicRuleReader,
+    ExchangeSymbolGateway,
+)
+from app.infrastructure.mcp.client import McpToolClient
+from app.infrastructure.mcp.server import ResearchMcpRuntime
+from app.infrastructure.persistence.agent_attempt_repository import SqlAlchemyBudgetLedger
+from app.infrastructure.persistence.agent_commit_coordinator import (
+    SqlAlchemyAgentCommitCoordinator,
+)
+from app.infrastructure.persistence.agent_interaction_repository import (
+    SqlAlchemyAgentInteractionRepository,
+    SqlAlchemyAgentMessageRepository,
+)
+from app.infrastructure.persistence.agent_run_repository import SqlAlchemyAgentRunRepository
+from app.infrastructure.persistence.knowledge_index import SqlAlchemyKnowledgeIndex
+from app.infrastructure.persistence.manual_plan_repository import (
+    SqlAlchemyManualPlanRepository,
+)
+from app.infrastructure.persistence.planning_input_repository import (
+    SqlAlchemyPlanningInputRepository,
+)
+from app.infrastructure.persistence.strategy_catalog import SqlAlchemyStrategyCatalog
+from app.market.gateway import PublicMarketGateway
+from app.research.knowledge.service import KnowledgeService
+from app.research.strategies.service import StrategyEvaluatorRegistry, StrategyService
+from app.shared.agent_types import ArtifactRef
+from app.shared.config import AppSettings
+from app.trade_planning.commitments import CommitmentService
+from app.trade_planning.feedback import FeedbackService
+from app.trade_planning.input_service import PlanningInputService
+from app.trade_planning.ports import ManualPlanNotFoundError
+from app.trade_planning.product_support import PlanningProductCatalog
+from app.trade_planning.service import ManualPlanningService
+
+# 与 T09 网关/T07 coordinator 共享的策略版本；修改需同时更新审计/工具门禁测试。
+INTERACTIVE_POLICY_VERSION = "interactive_planning_v1"
+
+
+# 显式重验端口：只读取稳定计划身份并追加新核验版本；不重新调用模型/工具。
+class ManualPlanRevalidationAdapter:
+    def __init__(
+        self,
+        *,
+        plans: SqlAlchemyManualPlanRepository,
+        planning: ManualPlanningService,
+    ) -> None:
+        self._plans = plans
+        self._planning = planning
+
+    async def revalidate(
+        self,
+        context: ExecutionContext,
+        plan_id: UUID,
+    ) -> tuple[ArtifactRef, ...]:
+        view = await self._plans.read(context.fence.workspace_id, plan_id)
+        if view is None:
+            raise ManualPlanNotFoundError("手动计划不存在")
+        result = await self._planning.revalidate(context, view.plan_ref)
+        return (result.plan_ref,)
+
+
+# 生产装配：session_factory 必备；MCP runtime 由 main 先构造/挂载，再在这里查询客户端登记。
+async def build_interactive_components(
+    *,
+    settings: AppSettings,
+    session_factory: async_sessionmaker[AsyncSession],
+    market: PublicMarketGateway,
+    mcp_runtime: ResearchMcpRuntime | None,
+    model_transport: httpx.AsyncClient,
+    allowed_origins: Sequence[str],
+) -> InteractiveComponents:
+    if not settings.interactive_agent_enabled:
+        raise ValueError("交互式 Agent 未启用时不能构造生产组件")
+
+    def clock() -> datetime:
+        return datetime.now(UTC)
+
+    run_repository = SqlAlchemyAgentRunRepository(session_factory, clock=clock)
+    interaction_repository = SqlAlchemyAgentInteractionRepository(session_factory, clock=clock)
+    message_repository = SqlAlchemyAgentMessageRepository(session_factory, clock=clock)
+    budget = SqlAlchemyBudgetLedger(session_factory, clock=clock)
+    planning_repository = SqlAlchemyPlanningInputRepository(session_factory, clock=clock)
+    plan_repository = SqlAlchemyManualPlanRepository(session_factory, clock=clock)
+    strategy_catalog = SqlAlchemyStrategyCatalog(session_factory, clock=clock)
+    knowledge_index = SqlAlchemyKnowledgeIndex(session_factory, clock=clock)
+
+    evaluators = StrategyEvaluatorRegistry()
+    evaluators.register(TechnicalStrategyEvaluator())
+    strategy_service = StrategyService(catalog=strategy_catalog, evaluators=evaluators)
+    knowledge_service = KnowledgeService(knowledge_index, clock=clock)
+    product_catalog = PlanningProductCatalog()
+    rule_reader = (
+        BinanceUsdmPublicRuleReader(gateway=cast(ExchangeSymbolGateway, market))
+        if hasattr(market, "get_exchange_symbol_rules")
+        else None
+    )
+    planning_inputs = PlanningInputService(
+        planning_repository,
+        rule_reader=rule_reader,
+        catalog=product_catalog,
+        clock=clock,
+    )
+    planning_service = ManualPlanningService(
+        input_repository=planning_repository,
+        candidate_source=StrategyPlanningCandidateSource(
+            runs=run_repository,
+            strategies=strategy_service,
+        ),
+        quote_source=PublicMarketPlanningQuoteSource(market=market, clock=clock),
+        plan_repository=plan_repository,
+        clock=clock,
+    )
+
+    evidence = EvidenceService(
+        run_reader=run_repository,
+        evidence_port=MarketResearchEvidencePort(market),
+        repository=run_repository,
+        budget=budget,
+        clock=clock,
+    )
+    research_tools = ResearchToolService(
+        evidence=evidence,
+        evidence_projector=MarketEvidenceFactProjector(),
+        strategies=strategy_catalog,
+        strategy_service=strategy_service,
+        knowledge=knowledge_service,
+        clock=clock,
+    )
+    planning_tool = PlanningToolHandler(planning_service, clock=clock)
+
+    # MCP 可用时用真实 TCP 只读客户端替换同名本地策略处理器；不可用时保留受控本地实现，
+    # 但能力接口明确 mcpAvailable=false，不能把本地调用冒充 MCP 发送。
+    handlers: list[ToolHandler] = list(research_tools.handlers())
+    mcp_available = mcp_runtime is not None
+    if mcp_runtime is not None:
+        mcp_registry = await mcp_runtime.build_client_registry()
+        mcp_handler = McpToolClient(
+            registry=mcp_registry,
+            tool=strategy_definition_tool(),
+            clock=clock,
+        )
+        handlers = [handler for handler in handlers if handler.tool.name != mcp_handler.tool.name]
+        handlers.append(mcp_handler)
+    handlers.append(planning_tool)
+    tool_descriptors = [handler.tool for handler in handlers]
+    tool_catalog = ToolRegistry(tool_descriptors)
+    gateway = ToolGateway(
+        runs=run_repository,
+        budget=budget,
+        catalog=tool_catalog,
+        handlers={handler.tool.name: handler for handler in handlers},
+        policy_version=INTERACTIVE_POLICY_VERSION,
+        clock=clock,
+    )
+    if mcp_runtime is not None:
+        # handlers 中的 McpToolClient 必须先绑定网关，否则其 call() 会 fail-closed。
+        candidate = next(
+            (handler for handler in handlers if isinstance(handler, McpToolClient)),
+            None,
+        )
+        if candidate is not None:
+            candidate.bind_gateway(gateway)
+
+    artifact_service = InteractiveArtifactService(
+        store=run_repository,
+        plans=plan_repository,
+        reviews=interaction_repository,
+        clock=clock,
+    )
+    history = run_repository
+    context_builder = ContextBuilder(
+        run_reader=run_repository,
+        strategies=strategy_catalog,
+        knowledge=knowledge_index,
+        history=history,
+        evidence_projector=MarketEvidenceFactProjector(),
+        tool_catalog=tool_catalog,
+        clock=clock,
+    )
+    model = DeepSeekToolCallingModel(
+        client=model_transport,
+        api_key=settings.deepseek_api_key,
+        model=settings.deepseek_model,
+    )
+    graph_dependencies = GraphDependencies(
+        runs=run_repository,
+        budget=budget,
+        evidence=evidence,
+        contexts=context_builder,
+        tools=gateway,
+        model=model,
+        interactions=InteractionService(interaction_repository),
+        artifacts=cast(AnalysisArtifactStager, artifact_service),
+        plan_reviews=cast(PlanReviewPort, artifact_service),
+        revalidations=ManualPlanRevalidationAdapter(
+            plans=plan_repository,
+            planning=planning_service,
+        ),
+        clock=clock,
+    )
+    runner = build_interactive_graph(graph_dependencies)
+    coordinator = SqlAlchemyAgentCommitCoordinator(
+        session_factory,
+        clock=clock,
+        tool_catalog_sha256=tool_catalog.catalog_sha256,
+        policy_version=INTERACTIVE_POLICY_VERSION,
+    )
+    worker = InteractiveAgentWorker(
+        run_repository=run_repository,
+        segment_repository=coordinator,
+        runner=runner,
+        audit_coordinator=coordinator,
+        clock=clock,
+    )
+    return InteractiveComponents(
+        session_manager=AgentSessionManager(
+            allowed_origins=tuple(allowed_origins),
+            clock=clock,
+        ),
+        runs=run_repository,
+        run_service=AgentRunService(run_repository),
+        messages=interaction_repository,
+        message_repository=message_repository,
+        message_service=MessageService(message_repository),
+        interactions=InteractionService(interaction_repository),
+        plans=plan_repository,
+        artifacts=run_repository,
+        plan_reviews=interaction_repository,
+        strategies=strategy_catalog,
+        knowledge=knowledge_service,
+        planning_inputs=planning_inputs,
+        planning_input_repository=planning_repository,
+        feedback=FeedbackService(plan_repository),
+        commitments=CommitmentService(plan_repository),
+        planning_products=product_catalog.supported_products,
+        model_available=model.available,
+        mcp_available=mcp_available,
+        planning_enabled=settings.manual_planning_enabled,
+        unavailable_reasons=(
+            *(() if model.available else ("model_not_configured",)),
+            *(() if mcp_available else ("mcp_unavailable",)),
+        ),
+        worker=worker,
+        mcp_runtime=mcp_runtime,
+    )
+
+
+__all__ = [
+    "INTERACTIVE_POLICY_VERSION",
+    "ManualPlanRevalidationAdapter",
+    "build_interactive_components",
+]

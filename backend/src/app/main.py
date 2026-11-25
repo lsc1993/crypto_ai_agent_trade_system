@@ -14,6 +14,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from app.agent.interactive.components import InteractiveComponents
 from app.agent.model import DeepSeekResearchLanguageModel
 from app.agent.service import (
     AgentResearchDependencies,
@@ -26,6 +27,7 @@ from app.agent.technical.plan_model import DeepSeekTechnicalPlanLanguageModel
 from app.agent.technical.plan_service import TechnicalPlanResearchService
 from app.agent.technical.service import TechnicalResearchService
 from app.agent.technical.worker import TechnicalResearchWorker
+from app.api.agent_session import AgentSessionManager
 from app.api.errors import install_exception_handlers
 from app.api.router import API_NAME
 from app.api.router import router as api_router
@@ -45,6 +47,9 @@ from app.governance.technical_research import (
     TechnicalResearchWorkflow,
     UnavailableTechnicalResearchService,
 )
+from app.infrastructure.interactive_agent import build_interactive_components
+from app.infrastructure.mcp.registry import MCP_MOUNT_PATH
+from app.infrastructure.mcp.server import ResearchMcpRuntime, build_research_mcp
 from app.infrastructure.persistence.backtest_repository import SqlAlchemyBacktestRepository
 from app.infrastructure.persistence.harness_audit_repository import (
     SqlAlchemyHarnessAuditRepository,
@@ -58,6 +63,7 @@ from app.infrastructure.persistence.report_repository import (
 )
 from app.infrastructure.persistence.repository import SqlAlchemyMarketRepository
 from app.infrastructure.persistence.research_reader import SqlAlchemyPersistedMarketReader
+from app.infrastructure.persistence.strategy_catalog import SqlAlchemyStrategyCatalog
 from app.infrastructure.persistence.symbol_repository import SqlAlchemySymbolRepository
 from app.infrastructure.persistence.technical_report_repository import (
     SqlAlchemyTechnicalReportRepository,
@@ -441,6 +447,8 @@ def create_app(
     technical_report_repository: TechnicalReportRepository | None = None,
     technical_research_service: TechnicalReportGenerator | None = None,
     technical_run_repository: TechnicalRunRepository | None = None,
+    interactive_components: InteractiveComponents | None = None,
+    interactive_mcp_runtime: ResearchMcpRuntime | None = None,
 ) -> FastAPI:
     settings = AppSettings()
     configure_logging(settings.log_level)
@@ -496,6 +504,27 @@ def create_app(
         if settings.database_url is not None:
             research_engine = create_database_engine(settings.database_url)
             session_factory = create_session_factory(research_engine)
+
+    # T14 交互式组件按旗标显式装配；没有数据库/依赖时保持 None，能力接口明确不可用。
+    interactive_model_client: httpx.AsyncClient | None = None
+    if (
+        settings.interactive_agent_enabled
+        and session_factory is not None
+        and interactive_components is None
+    ):
+        interactive_model_client = httpx.AsyncClient(
+            timeout=httpx.Timeout(settings.agent_request_timeout_seconds),
+        )
+        if interactive_mcp_runtime is None:
+            try:
+                interactive_mcp_runtime = build_research_mcp(
+                    SqlAlchemyStrategyCatalog(session_factory),
+                    port=settings.agent_internal_api_port,
+                )
+            except Exception:
+                # 本地 MCP 不可用时保留明确不可用状态；研究工具仍可走受控本地处理器，
+                # 但客户端不会伪造 MCP 成功，能力接口报告 mcpAvailable=false。
+                interactive_mcp_runtime = None
 
     if market_research_reader is None:
         if session_factory is None:
@@ -747,6 +776,7 @@ def create_app(
         # 每次 lifespan 创建独立停止信号；worker 消费既有队列，不定时生成报告。
         stop_sync = asyncio.Event()
         stop_plan = asyncio.Event()
+        stop_interactive = asyncio.Event()
         plan_task = (
             None
             if technical_plan_worker is None
@@ -757,7 +787,33 @@ def create_app(
             if symbol_sync_worker is None
             else asyncio.create_task(symbol_sync_worker.run_forever(stop_sync))
         )
+        interactive_task: asyncio.Task[None] | None = None
+        interactive_lifespan = None
+        built_components = interactive_components
         try:
+            # 内部 MCP 服务与 worker 必须由同一 lifespan 启停；先启动 MCP，再构造客户端。
+            if interactive_mcp_runtime is not None:
+                interactive_lifespan = interactive_mcp_runtime.lifespan()
+                await interactive_lifespan.__aenter__()
+            if (
+                built_components is None
+                and settings.interactive_agent_enabled
+                and session_factory is not None
+            ):
+                assert interactive_model_client is not None
+                built_components = await build_interactive_components(
+                    settings=settings,
+                    session_factory=session_factory,
+                    market=market_gateway,
+                    mcp_runtime=interactive_mcp_runtime,
+                    model_transport=interactive_model_client,
+                    allowed_origins=settings.cors_allowed_origins,
+                )
+                app.state.interactive_components = built_components
+            if built_components is not None and built_components.worker is not None:
+                interactive_task = asyncio.create_task(
+                    built_components.worker.run_forever(stop_interactive)
+                )
             if agent_service_factory is not None and checkpoint_connection is not None:
                 async with AsyncPostgresSaver.from_conn_string(
                     checkpoint_connection,
@@ -770,6 +826,18 @@ def create_app(
             else:
                 yield
         finally:
+            # 交互式 worker 先协作停止；超时后取消并等待，随后关闭 MCP lifespan 与客户端。
+            stop_interactive.set()
+            if interactive_task is not None:
+                try:
+                    await asyncio.wait_for(asyncio.shield(interactive_task), timeout=5)
+                except TimeoutError:
+                    interactive_task.cancel()
+                    await asyncio.gather(interactive_task, return_exceptions=True)
+            if interactive_lifespan is not None:
+                await interactive_lifespan.__aexit__(None, None, None)
+            if interactive_model_client is not None:
+                await interactive_model_client.aclose()
             # 技术任务先协作停止；超过五秒取消并收集结果，再关闭其 HTTP 客户端。
             stop_plan.set()
             if plan_task is not None:
@@ -805,6 +873,13 @@ def create_app(
         lifespan=lifespan,
     )
     # state 是路由依赖桥接点，集中注入可避免 HTTP 处理器私自创建网关或数据库连接。
+    app.state.app_settings = settings
+    app.state.interactive_components = interactive_components
+    app.state.agent_session_manager = (
+        interactive_components.session_manager
+        if interactive_components is not None
+        else AgentSessionManager(allowed_origins=settings.cors_allowed_origins)
+    )
     app.state.market_service = MarketQueryService(market_gateway)
     app.state.symbol_repository = symbol_repository
     app.state.symbol_service = symbol_service
@@ -863,6 +938,9 @@ def create_app(
     )
     app.include_router(health_router)
     app.include_router(api_router)
+    if interactive_mcp_runtime is not None:
+        # 固定 loopback 只读服务挂载；其 lifespan 由上面的应用 lifespan 显式管理。
+        app.mount(MCP_MOUNT_PATH, interactive_mcp_runtime.app)
     return app
 
 

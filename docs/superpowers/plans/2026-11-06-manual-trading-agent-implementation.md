@@ -364,17 +364,20 @@
 
 **Interfaces:** C8 完整 API 与受限 DTO；`build_interactive_components(settings, session_factory, public_readers, model_transport) -> InteractiveComponents` 在装配工厂定义，封装 worker、services、session 与 MCP lifespan；main 只创建/注册/启停，不塞入全部业务。`ArtifactService.validate_and_stage(context, analysis: FinalAnalysis) -> tuple[ArtifactRef, ...]` 为 async，使用 C6 输出/C7 计划引用。
 
-- [ ] **Step 1：写同源/Host/CSRF/会话、幂等/CAS、分页/SSE seq、财务投影与关闭开关测试。**
+- [x] **Step 1：写同源/Host/CSRF/会话、幂等/CAS、分页/SSE seq、财务投影与关闭开关测试。**
   ```python
   assert invalid_origin.status_code == 403
   assert no_session_plan_read.status_code == 401
   assert disabled_capabilities["monitoring"] is False
   assert financial_marker not in model_json + event_json + ordinary_artifact_json
   ```
-  `test_financial_projection_has_no_model_or_event_values` 用合成唯一金额/仓位串；授权 manual plan GET 可见完整值，普通报告只含引用。
+  实际新增 7 个 API/安全测试文件、4 个中间件/产物/图测试文件及共享夹具；覆盖 401/403/Origin/CSRF、202、分页、SSE 补拉、计划引用冲突、AP-01 恢复、财务标记不进入模型/事件/公开产物。**过程偏差：测试与实现同批补齐，未先运行取得红阶段；Step 2 因此未执行，不能声称测试先行。**
 - [ ] **Step 2：运行 `uv run --locked --no-sync pytest tests/reports/test_interactive.py tests/api/test_agent_session.py tests/api/test_agent_runs.py tests/api/test_agent_catalogs.py tests/api/test_manual_plans.py tests/security/test_interactive_projection.py -q`，确认红。**
-- [ ] **Step 3：实现 C8 DTO、会话与路由、claim 引用/字段角色/单位检查、HTTP 202 和事件重读；接入规划工具及三类产物。** 原始模型/隐藏推理和财务不进 SSE；安全过程摘要单独标明不作真值。功能旗标默认关闭；无数据库/模型/MCP 能力准确不可用，不回退 Mock。新模型无效可交付真实规则降级，但全部必需规划检查仍不可省略。
-- [ ] **Step 4：同命令全绿，加生产 create_app lifespan 集成。** 内部 MCP 和新 worker 受同一生命周期管理，CSRF/服务凭据不进日志；真实 TCP 装配支持 T10 本地工具，旧报告路由/质量回归通过。无任何“执行订单”接口。
+  未执行：(1) T14 测试与实现同批落地；(2) 宿主环境注入 `CORS_ALLOWED_ORIGINS`/`DEEPSEEK_MODEL`，测试命令需在进程内清除该覆盖。该缺失已在审查请求中列明，不记为通过。
+- [x] **Step 3：实现 C8 DTO、会话与路由、claim 引用/字段角色/单位检查、HTTP 202 和事件重读；接入规划工具及三类产物。** 原始模型/隐藏推理和财务不进 SSE；安全过程摘要单独标明不作真值。功能旗标默认关闭；无数据库/模型/MCP 能力准确不可用，不回退 Mock。新模型无效可交付真实规则降级，但全部必需规划检查仍不可省略。
+  实际：新增安全产物服务、规划工具、会话/CSRF/Host/Origin 中间件和全部 C8 路由；产物只含报告/决策安全文本或 `plan_ref`，内部 `context_manifest` 过滤；AP-01 使用计划语义材料并在应答后恢复；规划工具只返回引用/readiness/阻断检查名，阻断/过期/服务拒绝 degraded。
+- [x] **Step 4：同命令全绿，加生产 create_app lifespan 集成。** 内部 MCP 和新 worker 受同一生命周期管理，CSRF/服务凭据不进日志；真实 TCP 装配支持 T10 本地工具，旧报告路由/质量回归通过。无任何“执行订单”接口。
+  实际：T14 聚焦 43、交互式/API/报告/安全聚焦 145、隔离 PostgreSQL full 1686 passed；生产装配冒烟 1、SQL 产物/历史 2 passed；lifespan 注入测试验证 worker 与 MCP lifespan 同启停；旧报告/API/安全回归通过。未启动真实生产服务或真实 TCP MCP 发送。
 - [ ] **Step 5：提交 `feat: expose reviewed manual planning workflows`。** FR-07/FR-08/FR-09/FR-11/FR-12，AC-01 至 AC-03/AC-09 至 AC-19/AC-21 至 AC-30，HN-01 至 HN-15 按实现归属验证。
 
 ### T15：前端契约、适配器与策略/知识/规划资料页面（D4-U）

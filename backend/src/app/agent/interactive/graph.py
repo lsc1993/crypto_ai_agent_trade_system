@@ -34,11 +34,13 @@ from app.agent.interactive.context_budget import (
 from app.agent.interactive.model_port import (
     AnalysisArtifactStager,
     AnalysisStagingError,
+    AnsweredPlanReview,
     FinalAnalysis,
     ModelCallError,
     ModelControlDecision,
     ModelDecision,
     ModelPort,
+    PlanReviewPort,
     ToolBatch,
 )
 from app.agent.interactive.ports import SegmentRunner
@@ -68,18 +70,26 @@ from app.agent_runs.decisions import (
 from app.agent_runs.interactions import (
     MAX_INTERACTION_LIFETIME_SECONDS,
     HumanInteraction,
+    InteractionDecision,
     InteractionDraft,
 )
 from app.agent_runs.ports import AgentRunReader
 from app.agent_runs.segments import (
     ExecutionContext,
+    PlanAdoptionProposal,
     RunFence,
     SegmentOutcome,
     SegmentOutcomeKind,
     graph_namespace,
 )
 from app.research.evidence import EvidenceEpoch, EvidenceUnavailableError
-from app.shared.agent_types import ArtifactRef, JsonValue, require_utc, sha256_json
+from app.shared.agent_types import (
+    AgentContractError,
+    ArtifactRef,
+    JsonValue,
+    require_utc,
+    sha256_json,
+)
 
 # 模型动作序号使用独立区段，避免与 T08 证据（1,000,000）和 T09 工具（2,000,000）冲突。
 MODEL_ACTION_SEQUENCE_BASE = 100_000
@@ -128,6 +138,16 @@ class InteractionPort(Protocol):
     ) -> HumanInteraction: ...
 
 
+# 计划重验端口：用户显式重验任务不重新调用模型，只对已采纳计划追加确定性检查版本。
+# 返回的引用必须包含新的计划版本引用，不能把旧计划或报告引用冒充重验结果。
+class PlanRevalidationPort(Protocol):
+    async def revalidate(
+        self,
+        context: ExecutionContext,
+        plan_id: UUID,
+    ) -> tuple[ArtifactRef, ...]: ...
+
+
 # 图依赖显式注入全部端口；不导入数据库、执行服务、交易风控或 T14 报告实现。
 @dataclass(frozen=True)
 class GraphDependencies:
@@ -139,6 +159,10 @@ class GraphDependencies:
     model: ModelPort
     interactions: InteractionPort
     artifacts: AnalysisArtifactStager
+    # T14 接线：没有计划审核端口时，带 plan_ref 的最终分析只能安全降级，
+    # 不能生成 coordinator 无法采纳的旧材料指纹。
+    plan_reviews: PlanReviewPort | None = None
+    revalidations: PlanRevalidationPort | None = None
     clock: Callable[[], datetime] = field(default=lambda: datetime.now(UTC))
     checkpointer: BaseCheckpointSaver[Any] | None = None
     interaction_ttl: timedelta = timedelta(hours=24)
@@ -225,6 +249,7 @@ def _terminal(
     *,
     refs: tuple[ArtifactRef, ...] = (),
     interaction_id: UUID | None = None,
+    plan_proposal: PlanAdoptionProposal | None = None,
 ) -> dict[str, object]:
     return {
         "phase": GraphPhase.DONE,
@@ -235,6 +260,7 @@ def _terminal(
         "safe_reason": reason,
         "artifact_refs": refs,
         "preparing_interaction_id": interaction_id,
+        "plan_proposal": plan_proposal,
     }
 
 
@@ -337,6 +363,80 @@ async def _refresh_snapshot(scope: _RunScope) -> dict[str, object] | None:
     return None
 
 
+# 执行显式计划重验；只接受非空且包含计划引用的结果，失败按稳定原因降级。
+async def _revalidate_plan(
+    scope: _RunScope,
+    snapshot: RunSnapshot,
+) -> dict[str, object]:
+    deps = scope.dependencies
+    plan_id = snapshot.input.revalidate_plan_id
+    if plan_id is None:
+        raise RuntimeError("重验分支缺少计划标识")
+    port = deps.revalidations
+    if port is None:
+        return _terminal(scope, SegmentOutcomeKind.DEGRADED, "plan_revalidation_unavailable")
+    try:
+        refs = await port.revalidate(scope.context, plan_id)
+    except AgentContractError as error:
+        return _terminal(
+            scope,
+            SegmentOutcomeKind.DEGRADED,
+            _safe_reason(error.code, "plan_revalidation_failed"),
+        )
+    except AgentRunError as error:
+        if error.code == "run_cancelling":
+            return _terminal(scope, SegmentOutcomeKind.CANCELLED, "user_cancelled")
+        if error.code in {"lease_lost", "run_state_conflict"}:
+            raise
+        if error.code in {"storage_unavailable", "integrity_violation"}:
+            raise
+        return _terminal(
+            scope,
+            SegmentOutcomeKind.DEGRADED,
+            _safe_reason(error.code, "plan_revalidation_failed"),
+        )
+    except Exception:
+        return _terminal(scope, SegmentOutcomeKind.DEGRADED, "plan_revalidation_failed")
+    unique = _unique_refs(tuple(refs))
+    if not unique:
+        return _terminal(scope, SegmentOutcomeKind.DEGRADED, "plan_revalidation_missing")
+    return _terminal(scope, SegmentOutcomeKind.COMPLETED, refs=unique)
+
+
+# 恢复已响应 AP-01：approve 只形成采纳提案交给协调器原子应用；拒绝/修改意见安全完成，
+# 不把用户拒绝伪装成失败，也不在没有新审核材料时重新调用模型。
+def _resume_plan_review(
+    scope: _RunScope,
+    answered: AnsweredPlanReview,
+) -> dict[str, object]:
+    refs = _unique_refs(answered.material_refs)
+    if answered.decision is InteractionDecision.APPROVE:
+        if answered.material.plan_ref not in refs:
+            return _terminal(scope, SegmentOutcomeKind.DEGRADED, "plan_review_material_invalid")
+        try:
+            proposal = PlanAdoptionProposal(
+                plan_ref=answered.material.plan_ref,
+                interaction_id=answered.interaction_id,
+                material_hash=answered.material.material_hash,
+                pool_id=answered.material.pool_id,
+                pool_generation=answered.material.pool_generation,
+            )
+        except ValueError:
+            return _terminal(scope, SegmentOutcomeKind.DEGRADED, "plan_review_material_invalid")
+        return _terminal(
+            scope,
+            SegmentOutcomeKind.COMPLETED,
+            refs=refs,
+            plan_proposal=proposal,
+        )
+    reason = {
+        InteractionDecision.REJECT: "plan_review_rejected",
+        InteractionDecision.REQUEST_CHANGES: "plan_review_changes_requested",
+        InteractionDecision.PROVIDE_INPUT: "plan_review_input_received",
+    }[answered.decision]
+    return _terminal(scope, SegmentOutcomeKind.COMPLETED, reason, refs=refs)
+
+
 # 根节点 PREPARE：确认当前快照，冻结/复用证据并构建初始上下文，不调用模型或工具。
 async def _prepare(state: InteractiveGraphState) -> dict[str, object]:
     _ = state
@@ -355,11 +455,34 @@ async def _prepare(state: InteractiveGraphState) -> dict[str, object]:
             raise AgentRunError("run_state_conflict")
         scope.snapshot = snapshot
         scope.applied_seq = snapshot.applied_message_seq
+        # 显式重验是确定性任务：不冻结新证据、不调用模型，只追加计划检查版本。
+        if snapshot.input.revalidate_plan_id is not None:
+            return await _revalidate_plan(scope, snapshot)
+        # AP-01 已响应后任务会被重新排队；必须在任何模型调用前恢复并原子提交采纳提案，
+        # 不能把用户决定当成新的自由研究目标再次付费推理。
+        if deps.plan_reviews is not None:
+            try:
+                answered = await deps.plan_reviews.answered_for(scope.context)
+            except AnalysisStagingError as error:
+                return _terminal(
+                    scope,
+                    SegmentOutcomeKind.DEGRADED,
+                    _safe_reason(error.code, "plan_review_material_invalid"),
+                )
+            except AgentRunError:
+                raise
+            except Exception:
+                return _terminal(scope, SegmentOutcomeKind.DEGRADED, "plan_review_unavailable")
+            if answered is not None:
+                return _resume_plan_review(scope, answered)
         status = await deps.budget.status(scope.context.fence)
         if _activity_exhausted(scope, status):
             return _terminal(scope, SegmentOutcomeKind.DEGRADED, "budget_exhausted")
         evidence = await deps.evidence.freeze(scope.context)
         scope.evidence = evidence
+        # T14 工具/产物端口通过 ExecutionContext.evidence_epoch 读取同一冻结证据；
+        # 仅把 epoch 放在局部 scope 会让后续工具指纹/产物校验看不到证据。
+        scope.context = scope.context.model_copy(update={"evidence_epoch": evidence})
         base = await deps.contexts.build(
             scope.context,
             evidence,
@@ -656,18 +779,35 @@ async def _finalize(state: InteractiveGraphState) -> dict[str, object]:
     guard = DecisionPolicy.classify(proposal, scope.context)
     if guard.action is not GuardAction.APPROVE or guard.approval is not ApprovalKind.AP_01:
         return _terminal(scope, SegmentOutcomeKind.DEGRADED, "plan_review_unavailable")
-    material_hash = sha256_json(
-        cast(
-            JsonValue,
-            {
-                "analysis": decision.model_dump(
-                    mode="json",
-                    exclude={"usage", "provider_request_id"},
-                ),
-                "artifacts": [item.model_dump(mode="json") for item in unique_refs],
-            },
+    plan_reviews = deps.plan_reviews
+    if plan_reviews is None:
+        # 没有计划材料端口时不能伪造可采纳的 AP-01 材料指纹；安全降级而不是写出必然失败的审核。
+        return _terminal(scope, SegmentOutcomeKind.DEGRADED, "plan_review_unavailable")
+    try:
+        material = await plan_reviews.material_for(scope.context, decision.plan_ref)
+    except AnalysisStagingError as error:
+        return _terminal(
+            scope,
+            SegmentOutcomeKind.DEGRADED,
+            _safe_reason(error.code, "plan_review_material_invalid"),
         )
-    )
+    except AgentRunError as error:
+        if error.code == "run_cancelling":
+            return _terminal(scope, SegmentOutcomeKind.CANCELLED, "user_cancelled")
+        if error.code in {"lease_lost", "run_state_conflict"}:
+            raise
+        if error.code in {"storage_unavailable", "integrity_violation"}:
+            raise
+        return _terminal(
+            scope,
+            SegmentOutcomeKind.DEGRADED,
+            _safe_reason(error.code, "plan_review_material_invalid"),
+        )
+    except Exception:
+        return _terminal(scope, SegmentOutcomeKind.DEGRADED, "plan_review_material_invalid")
+    if material.plan_ref != decision.plan_ref:
+        return _terminal(scope, SegmentOutcomeKind.DEGRADED, "plan_review_material_invalid")
+    material_hash = material.material_hash
     draft = InteractionDraft(
         request_id=uuid5(
             NAMESPACE_URL,
@@ -968,6 +1108,7 @@ def _outcome_from_state(state: InteractiveGraphState) -> SegmentOutcome:
         preparing_interaction_id=state.preparing_interaction_id,
         safe_reason=state.safe_reason,
         applied_message_seq=state.applied_seq,
+        plan_proposal=state.plan_proposal,
     )
 
 

@@ -18,9 +18,11 @@ from app.agent.interactive.context import (
 )
 from app.agent.interactive.context_budget import estimate_input
 from app.agent.interactive.model_port import (
+    AnsweredPlanReview,
     ClaimBlock,
     FinalAnalysis,
     ModelControlDecision,
+    PlanReviewMaterial,
     ToolBatch,
 )
 from app.agent.interactive.tools.contracts import (
@@ -526,6 +528,41 @@ class FakeStager:
         if self.refs is not None:
             return self.refs
         return (ArtifactRef(artifact_id=uuid4(), sha256="f" * 64),)
+
+
+# 计划审核替身：默认没有已回答审核；finalize 时返回合成计划语义材料，供 AP-01 测试。
+# 材料值只用于路由断言，不代表真实计划/采纳或财务内容。
+class FakePlanReviews:
+    def __init__(
+        self,
+        *,
+        answered: AnsweredPlanReview | None = None,
+        material_hash: str = "a" * 64,
+        error: Exception | None = None,
+    ) -> None:
+        self.answered = answered
+        self.material_hash = material_hash
+        self.error = error
+        self.material_calls: list[tuple[ExecutionContext, ArtifactRef]] = []
+
+    async def material_for(
+        self,
+        context: ExecutionContext,
+        plan_ref: ArtifactRef,
+    ) -> PlanReviewMaterial:
+        self.material_calls.append((context, plan_ref))
+        if self.error is not None:
+            raise self.error
+        return PlanReviewMaterial(
+            plan_ref=plan_ref,
+            material_hash=self.material_hash,
+            pool_id=uuid4(),
+            pool_generation=1,
+        )
+
+    async def answered_for(self, context: ExecutionContext) -> AnsweredPlanReview | None:
+        _ = context
+        return self.answered
 
 
 # 组装模型调用批次；只允许最多四项，调用标识唯一。

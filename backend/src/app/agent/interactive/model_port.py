@@ -14,6 +14,7 @@ from app.agent.interactive.context import ModelContext
 from app.agent.interactive.tools.contracts import ToolRequest
 from app.agent_runs.attempts import TokenUsage
 from app.agent_runs.decisions import ControlProposal
+from app.agent_runs.interactions import InteractionDecision
 from app.agent_runs.segments import ExecutionContext
 from app.shared.agent_types import AgentModel, ArtifactRef, is_sha256
 
@@ -313,9 +314,50 @@ class AnalysisArtifactStager(Protocol):
     ) -> tuple[ArtifactRef, ...]: ...
 
 
+# AP-01 采纳材料：计划语义指纹必须与计划版本/池代次绑定，不能使用含报价的核验材料。
+class PlanReviewMaterial(AgentModel):
+    plan_ref: ArtifactRef
+    material_hash: str
+    pool_id: UUID
+    pool_generation: int = Field(ge=0)
+
+    @field_validator("material_hash")
+    @classmethod
+    def validate_material_hash(cls, value: str) -> str:
+        if not is_sha256(value):
+            raise ValueError("计划审核材料指纹必须是 64 位小写十六进制")
+        return value
+
+
+# 已响应但尚未应用的 AP-01；T14 的产物服务从交互/反馈仓储读取并复核计划版本。
+# material_refs 只包含已暂存的不可变引用，不能携带完整计划或用户财务文本。
+class AnsweredPlanReview(AgentModel):
+    interaction_id: UUID
+    revision: int = Field(ge=1)
+    decision: InteractionDecision
+    material_refs: tuple[ArtifactRef, ...] = Field(min_length=1, max_length=32)
+    material: PlanReviewMaterial
+
+
+# 计划审核端口：finalize 用它构造 AP-01 材料，prepare 用它恢复已回答的审核。
+# 未注入时图不能让带 plan_ref 的分析进入 AP-01，避免生成不可采纳的错误材料指纹。
+class PlanReviewPort(Protocol):
+    async def material_for(
+        self,
+        context: ExecutionContext,
+        plan_ref: ArtifactRef,
+    ) -> PlanReviewMaterial: ...
+
+    async def answered_for(
+        self,
+        context: ExecutionContext,
+    ) -> AnsweredPlanReview | None: ...
+
+
 __all__ = [
     "AnalysisArtifactStager",
     "AnalysisStagingError",
+    "AnsweredPlanReview",
     "ClaimBlock",
     "ClaimFactRef",
     "FinalAnalysis",
@@ -324,5 +366,7 @@ __all__ = [
     "ModelControlDecision",
     "ModelDecision",
     "ModelPort",
+    "PlanReviewMaterial",
+    "PlanReviewPort",
     "ToolBatch",
 ]

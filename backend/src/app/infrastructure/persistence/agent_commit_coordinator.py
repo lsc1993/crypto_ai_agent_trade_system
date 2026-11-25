@@ -606,6 +606,9 @@ class SqlAlchemyAgentCommitCoordinator:
                                 safe_reason=application.reason,
                                 applied_message_seq=effective.applied_message_seq,
                             )
+                    # 用户已响应但未转入采纳的审核（澄清回答、拒绝、要求修改）在任务终结时
+                    # 原子标记为 applied；否则 answered 仍占用活动待办槽，任务会永久重排。
+                    await _close_answered_interactions(session, run, now=database_now)
                     active = await _lock_active_interaction(session, run.id)
                     if active is not None:
                         await _defer_run(
@@ -1002,6 +1005,44 @@ async def _expire_active_interactions(
             revision=run.revision,
             event_type=RunEventType.INTERACTION_EXPIRED,
             payload={"interactionId": str(row.id), "reason": reason},
+            occurred_at=now,
+        )
+
+
+async def _close_answered_interactions(
+    session: AsyncSession,
+    run: AgentRunRecord,
+    *,
+    now: datetime,
+) -> None:
+    """把未被采纳的已回答待办收尾为 applied，避免任务因活动槽永久重排。
+
+    APPLIED 在这里表示“用户决定已消费/任务已据此终结”，不表示计划已采纳；
+    计划采纳只由 apply_plan_adoption 在池锁与材料校验后写入。
+    """
+    rows = list(
+        (
+            await session.scalars(
+                select(AgentInteractionRecord)
+                .where(
+                    AgentInteractionRecord.run_id == run.id,
+                    AgentInteractionRecord.status == InteractionStatus.ANSWERED.value,
+                )
+                .with_for_update()
+            )
+        ).all()
+    )
+    for row in rows:
+        row.status = InteractionStatus.APPLIED.value
+        row.state_version += 1
+        row.applied_at = now
+        await append_run_event(
+            session,
+            run_id=run.id,
+            workspace_id=run.workspace_id,
+            revision=run.revision,
+            event_type=RunEventType.INTERACTION_APPLIED,
+            payload={"interactionId": str(row.id), "revision": run.revision},
             occurred_at=now,
         )
 

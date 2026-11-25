@@ -38,7 +38,9 @@ from app.agent_runs.interactions import (
     interaction_response_sha256,
 )
 from app.agent_runs.messages import (
+    MessageKind,
     MessageReceipt,
+    RecordedUserMessage,
     UserMessage,
     user_message_sha256,
 )
@@ -53,7 +55,7 @@ from app.infrastructure.persistence.models.agent_interactions import (
     AgentUserMessageRecord,
 )
 from app.infrastructure.persistence.models.agent_runs import AgentRunQueueRecord, AgentRunRecord
-from app.shared.agent_types import ArtifactRef, require_utc
+from app.shared.agent_types import ArtifactRef, VersionRef, require_utc
 
 _ACTIVE_INTERACTION_STATUSES = ("preparing", "pending", "answered")
 _PENDING_INTERACTION_STATUSES = ("pending",)
@@ -358,6 +360,101 @@ class SqlAlchemyAgentInteractionRepository:
                 return tuple(_human_from_row(row) for row in rows)
         except AgentRunError:
             raise
+        except SQLAlchemyError:
+            raise AgentRunError("storage_unavailable") from None
+
+    # 读取当前修订下最近一次已响应的计划审核；只返回交互与用户决定，不返回审核正文。
+    async def latest_answered_plan_review(
+        self,
+        workspace_id: UUID,
+        run_id: UUID,
+        revision: int,
+    ) -> tuple[HumanInteraction, InteractionDecision] | None:
+        try:
+            async with self._factory() as session:
+                interaction = await session.scalar(
+                    select(AgentInteractionRecord)
+                    .where(
+                        AgentInteractionRecord.workspace_id == workspace_id,
+                        AgentInteractionRecord.run_id == run_id,
+                        AgentInteractionRecord.revision == revision,
+                        AgentInteractionRecord.status == InteractionStatus.ANSWERED.value,
+                        AgentInteractionRecord.action.in_(
+                            ("adopt_manual_plan", "adopt_revised_plan")
+                        ),
+                    )
+                    .order_by(AgentInteractionRecord.created_at.desc())
+                    .limit(1)
+                )
+                if interaction is None:
+                    return None
+                feedback = await session.scalar(
+                    select(AgentInteractionFeedbackRecord)
+                    .where(
+                        AgentInteractionFeedbackRecord.workspace_id == workspace_id,
+                        AgentInteractionFeedbackRecord.interaction_id == interaction.id,
+                    )
+                    .order_by(AgentInteractionFeedbackRecord.created_at.desc())
+                    .limit(1)
+                )
+                if feedback is None:
+                    raise AgentRunError("integrity_violation")
+                return _human_from_row(interaction), InteractionDecision(feedback.decision)
+        except AgentRunError:
+            raise
+        except (ValidationError, ValueError, TypeError) as error:
+            raise AgentRunError("integrity_violation") from error
+        except SQLAlchemyError:
+            raise AgentRunError("storage_unavailable") from None
+
+    # 分页重读用户消息；只返回所属工作台/任务的记录，正文不进入 SSE 或模型 trace。
+    async def list_messages(
+        self,
+        workspace_id: UUID,
+        run_id: UUID,
+        *,
+        page: int,
+        page_size: int,
+    ) -> tuple[tuple[RecordedUserMessage, ...], int]:
+        if page < 1 or not 1 <= page_size <= 100:
+            raise AgentRunError("invalid_message")
+        try:
+            async with self._factory() as session:
+                owned = await session.scalar(
+                    select(AgentRunRecord.id).where(
+                        AgentRunRecord.id == run_id,
+                        AgentRunRecord.workspace_id == workspace_id,
+                    )
+                )
+                if owned is None:
+                    raise AgentRunError("run_not_found")
+                total = await session.scalar(
+                    select(func.count())
+                    .select_from(AgentUserMessageRecord)
+                    .where(
+                        AgentUserMessageRecord.workspace_id == workspace_id,
+                        AgentUserMessageRecord.run_id == run_id,
+                    )
+                )
+                rows = list(
+                    (
+                        await session.scalars(
+                            select(AgentUserMessageRecord)
+                            .where(
+                                AgentUserMessageRecord.workspace_id == workspace_id,
+                                AgentUserMessageRecord.run_id == run_id,
+                            )
+                            .order_by(AgentUserMessageRecord.sequence)
+                            .offset((page - 1) * page_size)
+                            .limit(page_size)
+                        )
+                    ).all()
+                )
+                return tuple(_recorded_message(row) for row in rows), int(total or 0)
+        except AgentRunError:
+            raise
+        except (ValidationError, ValueError, TypeError) as error:
+            raise AgentRunError("integrity_violation") from error
         except SQLAlchemyError:
             raise AgentRunError("storage_unavailable") from None
 
@@ -708,6 +805,27 @@ def _message_receipt(
             recorded_at=message.received_at,
         )
     except (ValidationError, ValueError) as error:
+        raise AgentRunError("integrity_violation") from error
+
+
+# 将消息行投影为受限重读视图；正文和引用只返回给所属工作台读取接口。
+def _recorded_message(row: AgentUserMessageRecord) -> RecordedUserMessage:
+    try:
+        return RecordedUserMessage(
+            request_id=row.request_id,
+            message_id=row.id,
+            run_id=row.run_id,
+            sequence=row.sequence,
+            kind=MessageKind(row.kind),
+            text=row.text,
+            planning_ref=(
+                None if row.planning_ref is None else VersionRef.model_validate(row.planning_ref)
+            ),
+            received_at=row.received_at,
+            applied_at=row.applied_at,
+            state="applied" if row.applied_at is not None else "recorded",
+        )
+    except (ValidationError, ValueError, TypeError) as error:
         raise AgentRunError("integrity_violation") from error
 
 

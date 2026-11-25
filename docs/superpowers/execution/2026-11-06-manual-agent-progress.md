@@ -1262,6 +1262,19 @@ T07 提交边界未变：未修改 worker/审计协调器；活动时间在返�
 - 本轮未执行前端 lint/typecheck/Vitest/build、浏览器 e2e、HTTP/SSE 或生产 lifespan；原因是 T13 只交付后端规划/采纳/占用模块，未接入 T14 API/前端/装配。
 - 审查请求：首轮 `T13-review-request.md`；报告 `T13-review-result.md`；第一次 `T13-rereview-request.md`/`T13-rereview-a4f04d4.md`；第二次 `T13-rereview-request-b3104ca.md`/`T13-rereview-b3104ca.md`；第三次 `T13-rereview-request-0decefe.md`/`T13-rereview-0decefe.md`；第四次 `T13-rereview-request-5f0a36a.md`/`T13-rereview-5f0a36a.md`；第五次 `T13-rereview-request-89fa4d0.md`；第六次至第二十二次请求/报告见 `docs/superpowers/reviews/manual-agent/T13-rereview-*.md`；第二十三次 `T13-rereview-request-8254820.md`/`T13-rereview-8254820.md`；第二十四次 `T13-rereview-request-e270d81.md`/`T13-rereview-e270d81.md`。当前 `review_status=approved`（`reviewed_tip=e270d81`），T14 等待用户明确指令。
 
+## T14：安全产物、受限 HTTP/SSE 与生产装配
+
+- 状态：`implemented`（实现、聚焦/SQL/静态/统一后端 full 验证完成后更新为 `verified`）；`review_status=awaiting_review`，T15 未开始。
+- 日期：2026-11-25；执行模型：DeepSeek Harness / `deepseek-flash`（具体构建版本未知）；文档版本：需求 v2.0、架构 v2.0、实施计划 v1.1、契约 v1.1（新增 C8.2）。
+- 基线：`main` 的 `ed7d626`；分支 `t14-interactive-api`；隔离工作区 `D:/project_git/t14`。主工作区保持干净，未合并/推送/部署。
+- FR/AC/HN：FR-07/FR-08/FR-09/FR-11/FR-12/FR-14/FR-15/FR-16/FR-17 的 HTTP/装配范围；AC-01 至 AC-03/AC-09 至 AC-19/AC-21 至 AC-30 的受控 API/产物/会话证据；HN-01/HN-05/HN-07/HN-11/HN-12/HN-13/HN-14/HN-15 按实现归属。真实模型语义质量、前端与业务库迁移不在本轮。
+- 改动：新增 `reports/interactive.py`、`agent/interactive/{artifacts,components}.py`、`tools/planning_tool.py`、`adapters/planning_ports.py`、`api/{agent_session,agent_responses,agent_dependencies}.py`、`api/routes/{agent_runs,strategies,knowledge,planning_profiles,manual_plans}.py`、`infrastructure/interactive_agent.py`；修改图/工具契约/任务契约/仓储/协调器/错误映射/config/main/router。新增 15 个测试文件/夹具（见审查请求）。
+- 关键取舍：公开产物只含 `market_report`/`decision` 安全内容或 `plan_ref`，内部 `context_manifest` 永不投影；AP-01 使用计划语义 `material_hash`，从 ANSWERED 审核恢复，approve 交 coordinator 原子采纳、reject/request_changes 安全完成；非采纳 ANSWERED 在终态收尾为 applied。图在冻结证据后把 epoch 写回片段 `ExecutionContext`，供工具/产物核对。会话为 HttpOnly SameSite=Strict Cookie + 会话绑定 CSRF，写入另验 Origin/Host。规划工具只返回引用/readiness/阻断检查名，阻断/过期/服务拒绝 degraded。生产组件由 `build_interactive_components` 组合，功能旗标默认关闭；MCP 不可用/模型密钥缺失在能力接口明确原因，不回退 Mock。
+- 接口/迁移：新增 `RunInput.revalidate_plan_id`（普通启动拒绝非 None；None 时从规范指纹排除以兼容旧请求）；新增 `PlanReviewMaterial`/`AnsweredPlanReview`/`PlanReviewPort`、`PlanRevalidationPort`、`InteractiveArtifactView`/`StoredInteractiveArtifact`、`RecordedUserMessage`/`MessageReader`、`CommitmentResolutionView`、`AgentRunQueryRepository`、`InteractiveComponents`；新增 `interactive_agent_enabled`/`manual_planning_enabled`/`agent_internal_api_port` 配置。无新增依赖、无新迁移；迁移 head 仍为 `0028_manual_plans`。
+- 验证（截至本记录）：聚焦 T14 43 passed；交互式/API/报告/安全聚焦 145 passed；非数据库后端 1340 passed（1 个失败由宿主 `DEEPSEEK_MODEL` 环境覆盖导致，清除后重跑通过）；隔离 PostgreSQL 后端 full 1686 passed；新增 SQL 产物/历史 2 passed、生产装配冒烟 1 passed；Ruff/格式/Pyright/架构门禁/迁移链通过；统一 `verify.py full --component backend` 结果见审查请求。
+- 未验证：前端 lint/typecheck/Vitest/build、浏览器/HTTP e2e、真实模型调用与语义质量、真实 MCP TCP 发送、业务库迁移/部署、完整进程重启与跨进程工具历史恢复、SSE 实时订阅/心跳。当前没有启动生产服务，也没有修改 `.env`/凭证/业务库或发起真实资金操作。
+- 审查请求：`docs/superpowers/reviews/manual-agent/T14-review-request.md`。本轮只在原审查助手对当前版本给出正式通过结论后放行 T15。
+
 ## 后续接续规则
 
 1. T00 已由原审查助手正式通过，`reviewed_tip` 为 `f870de1`，并以 fast-forward 方式合并到 `main`。

@@ -12,6 +12,8 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from app.agent_runs.contracts import AgentRunError
+from app.api.agent_session import AgentSessionError
 from app.governance.audit import HarnessAuditStorageUnavailableError
 from app.governance.contracts import GovernancePolicyViolation
 from app.market.contracts import MarketDataUnavailableError
@@ -25,11 +27,56 @@ from app.research.backtests.contracts import (
     BacktestNotFoundError,
     BacktestStorageUnavailableError,
 )
+from app.research.knowledge.contracts import KnowledgeContractError
+from app.research.strategies.contracts import StrategyCatalogError
+from app.shared.agent_types import AgentContractError
 from app.symbols.contracts import SymbolError
+from app.trade_planning.commitments import PlanningCommitmentError
+from app.trade_planning.feedback import PlanningFeedbackError
+from app.trade_planning.inputs import PlanningInputError
+from app.trade_planning.ports import ManualPlanError
 from app.trades.contracts import TradeStorageUnavailableError
 from app.trades.service import TradeNotFoundError
 
 logger = structlog.get_logger(__name__)
+
+
+# 路由/依赖直接抛出的安全 HTTP 错误；与领域异常分开，避免把状态码散落到业务服务。
+class ApiError(Exception):
+    def __init__(
+        self,
+        status_code: int,
+        code: str,
+        message: str,
+        *,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.code = code
+        self.message = message
+        self.details = details or {}
+
+
+# 新 Agent/规划错误码到状态码的保守映射；未知码按请求冲突处理，不能默认为 200/500。
+_AGENT_RUN_STATUS: dict[str, int] = {
+    "request_conflict": 409,
+    "queue_full": 429,
+    "waiting_capacity_full": 429,
+    "thread_not_found": 404,
+    "parent_not_found": 404,
+    "run_not_found": 404,
+    "interaction_not_found": 404,
+    "attempt_not_found": 404,
+    "storage_unavailable": 503,
+    "invalid_event_page": 400,
+    "invalid_response": 400,
+    "invalid_message": 400,
+    "invalid_interaction": 400,
+    "invalid_activity": 400,
+    "invalid_budget_authorization": 400,
+    "invalid_attempt_transition": 400,
+}
 
 
 # ErrorEnvelope 定义当前接口的结构化字段，供 Pydantic 校验与响应序列化使用。
@@ -303,6 +350,76 @@ async def _symbol_error_handler(
     )
 
 
+# 路由显式抛出的安全错误；消息由调用方构造，不回显请求/上游原文。
+async def _api_error_handler(
+    _request: Request,
+    exception: Exception,
+) -> JSONResponse:
+    if not isinstance(exception, ApiError):
+        raise TypeError("API 错误处理器收到了不支持的异常类型")
+    return _response(
+        exception.status_code,
+        ErrorEnvelope(
+            code=exception.code,
+            message=exception.message,
+            details=exception.details,
+        ),
+    )
+
+
+# 本地会话错误：未登录 401、来源/CSRF/Host 拒绝 403；不返回 Cookie/CSRF 值。
+async def _agent_session_error_handler(
+    _request: Request,
+    exception: Exception,
+) -> JSONResponse:
+    if not isinstance(exception, AgentSessionError):
+        raise TypeError("本地会话错误处理器收到了不支持的异常类型")
+    return _response(
+        exception.status_code,
+        ErrorEnvelope(code=exception.code, message=str(exception)),
+    )
+
+
+# Agent 任务稳定错误码映射；未知码按请求冲突处理，不泄露 SQL/连接/原始异常。
+async def _agent_run_error_handler(
+    _request: Request,
+    exception: Exception,
+) -> JSONResponse:
+    if not isinstance(exception, AgentRunError):
+        raise TypeError("Agent 任务错误处理器收到了不支持的异常类型")
+    status = _AGENT_RUN_STATUS.get(exception.code, 409)
+    return _response(
+        status,
+        ErrorEnvelope(code=exception.code, message="Agent 任务请求未被接受"),
+    )
+
+
+# 新领域契约错误统一返回稳定 code；状态按原因码语义保守映射。
+async def _agent_contract_error_handler(
+    _request: Request,
+    exception: Exception,
+) -> JSONResponse:
+    if not isinstance(exception, AgentContractError):
+        raise TypeError("领域契约错误处理器收到了不支持的异常类型")
+    code = exception.code
+    return _response(
+        _contract_status(code),
+        ErrorEnvelope(code=code, message=str(exception)),
+    )
+
+
+def _contract_status(code: str) -> int:
+    if code.endswith("_not_found"):
+        return 404
+    if "unavailable" in code:
+        return 503
+    if "in_future" in code:
+        return 400
+    if any(token in code for token in ("invalid", "parameter", "query", "required", "incomplete")):
+        return 400
+    return 409
+
+
 # 将具体领域异常优先映射到其处理器，并注册最终未处理异常兜底响应。
 def install_exception_handlers(app: FastAPI) -> None:
     app.add_exception_handler(
@@ -360,6 +477,47 @@ def install_exception_handlers(app: FastAPI) -> None:
     app.add_exception_handler(
         SymbolError,
         _symbol_error_handler,
+    )
+    app.add_exception_handler(
+        ApiError,
+        _api_error_handler,
+    )
+    app.add_exception_handler(
+        AgentSessionError,
+        _agent_session_error_handler,
+    )
+    app.add_exception_handler(
+        AgentRunError,
+        _agent_run_error_handler,
+    )
+    # 具体子类先注册，未单独登记的 Strategy/Knowledge/Planning/Feedback 错误由基类兜底。
+    app.add_exception_handler(
+        ManualPlanError,
+        _agent_contract_error_handler,
+    )
+    app.add_exception_handler(
+        PlanningFeedbackError,
+        _agent_contract_error_handler,
+    )
+    app.add_exception_handler(
+        PlanningCommitmentError,
+        _agent_contract_error_handler,
+    )
+    app.add_exception_handler(
+        StrategyCatalogError,
+        _agent_contract_error_handler,
+    )
+    app.add_exception_handler(
+        KnowledgeContractError,
+        _agent_contract_error_handler,
+    )
+    app.add_exception_handler(
+        PlanningInputError,
+        _agent_contract_error_handler,
+    )
+    app.add_exception_handler(
+        AgentContractError,
+        _agent_contract_error_handler,
     )
     app.add_exception_handler(
         Exception,

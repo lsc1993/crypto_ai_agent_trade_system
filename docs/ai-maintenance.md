@@ -54,7 +54,17 @@ T11 的模型图仅通过注入的 `ToolPort` 消费已登记工具，未把 MCP
 
 计算使用后端 `Decimal` 与显式 80 位 localcontext，最终按 18 位结算精度量化：风险/保证金向上、收益/比率向下。风险额度取政策与资料的多项最小值；数量只按步长向下取整，最小数量/名义额冲突直接阻断，不向上加量或移动结构。入场带按 tick 向内取整；止损/目标仅在评估器声明 `strict` 或 `conservative_one_tick` 时处理；市价单必须有明确最大不利成交价并与报价/滑点上界一致。成本使用声明上界，入场费、退出费、滑点/价差和持有成本各计一次；最终净盈亏比由结算量化后的风险/收益复算。入场与止损/目标退出分别验证订单类型、MARKET_LOT_SIZE 步长/上下限和退出名义额；清单要求完整固定检查集合及正确 required 语义。缺失输入为 unknown，确定冲突才 fail；当日损益检查在下一 UTC 零点到期。`PlanningRefs.pool_generation` 是当前池代次，允许晚于分别写入的 profile/policy 创建代次；只拒绝未来代次。强平比较仅在保证金预览已证明适用于本计划后进行；保守取整调整量也使用显式高精度上下文。
 
-保证金证据标记为用户声明的交易所预览，必须与本次产品、方向、入场价、数量、名义额和初始保证金一致；历史 T03 快照缺少绑定字段时保持待补，冻结草稿按 `fields_set` 区分省略与显式 null，不物化默认值。强平检查只验证止损在参考价安全一侧，**不**等于真实强平公式、账户核实或不会强平。任何缺项/未知项返回 `unknown`，不会因用户采纳变成 pass。T13 已增加规划服务、readiness、不可变计划/检查版本、AP-01 采纳、单池占用、重验、手工反馈和占用处理；仍未接入 HTTP/SSE、前端或生产 lifespan，不可从内测 SQL 推断产品手动计划闭环已上线。验证入口为 `tests/trade_planning/`，不连接真实资金或交易所。
+保证金证据标记为用户声明的交易所预览，必须与本次产品、方向、入场价、数量、名义额和初始保证金一致；历史 T03 快照缺少绑定字段时保持待补，冻结草稿按 `fields_set` 区分省略与显式 null，不物化默认值。强平检查只验证止损在参考价安全一侧，**不**等于真实强平公式、账户核实或不会强平。任何缺项/未知项返回 `unknown`，不会因用户采纳变成 pass。T13 已增加规划服务、readiness、不可变计划/检查版本、AP-01 采纳、单池占用、重验、手工反馈和占用处理；T14 增加受限 API/SSE 与生产装配。验证入口为 `tests/trade_planning/` 与 `tests/api/`，不连接真实资金或交易所。
+
+### 安全产物、受限 API 与生产装配（T14 模块）
+
+`reports/interactive.py` 定义公开业务产物：`market_report`/`decision` 只含模型定性文本、证据/事实引用和限制，`manual_plan` 只含不可变 `ArtifactRef`；内部 `context_manifest` 永不作为公开产物。`agent/interactive/artifacts.py` 的 `InteractiveArtifactService` 在暂存前复核证据归属、计划候选/策略/readiness/有效期，保存报告/决策，并为 AP-01 提供计划语义 `material_hash`、池标识和代次。带计划的最终分析如果没有计划审核端口会安全降级，不能生成 coordinator 无法采纳的材料指纹。
+
+`api/agent_session.py` 提供单用户本地会话：随机 HttpOnly、SameSite=Strict Cookie、8 小时有效期、会话绑定 CSRF；读取只验 Cookie，写入另验精确 Origin/Host 与 `X-CSRF-Token`。固定工作台是 C1 常量，不提供密码/多用户隔离或订单权限。`api/routes/agent_runs.py` 等提供任务/消息/审核/事件/产物、策略、知识、规划资料和手动计划路由；分页为 `{items,page,pageSize,total}`，错误使用 `{code,message,details}`。SSE 当前按 `after` 补拉当前事件后关闭，浏览器重连继续；断开不取消任务。
+
+`agent/interactive/tools/planning_tool.py` 登记 `build_manual_trade_plan`（能力 `manual_plan_draft`），只返回计划引用、readiness、阻断检查名和安全摘要，不把数量/金额/保证金放入模型上下文。`agent/interactive/graph.py` 在冻结证据后把 epoch 写回本片段 `ExecutionContext`，并可由 Answered AP-01 恢复；approve 生成 `PlanAdoptionProposal`，reject/request_changes 安全完成。coordinator 在任务终态把未被采纳的 ANSWERED 待办标记 applied，避免活动槽永久阻塞。
+
+`infrastructure/interactive_agent.py` 是唯一生产装配工厂：SQL 仓储、预算/证据/上下文、工具网关、模型、规划服务、产物服务、worker 与 MCP 客户端显式组合；`main.create_app` 只在旗标与数据库可用时创建，内部 MCP 由同一 lifespan 启停。MCP 不可用时保留受控本地策略读取但能力接口报告 `mcpAvailable=false`；模型密钥缺失报告 `modelNotConfigured`。HTTP/前端、真实模型、真实 MCP 发送、业务库迁移和进程恢复仍需 T15–T18/部署验收。
 
 ## AI Agent 生成与维护代码的注释要求
 

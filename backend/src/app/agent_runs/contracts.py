@@ -118,6 +118,9 @@ class RunInput(AgentModel):
     analysis_mode: Literal["current", "historical"] = "current"
     as_of: UtcDateTime | None = None
     budget_profile: Literal["standard"] = "standard"
+    # 仅 T14 重验入口使用：指向已采纳计划的稳定标识，由图在 prepare 阶段确定性重验，
+    # 不重新调用模型；普通研究与规划任务保持 None。
+    revalidate_plan_id: UUID | None = None
 
     # 策略参数必须能稳定序列化为有限 JSON；NaN/Infinity 会使请求指纹不可复现。
     @field_validator("parameters")
@@ -219,6 +222,9 @@ class RunSnapshot(AgentModel):
 # 会被误判为篡改。仓储先由 PostgreSQL 生成规范文本，本函数再移除请求键并稳定哈希。
 def canonical_run_input_json(data: RunInput) -> str:
     payload = data.model_dump(mode="json", by_alias=False)
+    # 新增的重验字段在普通任务中为 None；移除后保持 T04–T13 已提交请求的旧指纹稳定。
+    if payload.get("revalidate_plan_id") is None:
+        payload.pop("revalidate_plan_id", None)
     return json.dumps(
         payload,
         ensure_ascii=False,
@@ -239,6 +245,8 @@ def run_input_sha256(workspace_id: UUID, canonical_input_text: str) -> str:
         raise ValueError("请求指纹文本必须是 JSON 对象")
     payload = cast(dict[str, JsonValue], parsed)
     payload.pop("request_id", None)
+    if payload.get("revalidate_plan_id") is None:
+        payload.pop("revalidate_plan_id", None)
     content: dict[str, JsonValue] = {
         "workspaceId": str(workspace_id),
         "runInput": payload,
@@ -251,6 +259,8 @@ def run_input_sha256(workspace_id: UUID, canonical_input_text: str) -> str:
 # 仍必须按 integrity_violation 拒绝，不能为了兼容放宽完整性校验。
 def legacy_run_input_sha256(workspace_id: UUID, data: RunInput) -> str:
     payload = data.model_dump(mode="json", by_alias=False, exclude={"request_id"})
+    if payload.get("revalidate_plan_id") is None:
+        payload.pop("revalidate_plan_id", None)
     content: dict[str, JsonValue] = {
         "workspaceId": str(workspace_id),
         "runInput": cast(JsonValue, payload),

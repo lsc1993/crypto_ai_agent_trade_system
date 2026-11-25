@@ -66,6 +66,38 @@ class MessageReceipt(AgentModel):
         return self
 
 
+# 受限消息重读视图；正文只经所属工作台读取，不进入 SSE/事件/模型 trace。
+class RecordedUserMessage(AgentModel):
+    request_id: UUID
+    message_id: UUID
+    run_id: UUID
+    sequence: int = Field(ge=1)
+    kind: MessageKind
+    text: str | None = Field(default=None, max_length=MAX_MESSAGE_TEXT)
+    planning_ref: VersionRef | None = None
+    received_at: UtcDateTime
+    applied_at: UtcDateTime | None = None
+    state: Literal["recorded", "applied"]
+
+    @model_validator(mode="after")
+    def validate_state(self) -> RecordedUserMessage:
+        if (self.state == "applied") != (self.applied_at is not None):
+            raise ValueError("消息状态必须与应用时间一致")
+        return self
+
+
+# 消息分页读取端口；实现方校验工作台/任务归属并按序号升序返回。
+class MessageReader(Protocol):
+    async def list_messages(
+        self,
+        workspace_id: UUID,
+        run_id: UUID,
+        *,
+        page: int,
+        page_size: int,
+    ) -> tuple[tuple[RecordedUserMessage, ...], int]: ...
+
+
 # 消息仓储端口；SQL 实现负责行锁、序号分配和幂等映射。
 class MessageRepository(Protocol):
     async def record(
@@ -109,9 +141,11 @@ def user_message_sha256(run_id: UUID, message: UserMessage) -> str:
 __all__ = [
     "MAX_MESSAGE_TEXT",
     "MessageKind",
+    "MessageReader",
     "MessageReceipt",
     "MessageRepository",
     "MessageService",
+    "RecordedUserMessage",
     "UserMessage",
     "user_message_sha256",
 ]

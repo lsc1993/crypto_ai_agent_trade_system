@@ -1,0 +1,122 @@
+# T14 生产规划端口适配：从当前冻结证据/策略评估读取候选，从公开行情读取短时报价。
+# 只使用服务端 RunSnapshot、ExecutionContext 和已登记策略版本；模型不能提交价格或候选内容。
+# 不读取私有账户、订单、费率和保证金；报价引用是本次公开观测的确定性引用，不是成交保证。
+from __future__ import annotations
+
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+from typing import cast
+from uuid import NAMESPACE_URL, UUID, uuid5
+
+from app.agent_runs.ports import AgentRunReader
+from app.agent_runs.segments import ExecutionContext
+from app.market.contracts import MarketTimeframe
+from app.market.gateway import PublicMarketGateway
+from app.research.evidence import EvidenceUnavailableError
+from app.research.strategies.contracts import PriceCandidate
+from app.research.strategies.service import StrategyService
+from app.shared.agent_types import (
+    ArtifactRef,
+    JsonValue,
+    ProductKey,
+    require_utc,
+    sha256_json,
+)
+from app.trade_planning.contracts import PlanningQuote
+from app.trade_planning.service import PlanningServiceError
+
+# 用于观察当前价格的最小周期；规划不依赖 K 线结构，只使用摘要最新价。
+QUOTE_TIMEFRAME = MarketTimeframe.H1
+QUOTE_VALIDITY = timedelta(seconds=60)
+
+
+# 候选读取：重新执行当前策略的确定性评估，从候选集合中按稳定 ID 取出精确候选。
+class StrategyPlanningCandidateSource:
+    def __init__(
+        self,
+        *,
+        runs: AgentRunReader,
+        strategies: StrategyService,
+    ) -> None:
+        self._runs = runs
+        self._strategies = strategies
+
+    async def load_candidate(
+        self,
+        context: ExecutionContext,
+        candidate_id: str,
+    ) -> PriceCandidate:
+        snapshot = await self._runs.get(context.fence.workspace_id, context.fence.run_id)
+        if snapshot is None or snapshot.revision != context.fence.revision:
+            raise PlanningServiceError("planning_run_unavailable")
+        evidence = context.evidence_epoch
+        if evidence is None:
+            raise PlanningServiceError("planning_evidence_unavailable")
+        try:
+            evaluation = await self._strategies.evaluate(
+                context.fence.workspace_id,
+                context.strategy_ref,
+                snapshot.input.parameters,
+                evidence,
+            )
+        except EvidenceUnavailableError:
+            raise PlanningServiceError("planning_evidence_unavailable") from None
+        for candidate in evaluation.candidates:
+            if str(candidate.candidate_id) == candidate_id:
+                return candidate
+        raise PlanningServiceError("planning_candidate_not_found")
+
+
+# 公开报价读取：一次摘要读取，保留观测/有效期；不缓存或用历史值冒充当前报价。
+class PublicMarketPlanningQuoteSource:
+    def __init__(
+        self,
+        *,
+        market: PublicMarketGateway,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
+        self._market = market
+        self._clock = clock or (lambda: datetime.now(UTC))
+
+    async def load_quote(
+        self,
+        workspace_id: UUID,
+        product: ProductKey,
+    ) -> PlanningQuote:
+        _ = workspace_id
+        detail = await self._market.get_market(product.symbol, (QUOTE_TIMEFRAME,))
+        observed_at = require_utc(detail.summary.freshness.observed_at)
+        now = require_utc(self._clock())
+        if observed_at > now:
+            raise PlanningServiceError("planning_quote_from_future")
+        expires_at = min(observed_at + QUOTE_VALIDITY, now + QUOTE_VALIDITY)
+        if expires_at <= now:
+            raise PlanningServiceError("planning_quote_stale")
+        price = detail.summary.price
+        payload: dict[str, JsonValue] = {
+            "product": product.model_dump(mode="json", by_alias=False),
+            "price": str(price),
+            "observedAt": observed_at.isoformat(),
+            "expiresAt": expires_at.isoformat(),
+            "source": detail.summary.freshness.source,
+        }
+        digest = sha256_json(cast(JsonValue, payload))
+        return PlanningQuote(
+            artifact=ArtifactRef(
+                artifact_id=uuid5(NAMESPACE_URL, f"public-quote:{digest}"),
+                sha256=digest,
+            ),
+            price=price,
+            observed_at=observed_at,
+            expires_at=expires_at,
+            source=detail.summary.freshness.source,
+            max_adverse_price=price,
+        )
+
+
+# 保留显式证据端口检查：候选读取不接收调用方传入 evidence epoch 之外的替代快照。
+__all__ = [
+    "QUOTE_VALIDITY",
+    "PublicMarketPlanningQuoteSource",
+    "StrategyPlanningCandidateSource",
+]
