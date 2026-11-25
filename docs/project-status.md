@@ -56,7 +56,7 @@
 
 ## 本次整理的行为
 
-2026-11-25 T14 首轮正式审查判定 `changes_requested`（6 P1 + 6 P2，`T14-review-result.md`），T15 暂缓。R1 修复已落地：规划旗标与产品绑定、消息应用水位、MCP 单前缀挂载与逐请求 C5 传输预算、公开产物事实/数值校验与原子写入、CONTROL 直接采纳拒绝、审核到期上限、重验 blocked 降级、SSE Last-Event-ID、规划池/规则刷新入口和知识路径文档绑定。最终实现/验证 tip 与复审范围见 `docs/superpowers/reviews/manual-agent/T14-rereview-request.md`；在用户传回原审查助手正式通过结论前，T14 仍为 `awaiting_review`，不能宣称已上线或进入 T15。
+2026-11-26 T14 第二轮复审仍判 `changes_requested`（3 P1 + 4 P2；报告 `T14-rereview-75cffef.md`）。R2 修复已落地：消息先构建上下文后应用水位、规划报价单端点单次传输、FINALIZE 计划产品绑定、MCP 端口探测、事实证据/内联标记校验、SSE 游标上界、pool/refs 单快照、关闭规划时的公开决策与旧 AP-01 响应门禁。新的实现/验证 tip 与复审范围见 `docs/superpowers/reviews/manual-agent/T14-rereview-r2-request.md`；在用户传回原审查助手正式通过结论前，T14 仍为 `awaiting_review`，T15 不得开始。首轮审查（6 P1 + 6 P2）与 R1 修复记录保留在进度、契约 C8.3 和 `T14-rereview-request.md`。
 
 2026-11-25 T14 安全产物、受限 HTTP/SSE 与生产装配实现（首轮自测）：新增 `reports/interactive.py`、`agent/interactive/artifacts.py`、`tools/planning_tool.py`、`api/agent_session.py`、`api/agent_responses.py`、`api/routes/{agent_runs,strategies,knowledge,planning_profiles,manual_plans}.py`、`infrastructure/interactive_agent.py` 及共享依赖/测试。公开产物只含 `market_report`/`decision` 安全内容或 `plan_ref`，内部 `context_manifest` 永不投影；AP-01 使用计划语义材料并可从 ANSWERED 审核恢复，非采纳回答在终态收尾。本地会话为 HttpOnly SameSite=Strict Cookie + CSRF，读写分别校验会话/Origin/Host，工作台固定为 C1 常量。规划工具只返回引用、readiness 和阻断检查名，阻断/过期/服务拒绝返回 degraded。`build_interactive_components` 组合 SQL 仓储、预算/证据/上下文、工具/MCP、模型图、规划/产物服务和 worker；`create_app` 仅在旗标与数据库可用时装配并由同一 lifespan 启停。未验证真实模型、真实 TCP MCP 发送、前端、浏览器 e2e、业务库迁移和完整进程恢复；功能旗标默认关闭，不能宣称产品手动规划闭环已上线。验证与审查材料见 `docs/superpowers/reviews/manual-agent/T14-review-request.md` 和进度文件。
 

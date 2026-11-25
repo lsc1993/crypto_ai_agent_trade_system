@@ -328,6 +328,17 @@ AgentCapabilities 只含 enabled、modelAvailable、mcpAvailable、planningProdu
 - **F11 规划资料引导**：`GET /planning-pool` 返回当前 `poolId/generation/refs`（空库 generation=0）；`GET /planning-profiles`/`risk-policies` 使用独立最新读取，不再因无 profile 丢失已创建政策；新增 `POST /planning-venue-rules/refresh` 建立首份公开规则快照。
 - **F12 知识路径绑定**：`KnowledgeService.get_version` 按精确 ref 读取文档；发布路由拒绝路径 document_id 与正文版本 document_id 不一致（409），两个文档均不改写。
 
+### C8.4 T14 第二轮复审（R2）修复
+
+- **F2 消息上下文与水位**：`ContextHistoryReader.load_for_application` 读取到目标水位为止的全部已记录消息（允许 `applied_at` 尚空）；生产 SQL 与上下文构建使用该视图。图先成功构建包含本次新留言的上下文，再调用 `mark_applied`；预算不足时新留言作为必需块失败，持久化水位不前进。已回答 AP-01 且存在待应用留言时，先构建并应用留言，再恢复采纳提案；不静默丢弃。
+- **F4 单端点报价与失败结算**：生产行情网关新增 `get_quote`，只读 ticker 且 `max_attempts=1`；规划报价端口预留一个 C5 `TRANSPORT` 尝试并调用单端点，冷缓存/重验不会放大成摘要+K 线多请求。MCP 传输层对通过重定向/大小检查的普通 4xx/5xx 结算为 FAILED（`mcp_http_error`），不再记成功；预算耗尽测试断言阻塞后无额外 HTTP。
+- **F5 FINALIZE 产品绑定**：产物服务在已读运行快照与计划版本比对 `plan.product == run.input.product`；不一致返回 `plan_product_mismatch`，在 AP-01 材料/公开产物之前拒绝。
+- **F3 能力可用性**：`create_app` lifespan 在 MCP 注册端口启动后探测固定内部路径，未认证请求返回 401 才保持可用；连接失败/端口不匹配替换组件为 `mcp_available=false` 并附 `mcp_unreachable`，能力接口如实返回。
+- **F6 事实证据与内联标记**：事实目录返回 `fact_id -> evidence_ids`，块内引用必须属于该事实证据集合（`analysis_fact_evidence_mismatch`）；正文/摘要含 `[[fact:...]]` 等未渲染标记直接拒绝（`analysis_inline_fact_marker`）。保留合法事实引用与数值拒绝回归。
+- **F10 事件游标上界**：`after` 与 `Last-Event-ID` 都限制在 PostgreSQL Integer 可表示范围 `0..2147483647`；超界在 SQL 前返回 400 `invalid_event_page`。
+- **F11 同代次投影**：`PlanningInputService.get_pool_and_refs` 在一次 `resolve_current` 中同时产出顶层 pool 与 refs；`GET /planning-pool` 不再分两次读取，避免响应混合第 N/N+1 代。
+- **F1 关闭旗标产物/响应**：FINALIZE 在暂存前检查计划审核端口，关闭时不写带 `plan_ref` 的公开决策；产物服务自身也以 `planning_enabled` fail-closed。旧 AP-01 的响应入口在规划关闭时拒绝计划采纳回答（可读历史），不推断实际采纳。
+
 ## C9. 前向迁移与配置契约
 
 | 任务 | 新迁移文件（`backend/alembic/versions/`） | 主表及约束 |

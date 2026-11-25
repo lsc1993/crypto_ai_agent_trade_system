@@ -1295,6 +1295,21 @@ T07 提交边界未变：未修改 worker/审计协调器；活动时间在返�
 
 新增/修改回归覆盖上述路径（含真实 MCP 传输计数、T14 SQL 批量产物、ASGI MCP 挂载、SSE header、控制提案拒绝、TTL 上限、产品不匹配、事实/数值拒绝）。R1 最终验证：聚焦 305 passed（`.tmp/pytest/t14-r1-focused`）、T14 SQL 6 passed（`.tmp/pytest/t14-r1-sql`）、统一后端 full `verification=passed`、1701 collected / 1701 passed / 0 failed / 0 skipped（`.tmp/quality/t14-r1-full-backend.json`）；Ruff/格式/Pyright/架构门禁/迁移链通过。审查请求见 `docs/superpowers/reviews/manual-agent/T14-rereview-request.md`；本轮仍不自行标记正式通过。
 
+### T14 第二轮审查 R2 修复
+
+2026-11-26 复审对 `75cffef`/tree `02fde44` 仍判 `changes_requested`（报告 `T14-rereview-75cffef.md`）。三项 P1 与其余 P2 修复：
+
+- F2：新增上下文专用 `load_for_application`（含未 applied 的本次消息）；图先构建包含新留言的必含上下文，再持久化 `mark_applied`，紧预算不推进水位；已回答 AP-01 有留言时先构建/应用再恢复。SQL 与图回归覆盖顺序、内容和水位。
+- F4：生产网关新增单端点 `get_quote`（ticker、单次尝试），报价端口只预留一个 TRANSPORT；MCP 4xx/5xx 结算 FAILED；预算耗尽后不额外发送。真实 handler 测试覆盖请求数与结算。
+- F5：FINALIZE 直接引用已有计划时比对计划产品与当前运行产品，跨产品在暂存/AP-01 前拒绝。
+- F3：lifespan 探测注册端口/固定路径 401，不可达时能力 `mcpAvailable=false`、`mcp_unreachable`。
+- F6：事实目录返回 fact→evidence，块内事实必须与证据一致；拒绝未渲染 `[[fact:...]]` 标记。
+- F10：after/Last-Event-ID 上界 2147483647，超界 SQL 前 400。
+- F11：`get_pool_and_refs` 单次 `resolve_current` 投影 pool/refs，避免混合代次。
+- F1：关闭规划时暂存前拒绝带 plan_ref 决策，产物服务同样 fail-closed；旧 AP-01 采纳响应入口被关闭。
+
+R2 最终 tip：`100639f09a590d5b0e8db86f3fd0417029725930`（tree `46cb2308946e8cf250fda0327375c6b4dc52ffee`；24 个文件 +744/-95）。R2 聚焦 313 passed（`.tmp/pytest/t14-r2-focused-final`）、T14 SQL 6 passed（`.tmp/pytest/t14-r2-sql`）、统一后端 full `verification=passed`、1709 collected / 1709 passed / 0 failed / 0 skipped（`.tmp/quality/t14-r2-full-backend-final.json`）；Ruff/格式/Pyright/架构/迁移链通过。审查请求见 `docs/superpowers/reviews/manual-agent/T14-rereview-r2-request.md`；本轮仍不自行标记正式通过。
+
 ## 后续接续规则
 
 1. T00 已由原审查助手正式通过，`reviewed_tip` 为 `f870de1`，并以 fast-forward 方式合并到 `main`。
