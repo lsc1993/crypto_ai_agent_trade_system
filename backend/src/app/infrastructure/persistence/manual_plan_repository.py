@@ -1846,18 +1846,38 @@ async def _validate_closed_feedback(
             )
         ).all()
     )
+    # 已由先前事务正式更正的反馈只保留审计关联，不再参与任何后续结算判断：
+    # 不能作为本次平仓依据，也不能充当历史身份候选或历史数量上限。当前请求
+    # 声明的更正由 corrected_feedback_ids 表示，必须与本事务的历史更正分开；
+    # 所选依据若在本次更正集合中，契约层已拒绝，这里再做一层仓储防御。
     corrected_history_ids = set(
         (
             await session.scalars(
                 select(ManualPlanResolutionClarificationRecord.feedback_id).where(
+                    ManualPlanResolutionClarificationRecord.workspace_id == workspace_id,
                     ManualPlanResolutionClarificationRecord.plan_id == plan_id,
                     ManualPlanResolutionClarificationRecord.relation_kind == "corrected",
                 )
             )
         ).all()
     )
+    clarified_set = set(clarified_feedback_ids)
+    corrected_set = set(corrected_feedback_ids)
+    if feedback_id in corrected_history_ids or feedback_id in corrected_set:
+        raise ManualPlanConflictError(
+            "已被正式更正的反馈不能作为平仓依据",
+            code="plan_closed_feedback_incomplete",
+        )
+    # 无引用依据的归属唯一性只看未被更正的成交；历史误报和本次请求显式声明的
+    # 更正都不能继续占据身份候选，否则合法的新成交会被永久判为归属不唯一。
     historical_bases: dict[tuple[object, ...], set[tuple[object, ...]]] = {}
     for historical_row in feedback_rows:
+        if (
+            historical_row.id in corrected_history_ids
+            or historical_row.id in clarified_set
+            or historical_row.id in corrected_set
+        ):
+            continue
         try:
             historical_feedback = ExecutionFeedback.model_validate(historical_row.document)
         except (ValidationError, ValueError, TypeError):
@@ -1872,10 +1892,17 @@ async def _validate_closed_feedback(
         historical_bases.setdefault(historical_base, set()).add(
             _feedback_identity(historical_feedback)
         )
+    # 历史累计入场/退出上限同样排除已更正误报和本次显式声明的关系；否则误报
+    # 的大数量会一直抬高门禁，使真实完整成交无法覆盖。该检查与是否存在普通
+    # open 风险行无关（MM3）。
     history_entry_max: dict[tuple[object, ...], Decimal] = {}
     history_exit_max: dict[tuple[object, ...], Decimal] = {}
     for historical_row in feedback_rows:
-        if historical_row.id in set(clarified_feedback_ids) | set(corrected_feedback_ids):
+        if (
+            historical_row.id in corrected_history_ids
+            or historical_row.id in clarified_set
+            or historical_row.id in corrected_set
+        ):
             continue
         try:
             historical_feedback = ExecutionFeedback.model_validate(historical_row.document)
@@ -1893,14 +1920,16 @@ async def _validate_closed_feedback(
                 historical_feedback.exit_quantity,
             )
     closed_identity = _feedback_identity(feedback)
+    # 同组成交的后续普通反馈会取代旧完整依据；已更正的迟到误报和本次显式
+    # 声明的关系必须跳过，否则更正本身会反过来阻断新的合法结算。
     for other_row in feedback_rows:
-        if other_row.sequence <= row.sequence:
+        if other_row.sequence <= row.sequence or other_row.id == row.id:
             continue
-        if other_row.id == row.id:
-            continue
-        if other_row.id in corrected_history_ids or other_row.id in set(
-            clarified_feedback_ids
-        ) | set(corrected_feedback_ids):
+        if (
+            other_row.id in corrected_history_ids
+            or other_row.id in clarified_set
+            or other_row.id in corrected_set
+        ):
             continue
         try:
             other_feedback = ExecutionFeedback.model_validate(other_row.document)
@@ -1926,8 +1955,6 @@ async def _validate_closed_feedback(
         ).all()
     )
     risk_by_feedback = {row.feedback_id: row for row in risk_rows}
-    clarified_set = set(clarified_feedback_ids)
-    corrected_set = set(corrected_feedback_ids)
     for clarified_feedback_id in clarified_feedback_ids:
         await _validate_clarified_unknown(
             session,
@@ -1949,7 +1976,13 @@ async def _validate_closed_feedback(
     groups: dict[tuple[object, ...], list[ManualPlanRiskFeedbackRecord]] = {}
     base_identities: dict[tuple[object, ...], set[tuple[object, ...]]] = {}
     for risk_row in risk_rows:
-        if risk_row.feedback_id in clarified_set or risk_row.feedback_id in corrected_set:
+        # 历史更正的风险行本应由对应更正处理结算并关闭；若数据异常仍为 open，
+        # 也只能保留 hold，不能再把它当作普通风险候选绑定到新依据。
+        if (
+            risk_row.feedback_id in clarified_set
+            or risk_row.feedback_id in corrected_set
+            or risk_row.feedback_id in corrected_history_ids
+        ):
             continue
         risk_feedback_row = await session.get(ManualPlanFeedbackRecord, risk_row.feedback_id)
         if risk_feedback_row is None:
