@@ -14,6 +14,7 @@ from app.api.agent_responses import (
     KnowledgeImportInput,
     KnowledgePublishInput,
 )
+from app.api.errors import ApiError
 from app.research.knowledge.contracts import (
     KnowledgeHit,
     KnowledgeImport,
@@ -74,7 +75,10 @@ async def publish_knowledge(
     components: Components,
     access: WriteAccess,
 ) -> KnowledgeVersion:
-    _ = document_id
+    version = await components.knowledge.get_version(access.workspace_id, body.ref)
+    if version is None or version.document_id != document_id:
+        # 路径文档与正文引用必须绑定；不能发布路径之外的 B 文档。
+        raise ApiError(409, "knowledge_document_mismatch", "知识路径文档与正文版本不一致")
     return await components.knowledge.publish(
         access.workspace_id,
         body.ref,

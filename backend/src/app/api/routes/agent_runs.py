@@ -105,6 +105,9 @@ async def start_agent_run(
     components: Components,
     access: WriteAccess,
 ):
+    # 关闭手动规划时拒绝带规划资料的准入；旧任务恢复由装配层不注册规划工具兜底。
+    if body.planning is not None and not components.planning_enabled:
+        raise ApiError(403, "manual_planning_disabled", "手动规划未启用，不能启动规划任务")
     snapshot = await components.run_service.start(access.workspace_id, body)
     return snapshot
 
@@ -252,6 +255,15 @@ async def list_agent_events(
     after: Annotated[int, Query(ge=0)] = 0,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
 ):
+    last_event_id = request.headers.get("last-event-id")
+    if last_event_id is not None:
+        try:
+            last_seq = int(last_event_id)
+        except ValueError:
+            raise ApiError(400, "invalid_event_page", "Last-Event-ID 必须是序号") from None
+        if last_seq < 0:
+            raise ApiError(400, "invalid_event_page", "Last-Event-ID 必须是非负序号")
+        after = max(after, last_seq)
     page = await components.runs.list_events(
         access.workspace_id,
         run_id,

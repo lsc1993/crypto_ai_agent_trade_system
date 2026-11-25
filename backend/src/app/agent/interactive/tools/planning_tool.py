@@ -20,7 +20,7 @@ from app.agent.interactive.tools.contracts import (
 )
 from app.agent_runs.contracts import RunSnapshot
 from app.agent_runs.segments import ExecutionContext
-from app.shared.agent_types import AgentContractError, ArtifactRef, require_utc
+from app.shared.agent_types import AgentContractError, ArtifactRef, ProductKey, require_utc
 from app.trade_planning.contracts import (
     CheckStatus,
     OrderOperation,
@@ -42,6 +42,7 @@ class ManualPlanBuilder(Protocol):
         refs: PlanningRefs,
         *,
         order_operation: OrderOperation = OrderOperation.LIMIT,
+        expected_product: ProductKey | None = None,
     ) -> PlanningResult: ...
 
 
@@ -140,6 +141,7 @@ class PlanningToolHandler:
                 candidate_id,
                 refs,
                 order_operation=operation,
+                expected_product=snapshot.input.product,
             )
         except AgentContractError as error:
             return _degraded(

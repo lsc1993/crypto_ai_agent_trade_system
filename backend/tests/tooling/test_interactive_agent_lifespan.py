@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 from starlette.applications import Starlette
 
+from app.infrastructure.mcp.registry import McpServiceCredential
+from app.infrastructure.mcp.server import build_research_mcp
 from app.main import create_app
 from app.shared.config import AppSettings
 from tests.api import agent_fixtures as fixtures
@@ -16,6 +19,7 @@ from tests.api import agent_fixtures as fixtures
 class FakeMcpRuntime:
     def __init__(self) -> None:
         self.app = Starlette()
+        self.mount_app = Starlette()
         self.entered = False
         self.exited = False
 
@@ -54,6 +58,47 @@ def test_create_app_starts_and_stops_interactive_worker_and_mcp_lifespan(
 
     assert worker.stopped is True
     assert runtime.exited is True
+
+
+def test_host_mount_uses_single_mcp_prefix_and_requires_service_credential(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "app.main.AppSettings",
+        lambda: AppSettings(
+            database_url=None,
+            cors_allowed_origins=(fixtures.ORIGIN,),
+            interactive_agent_enabled=False,
+        ),
+    )
+
+    class EmptyCatalog:
+        async def get_published(self, workspace_id: Any, ref: Any) -> Any:
+            _ = workspace_id, ref
+            raise AssertionError("unauthenticated route must not read strategy")
+
+    credential = McpServiceCredential.generate()
+    runtime = build_research_mcp(
+        EmptyCatalog(),  # type: ignore[arg-type]
+        port=8000,
+        credential=credential,
+    )
+    app = create_app(
+        interactive_components=fixtures.components(),
+        interactive_mcp_runtime=runtime,
+    )
+
+    with TestClient(app, base_url="http://localhost:8000") as client:
+        # 宿主只应剥离一次 /internal/agent-mcp；未认证时到达 MCP 鉴权层返回 401。
+        unauth = client.post("/internal/agent-mcp/mcp", json={})
+        assert unauth.status_code == 401
+
+        authorized = client.post(
+            "/internal/agent-mcp/mcp",
+            json={},
+            headers={"Authorization": credential.authorization_header()},
+        )
+        assert authorized.status_code != 404
 
 
 def test_mcp_port_and_mount_are_not_enabled_without_flag(

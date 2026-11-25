@@ -76,8 +76,9 @@ class FakePlanning:
         refs: PlanningRefs,
         *,
         order_operation: OrderOperation = OrderOperation.LIMIT,
+        expected_product: object | None = None,
     ) -> PlanningResult:
-        _ = context, candidate_id, refs, order_operation
+        _ = context, candidate_id, refs, order_operation, expected_product
         if self.error is not None:
             raise self.error
         assert self.result is not None

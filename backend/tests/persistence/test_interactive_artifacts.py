@@ -7,7 +7,7 @@ from uuid import uuid4
 
 import pytest
 
-from app.agent_runs.contracts import RunStatus
+from app.agent_runs.contracts import AgentRunError, RunStatus
 from app.agent_runs.messages import MessageKind, UserMessage
 from app.infrastructure.persistence.agent_commit_coordinator import (
     SqlAlchemyAgentCommitCoordinator,
@@ -88,6 +88,31 @@ async def test_business_artifact_is_idempotent_and_context_manifest_is_not_publi
     assert total == 1
     assert listed[0].run_id == created.run_id
     assert listed[0].status is RunStatus.RUNNING
+
+
+@pytest.mark.asyncio
+async def test_business_artifact_batch_is_atomic_on_invalid_second_item(
+    migrated_database: MigratedDatabase,
+) -> None:
+    workspace = uuid4()
+    runs = SqlAlchemyAgentRunRepository(migrated_database.session_factory, clock=lambda: NOW)
+    coordinator = _coordinator(migrated_database)
+    created, context = await enqueue_and_claim(
+        runs,
+        coordinator,
+        workspace,
+        build_fixture(),
+    )
+
+    with pytest.raises(AgentRunError):
+        await runs.save_business_artifacts(
+            context.fence,
+            (
+                (MARKET_REPORT_ARTIFACT_TYPE, "complete", DOCUMENT),
+                ("context_manifest", None, {"blocks": []}),
+            ),
+        )
+    assert await runs.list_business_artifacts(workspace, created.run_id) == ()
 
 
 @pytest.mark.asyncio

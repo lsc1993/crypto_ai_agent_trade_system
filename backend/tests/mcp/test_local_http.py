@@ -180,7 +180,7 @@ class FakeBudget:
             revision=fence.revision,
             segment_id=fence.segment_id,
             attempt_number=1,
-            category=AttemptCategory.TOOL,
+            category=request.category,
             action_sequence=request.action_sequence,
             input_sha256=request.input_sha256,
             status=AttemptStatus.PREPARED,
@@ -219,6 +219,11 @@ class FakeBudget:
     async def status(self, fence: RunFence) -> BudgetStatus:
         _ = fence
         limits = initial_budget_limits()
+        sent = {
+            status
+            for status in AttemptStatus
+            if status not in {AttemptStatus.PREPARED, AttemptStatus.IN_FLIGHT}
+        }
         return BudgetStatus(
             model_limit=limits.model_calls,
             tool_limit=limits.tool_calls,
@@ -228,10 +233,20 @@ class FakeBudget:
             transport_limit=limits.transport_calls,
             model_calls=0,
             model_sent=0,
-            tool_calls=len(self.requests),
-            tool_sent=len(self.results),
-            transport_calls=0,
-            transport_sent=0,
+            tool_calls=sum(1 for item in self.requests if item.category is AttemptCategory.TOOL),
+            tool_sent=sum(
+                1
+                for item in self._attempts.values()
+                if item.category is AttemptCategory.TOOL and item.status in sent
+            ),
+            transport_calls=sum(
+                1 for item in self.requests if item.category is AttemptCategory.TRANSPORT
+            ),
+            transport_sent=sum(
+                1
+                for item in self._attempts.values()
+                if item.category is AttemptCategory.TRANSPORT and item.status in sent
+            ),
             input_tokens=0,
             output_tokens=0,
             active_seconds=0,
@@ -343,7 +358,7 @@ def _harness(*, registry: McpEndpointRegistry, catalog: SpyCatalog) -> _Harness:
     strategy = catalog.strategy
     budget = FakeBudget()
     tool = strategy_definition_tool()
-    client = McpToolClient(registry=registry, tool=tool)
+    client = McpToolClient(registry=registry, tool=tool, budget=budget)
     tool_registry = ToolRegistry([tool])
     gateway = ToolGateway(
         runs=FakeRuns(_snapshot(strategy)),
@@ -390,8 +405,42 @@ async def test_registered_tool_is_called_through_real_tcp_mcp() -> None:
     assert harness.client.last_request_count == 3
     assert "合成技术突破策略" in observation.safe_summary
     assert "价格突破结构" in observation.safe_summary
-    assert len(harness.budget.results) == 1
-    assert harness.budget.results[0][1].status is AttemptStatus.SUCCEEDED
+    # 一次工具调用同时产生 TOOL 结算和 3 个实际 MCP HTTP TRANSPORT 结算。
+    transport_requests = [
+        item for item in harness.budget.requests if item.category is AttemptCategory.TRANSPORT
+    ]
+    assert len(transport_requests) == 3
+    assert len(harness.budget.results) == 4
+    assert (
+        sum(
+            1
+            for _attempt_id, result in harness.budget.results
+            if result.status is AttemptStatus.SUCCEEDED
+        )
+        == 4
+    )
+
+
+@pytest.mark.asyncio
+async def test_multiple_mcp_calls_accumulate_shared_transport_attempts() -> None:
+    port = reserve_loopback_port()
+    strategy = _strategy()
+    catalog = SpyCatalog(strategy)
+    runtime = build_research_mcp(catalog, port=port)
+    registry = await runtime.build_client_registry()
+    harness = _harness(registry=registry, catalog=catalog)
+    async with serve_loopback(runtime.app, port=port):
+        first = await harness.client.call(harness.context, _request("call-1"))
+        second = await harness.client.call(harness.context, _request("call-2"))
+
+    assert first.status is ToolObservationStatus.OK
+    assert second.status is ToolObservationStatus.OK
+    transport_requests = [
+        item for item in harness.budget.requests if item.category is AttemptCategory.TRANSPORT
+    ]
+    assert len(transport_requests) == 6
+    # 每次实际请求使用独立动作序号，不能复用同一逻辑步骤。
+    assert len({item.action_sequence for item in transport_requests}) == 6
 
 
 @pytest.mark.asyncio

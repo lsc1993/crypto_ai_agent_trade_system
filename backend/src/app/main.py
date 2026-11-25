@@ -939,8 +939,8 @@ def create_app(
     app.include_router(health_router)
     app.include_router(api_router)
     if interactive_mcp_runtime is not None:
-        # 固定 loopback 只读服务挂载；其 lifespan 由上面的应用 lifespan 显式管理。
-        app.mount(MCP_MOUNT_PATH, interactive_mcp_runtime.app)
+        # 外层 FastAPI 已匹配并剥离 MCP_MOUNT_PATH；内层 mount_app 以根路径匹配工具端点。
+        app.mount(MCP_MOUNT_PATH, interactive_mcp_runtime.mount_app)
     return app
 
 

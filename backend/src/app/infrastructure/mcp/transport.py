@@ -5,9 +5,15 @@
 # 本模块不读取模型、业务库或凭据内容；Authorization 由调用方注入 httpx2 客户端。
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
+
 import httpx2
 
 from app.infrastructure.mcp.registry import McpEndpoint, McpServiceCredential
+
+# 每实际 MCP HTTP 请求先申请 C5 传输尝试；回调由客户端绑定任务预算账本。
+BeforeRequest = Callable[[], Awaitable[object]]
+AfterRequest = Callable[[object, bool, bool, str | None], Awaitable[None]]
 
 
 # 稳定传输错误；对外只暴露固定 code，不包含 URL、响应正文或异常链。
@@ -24,10 +30,14 @@ class BoundedMcpTransport(httpx2.AsyncBaseTransport):
         *,
         inner: httpx2.AsyncBaseTransport,
         endpoint: McpEndpoint,
+        before_request: BeforeRequest | None = None,
+        after_request: AfterRequest | None = None,
     ) -> None:
         self._inner = inner
         self._endpoint = endpoint
         self._request_count = 0
+        self._before_request = before_request
+        self._after_request = after_request
 
     @property
     def request_count(self) -> int:
@@ -101,15 +111,28 @@ class BoundedMcpTransport(httpx2.AsyncBaseTransport):
         # 上限检查先于计数：被拒绝的请求没有实际发送，不能计入“已发送”证据。
         if self._request_count >= self._endpoint.max_transport_requests:
             raise McpTransportError("transport_limit_exceeded")
+        token: object | None = None
+        if self._before_request is not None:
+            # 预算预留失败时不发送；异常不得被伪装成普通网络降级。
+            token = await self._before_request()
         self._request_count += 1
-
-        response = await self._inner.handle_async_request(request)
+        try:
+            response = await self._inner.handle_async_request(request)
+        except BaseException:
+            if self._after_request is not None and token is not None:
+                await self._after_request(token, False, True, "mcp_network_error")
+            raise
         try:
             self._reject_redirect(response)
-            return await self._bounded_response(response, request)
+            bounded = await self._bounded_response(response, request)
         except BaseException:
             await response.aclose()
+            if self._after_request is not None and token is not None:
+                await self._after_request(token, False, False, "mcp_response_error")
             raise
+        if self._after_request is not None and token is not None:
+            await self._after_request(token, True, False, None)
+        return bounded
 
     async def aclose(self) -> None:
         await self._inner.aclose()

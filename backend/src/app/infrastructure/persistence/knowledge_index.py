@@ -77,6 +77,36 @@ class SqlAlchemyKnowledgeIndex:
     def _now(self) -> datetime:
         return require_utc(self._clock())
 
+    # 按精确引用读取历史版本；发布路由据此核对路径文档 ID 与版本正文绑定。
+    async def get_version(
+        self,
+        workspace_id: UUID,
+        ref: VersionRef,
+    ) -> KnowledgeVersion | None:
+        try:
+            async with self._factory() as session:
+                row = await session.scalar(
+                    select(KnowledgeVersionRecord).where(
+                        KnowledgeVersionRecord.id == ref.version_id,
+                        KnowledgeVersionRecord.workspace_id == workspace_id,
+                    )
+                )
+                if row is None or row.sha256 != ref.sha256:
+                    return None
+                document = await session.scalar(
+                    select(KnowledgeDocumentRecord).where(
+                        KnowledgeDocumentRecord.id == row.document_id,
+                        KnowledgeDocumentRecord.workspace_id == workspace_id,
+                    )
+                )
+                if document is None:
+                    raise KnowledgeIntegrityError("知识版本缺少文档")
+                return _version_from_row(row, document)
+        except KnowledgeIntegrityError:
+            raise
+        except SQLAlchemyError:
+            raise KnowledgeIndexError("知识版本读取不可用") from None
+
     # 导入先创建不可变草稿；同文档重复内容返回原版本，发布后才进入检索。
     # 请求结果与版本、分块、文档元数据在同一事务提交，崩溃不会留下半个导入。
     async def import_text(

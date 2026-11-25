@@ -22,15 +22,17 @@ from app.agent.interactive.graph import (
 from app.agent.interactive.model_port import (
     AnalysisStagingError,
     AnsweredPlanReview,
+    ModelControlDecision,
     ModelDecision,
     PlanReviewMaterial,
 )
 from app.agent.interactive.state import SegmentOutcomeKind
 from app.agent_runs.contracts import AgentRunError
-from app.agent_runs.decisions import ControlAction
+from app.agent_runs.decisions import ControlAction, ControlProposal
 from app.agent_runs.interactions import InteractionDecision
 from app.agent_runs.segments import ExecutionContext, SegmentOutcome
 from tests.agent.interactive import graph_fixtures as fixtures
+from tests.api import agent_fixtures as api_fixtures
 
 
 # 汇总一次片段运行的全部替身，便于用例分别断言模型、工具、预算和交互副作用。
@@ -46,6 +48,7 @@ class _Harness:
     interactions: fixtures.FakeInteractions
     stager: fixtures.FakeStager
     plan_reviews: fixtures.FakePlanReviews | None
+    messages: fixtures.FakeMessagePort
 
 
 # 阻塞模型替身：用于证明 runner 在等待模型时被取消也会在 finally 记录活动时间。
@@ -81,9 +84,11 @@ async def _run(
     evidence: fixtures.FakeEvidence | None = None,
     model: fixtures.FakeModel | None = None,
     clock: Callable[[], datetime] | None = None,
+    received_seq: int = 0,
 ) -> tuple[SegmentOutcome, _Harness]:
     execution_context = fixtures.context()
-    snapshot = fixtures.snapshot(execution_context)
+    snapshot = fixtures.snapshot(execution_context, received_seq=received_seq)
+    message_port = fixtures.FakeMessagePort(snapshot)
     harness = _Harness(
         context=execution_context,
         runs=runs or fixtures.FakeRuns(snapshot),
@@ -97,6 +102,7 @@ async def _run(
         plan_reviews=(
             None if disable_plan_reviews else (plan_reviews or fixtures.FakePlanReviews())
         ),
+        messages=message_port,
     )
     runner = build_interactive_graph(
         GraphDependencies(
@@ -109,6 +115,7 @@ async def _run(
             interactions=harness.interactions,
             artifacts=harness.stager,
             plan_reviews=harness.plan_reviews,
+            messages=harness.messages,
             clock=clock or (lambda: fixtures.NOW),
         )
     )
@@ -554,6 +561,7 @@ async def test_answered_plan_approval_resumes_without_model_call_and_prepares_ad
             material_hash="a" * 64,
             pool_id=fixtures.uuid4(),
             pool_generation=1,
+            expires_at=fixtures.NOW + timedelta(hours=1),
         ),
     )
     outcome, harness = await _run(
@@ -573,6 +581,35 @@ async def test_answered_plan_approval_resumes_without_model_call_and_prepares_ad
 
 
 @pytest.mark.asyncio
+async def test_pending_message_is_applied_once_before_answered_plan_resume() -> None:
+    reference = fixtures.plan_ref()
+    answered = AnsweredPlanReview(
+        interaction_id=fixtures.uuid4(),
+        revision=1,
+        decision=InteractionDecision.APPROVE,
+        material_refs=(reference,),
+        material=PlanReviewMaterial(
+            plan_ref=reference,
+            material_hash="c" * 64,
+            pool_id=fixtures.uuid4(),
+            pool_generation=1,
+            expires_at=fixtures.NOW + timedelta(hours=1),
+        ),
+    )
+    outcome, harness = await _run(
+        decisions=[],
+        plan_reviews=fixtures.FakePlanReviews(answered=answered),
+        received_seq=1,
+    )
+
+    assert harness.messages.calls == [1]
+    assert outcome.kind is SegmentOutcomeKind.COMPLETED
+    assert outcome.applied_message_seq == 1
+    assert outcome.plan_proposal is not None
+    assert outcome.plan_proposal.material_hash == "c" * 64
+
+
+@pytest.mark.asyncio
 async def test_answered_plan_rejection_completes_without_adoption() -> None:
     reference = fixtures.plan_ref()
     answered = AnsweredPlanReview(
@@ -585,6 +622,7 @@ async def test_answered_plan_rejection_completes_without_adoption() -> None:
             material_hash="b" * 64,
             pool_id=fixtures.uuid4(),
             pool_generation=1,
+            expires_at=fixtures.NOW + timedelta(hours=1),
         ),
     )
     outcome, harness = await _run(
@@ -617,6 +655,61 @@ async def test_plan_final_analysis_degrades_without_plan_review_port() -> None:
 
     assert outcome.kind is SegmentOutcomeKind.DEGRADED
     assert outcome.safe_reason == "plan_review_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_old_planning_task_degrades_when_plan_review_port_is_disabled() -> None:
+    execution_context = fixtures.context()
+    snapshot = fixtures.snapshot(execution_context)
+    planning = api_fixtures.plan_view().plan.refs
+    snapshot = snapshot.model_copy(
+        update={"input": snapshot.input.model_copy(update={"planning": planning})}
+    )
+    outcome, harness = await _run(
+        decisions=[],
+        runs=fixtures.FakeRuns(snapshot),
+        disable_plan_reviews=True,
+    )
+
+    assert outcome.kind is SegmentOutcomeKind.DEGRADED
+    assert outcome.safe_reason == "manual_planning_disabled"
+    assert harness.model.contexts == []
+
+
+@pytest.mark.asyncio
+async def test_direct_control_plan_adoption_is_rejected_in_favor_of_finalize() -> None:
+    proposal = ControlProposal(
+        action=ControlAction.ADOPT_MANUAL_PLAN,
+        material_refs=(fixtures.plan_ref(),),
+        safe_reason="plan_requires_review",
+    )
+    outcome, harness = await _run(
+        decisions=[ModelControlDecision(proposal=proposal, safe_summary="合成控制提案。")],
+    )
+
+    assert outcome.kind is SegmentOutcomeKind.DEGRADED
+    assert outcome.safe_reason == "plan_review_requires_final_analysis"
+    assert harness.interactions.drafts == []
+
+
+@pytest.mark.asyncio
+async def test_plan_review_expiry_is_capped_by_plan_expiry() -> None:
+    reference = fixtures.plan_ref()
+    plan_expiry = fixtures.NOW + timedelta(minutes=5)
+    report_reference = fixtures.ArtifactRef(artifact_id=fixtures.uuid4(), sha256="7" * 64)
+    outcome, harness = await _run(
+        decisions=[
+            fixtures.final_analysis(
+                plan_ref=reference,
+                selected_candidate_id="candidate_1",
+            )
+        ],
+        stager=fixtures.FakeStager(refs=(report_reference, reference)),
+        plan_reviews=fixtures.FakePlanReviews(expires_at=plan_expiry),
+    )
+
+    assert outcome.kind is SegmentOutcomeKind.WAIT_APPROVAL
+    assert harness.interactions.drafts[0].expires_at == plan_expiry
 
 
 @pytest.mark.asyncio

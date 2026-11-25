@@ -8,6 +8,14 @@ from datetime import UTC, datetime, timedelta
 from typing import cast
 from uuid import NAMESPACE_URL, UUID, uuid5
 
+from app.agent_runs.attempts import (
+    AttemptCategory,
+    AttemptRequest,
+    AttemptResult,
+    AttemptStatus,
+)
+from app.agent_runs.budget import BudgetLedger
+from app.agent_runs.contracts import AgentRunError
 from app.agent_runs.ports import AgentRunReader
 from app.agent_runs.segments import ExecutionContext
 from app.market.contracts import MarketTimeframe
@@ -67,24 +75,74 @@ class StrategyPlanningCandidateSource:
         raise PlanningServiceError("planning_candidate_not_found")
 
 
-# 公开报价读取：一次摘要读取，保留观测/有效期；不缓存或用历史值冒充当前报价。
+# 公开报价读取：只读取一次公开摘要，保留观测/有效期；不缓存或用历史值冒充当前报价。
+# 生产注入 C5 预算账本时，每次报价读取先预留一个 TRANSPORT 尝试，再发送并结算。
+PLANNING_QUOTE_SEQUENCE_BASE = 4_000_000
+
+
 class PublicMarketPlanningQuoteSource:
     def __init__(
         self,
         *,
         market: PublicMarketGateway,
+        budget: BudgetLedger | None = None,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         self._market = market
+        self._budget = budget
         self._clock = clock or (lambda: datetime.now(UTC))
 
     async def load_quote(
         self,
-        workspace_id: UUID,
+        context: ExecutionContext,
         product: ProductKey,
     ) -> PlanningQuote:
-        _ = workspace_id
-        detail = await self._market.get_market(product.symbol, (QUOTE_TIMEFRAME,))
+        attempt = None
+        if self._budget is not None:
+            status = await self._budget.status(context.fence)
+            attempt = await self._budget.reserve(
+                context.fence,
+                AttemptRequest(
+                    action_sequence=PLANNING_QUOTE_SEQUENCE_BASE + status.transport_calls,
+                    input_sha256=sha256_json(
+                        {
+                            "purpose": "planning_public_quote",
+                            "product": product.model_dump(mode="json", by_alias=False),
+                        }
+                    ),
+                    category=AttemptCategory.TRANSPORT,
+                ),
+            )
+            try:
+                await self._budget.mark_sent(context.fence, attempt.attempt_id)
+            except Exception:
+                await self._settle_quote(
+                    context,
+                    attempt.attempt_id,
+                    AttemptStatus.FAILED,
+                    "planning_quote_not_sent",
+                )
+                raise
+        try:
+            detail = await self._market.get_market(product.symbol, (QUOTE_TIMEFRAME,))
+        except AgentRunError:
+            raise
+        except Exception:
+            if attempt is not None:
+                await self._settle_quote(
+                    context,
+                    attempt.attempt_id,
+                    AttemptStatus.UNKNOWN,
+                    "planning_quote_outcome_unknown",
+                )
+            raise
+        if attempt is not None:
+            await self._settle_quote(
+                context,
+                attempt.attempt_id,
+                AttemptStatus.SUCCEEDED,
+                None,
+            )
         observed_at = require_utc(detail.summary.freshness.observed_at)
         now = require_utc(self._clock())
         if observed_at > now:
@@ -111,6 +169,28 @@ class PublicMarketPlanningQuoteSource:
             expires_at=expires_at,
             source=detail.summary.freshness.source,
             max_adverse_price=price,
+        )
+
+    async def _settle_quote(
+        self,
+        context: ExecutionContext,
+        attempt_id: UUID,
+        status: AttemptStatus,
+        reason: str | None,
+    ) -> None:
+        assert self._budget is not None
+        if status is AttemptStatus.SUCCEEDED:
+            result_ref = ArtifactRef(
+                artifact_id=attempt_id,
+                sha256=sha256_json({"planning_quote_transport": str(attempt_id)}),
+            )
+            result = AttemptResult(status=status, result_ref=result_ref)
+        else:
+            result = AttemptResult(status=status, reason_code=reason)
+        await self._budget.settle(
+            context.fence,
+            attempt_id,
+            result,
         )
 
 

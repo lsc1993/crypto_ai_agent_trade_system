@@ -2,6 +2,8 @@
 # 断言同源 bootstrap、HttpOnly Cookie、Origin/CSRF 写入保护和 monitoring=false。
 from __future__ import annotations
 
+from dataclasses import replace
+
 import httpx
 import pytest
 
@@ -109,3 +111,30 @@ async def test_read_requires_session_and_write_requires_origin_and_csrf(
         assert accepted.status_code == 202
         assert accepted.json()["status"] == "queued"
         assert accepted.json()["runId"]
+
+
+@pytest.mark.asyncio
+async def test_planning_task_is_rejected_when_manual_planning_flag_is_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = _app(
+        monkeypatch,
+        components=replace(fixtures.components(), planning_enabled=False),
+    )
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="http://localhost:8000",
+    ) as client:
+        csrf, _ = await _bootstrap(client)
+        view = fixtures.plan_view()
+        body = fixtures.snapshot(planning=view.plan.refs).input.model_dump(
+            mode="json", by_alias=True
+        )
+        response = await client.post(
+            "/api/v1/agent-runs",
+            json=body,
+            headers={"Origin": fixtures.ORIGIN, "X-CSRF-Token": csrf},
+        )
+        assert response.status_code == 403
+        assert response.json()["code"] == "manual_planning_disabled"

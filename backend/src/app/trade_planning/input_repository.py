@@ -46,6 +46,16 @@ class PublicRuleReader(Protocol):
 class PlanningInputRepository(Protocol):
     async def get_pool(self, workspace_id: UUID) -> PlanningPool | None: ...
 
+    async def get_current_profile(
+        self,
+        workspace_id: UUID,
+    ) -> PlanningProfileSnapshot | None: ...
+
+    async def get_current_policy(
+        self,
+        workspace_id: UUID,
+    ) -> PlanningRiskPolicy | None: ...
+
     async def create_profile(
         self,
         workspace_id: UUID,

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime
 from typing import Protocol
 from uuid import UUID
 
@@ -16,7 +17,7 @@ from app.agent_runs.attempts import TokenUsage
 from app.agent_runs.decisions import ControlProposal
 from app.agent_runs.interactions import InteractionDecision
 from app.agent_runs.segments import ExecutionContext
-from app.shared.agent_types import AgentModel, ArtifactRef, is_sha256
+from app.shared.agent_types import AgentModel, ArtifactRef, UtcDateTime, is_sha256, require_utc
 
 # 稳定短码/标识边界；模型自由文本不能进入权限、文件路径或供应商字段。
 _SAFE_CODE = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
@@ -320,6 +321,7 @@ class PlanReviewMaterial(AgentModel):
     material_hash: str
     pool_id: UUID
     pool_generation: int = Field(ge=0)
+    expires_at: UtcDateTime
 
     @field_validator("material_hash")
     @classmethod
@@ -327,6 +329,11 @@ class PlanReviewMaterial(AgentModel):
         if not is_sha256(value):
             raise ValueError("计划审核材料指纹必须是 64 位小写十六进制")
         return value
+
+    @field_validator("expires_at")
+    @classmethod
+    def validate_expires_at(cls, value: datetime) -> datetime:
+        return require_utc(value)
 
 
 # 已响应但尚未应用的 AP-01；T14 的产物服务从交互/反馈仓储读取并复核计划版本。
@@ -337,6 +344,13 @@ class AnsweredPlanReview(AgentModel):
     decision: InteractionDecision
     material_refs: tuple[ArtifactRef, ...] = Field(min_length=1, max_length=32)
     material: PlanReviewMaterial
+
+
+# 计划重验结果：保留新检查版本引用；readiness 不完整时携带稳定降级原因，任务以 DEGRADED
+# 终结但仍把已保存版本列为结果引用，便于用户查看和后续重验。
+class PlanRevalidationResult(AgentModel):
+    refs: tuple[ArtifactRef, ...] = Field(min_length=1, max_length=32)
+    reason_code: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9_]{0,63}$")
 
 
 # 计划审核端口：finalize 用它构造 AP-01 材料，prepare 用它恢复已回答的审核。
@@ -368,5 +382,6 @@ __all__ = [
     "ModelPort",
     "PlanReviewMaterial",
     "PlanReviewPort",
+    "PlanRevalidationResult",
     "ToolBatch",
 ]

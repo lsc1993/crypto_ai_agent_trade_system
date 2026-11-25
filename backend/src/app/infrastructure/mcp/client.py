@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Callable
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, Protocol, cast
 from uuid import UUID
@@ -27,8 +28,15 @@ from app.agent.interactive.tools.contracts import (
     ToolResult,
     ToolResultStatus,
 )
-from app.agent_runs.contracts import RunSnapshot
-from app.agent_runs.segments import ExecutionContext
+from app.agent_runs.attempts import (
+    AttemptCategory,
+    AttemptRequest,
+    AttemptResult,
+    AttemptStatus,
+)
+from app.agent_runs.budget import BudgetLedger
+from app.agent_runs.contracts import AgentRunError, RunSnapshot
+from app.agent_runs.segments import ExecutionContext, RunFence
 from app.infrastructure.mcp.registry import (
     MAX_MCP_RESULT_BYTES,
     MAX_MCP_SUMMARY_BYTES,
@@ -43,7 +51,7 @@ from app.infrastructure.mcp.transport import (
     McpTransportError,
     build_http_client,
 )
-from app.shared.agent_types import ArtifactRef, UtcDateTime, is_sha256, require_utc
+from app.shared.agent_types import ArtifactRef, UtcDateTime, is_sha256, require_utc, sha256_json
 
 
 # 已绑定的返回载荷不合法；与网络/协议错误分开，避免把解析缺陷伪装成服务不可用。
@@ -118,7 +126,79 @@ _REASON_BY_TRANSPORT = {
     "endpoint_not_registered": "mcp_unavailable",
     "mcp_protocol_mismatch": "mcp_protocol_mismatch",
     "mcp_unavailable": "mcp_unavailable",
+    "mcp_budget_exhausted": "mcp_budget_exhausted",
+    "mcp_budget_unavailable": "mcp_budget_unavailable",
 }
+
+
+# MCP 实际 HTTP 请求的 C5 传输账本；每个请求在发送前预留、发送后结算。
+# SDK 的 initialize/list/call/重连都必须逐请求计账，不能用“工具调用次数”替代网络请求次数。
+MCP_TRANSPORT_SEQUENCE_BASE = 3_000_000
+
+
+class _McpTransportMeter:
+    def __init__(
+        self,
+        *,
+        budget: BudgetLedger,
+        fence: RunFence,
+        tool_name: str,
+    ) -> None:
+        self._budget = budget
+        self._fence = fence
+        self._input_sha256 = sha256_json({"purpose": "mcp_http_transport", "tool": tool_name})
+
+    async def before(self) -> object:
+        status = await self._budget.status(self._fence)
+        request = AttemptRequest(
+            action_sequence=MCP_TRANSPORT_SEQUENCE_BASE + status.transport_calls,
+            input_sha256=self._input_sha256,
+            category=AttemptCategory.TRANSPORT,
+        )
+        try:
+            attempt = await self._budget.reserve(self._fence, request)
+        except AgentRunError as error:
+            code = "mcp_budget_exhausted" if error.code == "budget_exhausted" else error.code
+            raise McpTransportError(code) from None
+        try:
+            await self._budget.mark_sent(self._fence, attempt.attempt_id)
+        except Exception:
+            with suppress(Exception):
+                await self._budget.settle(
+                    self._fence,
+                    attempt.attempt_id,
+                    AttemptResult(status=AttemptStatus.FAILED, reason_code="mcp_not_sent"),
+                )
+            raise McpTransportError("mcp_budget_unavailable") from None
+        return attempt.attempt_id
+
+    async def after(
+        self,
+        token: object,
+        response_ok: bool,
+        network_error: bool,
+        reason_code: str | None,
+    ) -> None:
+        attempt_id = cast(UUID, token)
+        if response_ok:
+            # 传输成功仍须有可关联结果引用；这里引用逻辑传输尝试，不是业务产物。
+            result_ref = ArtifactRef(
+                artifact_id=attempt_id,
+                sha256=sha256_json({"mcp_transport_attempt": str(attempt_id)}),
+            )
+            await self._budget.settle(
+                self._fence,
+                attempt_id,
+                AttemptResult(status=AttemptStatus.SUCCEEDED, result_ref=result_ref),
+            )
+            return
+        status = AttemptStatus.UNKNOWN if network_error else AttemptStatus.FAILED
+        reason = "mcp_outcome_unknown" if network_error else (reason_code or "mcp_request_failed")
+        await self._budget.settle(
+            self._fence,
+            attempt_id,
+            AttemptResult(status=status, reason_code=reason),
+        )
 
 
 class McpToolClient:
@@ -127,12 +207,14 @@ class McpToolClient:
         *,
         registry: McpEndpointRegistry,
         tool: RegisteredTool,
+        budget: BudgetLedger | None = None,
         clock: Callable[[], datetime] | None = None,
         timeout_seconds: float | None = None,
     ) -> None:
         if tool.name != _SUPPORTED_TOOL:
             raise McpRegistryError("unsupported_mcp_tool")
         self._registry = registry
+        self._budget = budget
         # 公开属性满足 T09 ToolHandler 的可变属性协议；网关在绑定后不再接受目录漂移。
         self.tool = tool
         self._clock = clock or (lambda: datetime.now(UTC))
@@ -177,6 +259,9 @@ class McpToolClient:
             payload = await self._call_mcp(endpoint, context)
         except TimeoutError:
             return _degraded("mcp_timeout", now=require_utc(self._clock()))
+        except AgentRunError:
+            # 预算/租约/存储失败必须交给网关与 worker 处理，不能伪装成 MCP 网络降级。
+            raise
         except McpRegistryError as error:
             return _degraded(_safe_registry_reason(error.code), now=require_utc(self._clock()))
         except McpTransportError as error:
@@ -210,9 +295,20 @@ class McpToolClient:
         self._last_request_count = 0
         if endpoint.protocol_version != MCP_PROTOCOL_VERSION:
             raise McpTransportError("mcp_protocol_mismatch")
+        meter = (
+            None
+            if self._budget is None
+            else _McpTransportMeter(
+                budget=self._budget,
+                fence=context.fence,
+                tool_name=self.tool.name,
+            )
+        )
         transport = BoundedMcpTransport(
             inner=httpx2.AsyncHTTPTransport(),
             endpoint=endpoint,
+            before_request=None if meter is None else meter.before,
+            after_request=None if meter is None else meter.after,
         )
         http_client = build_http_client(
             endpoint,

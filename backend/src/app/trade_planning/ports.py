@@ -108,11 +108,11 @@ class PlanningCandidateSource(Protocol):
     ) -> PriceCandidate: ...
 
 
-# 报价读取端口：服务按产品读取短时公开报价；不读取私有账户或订单。
+# 报价读取端口：服务按当前执行上下文和产品读取短时公开报价；不读取私有账户或订单。
 class PlanningQuoteSource(Protocol):
     async def load_quote(
         self,
-        workspace_id: UUID,
+        context: ExecutionContext,
         product: ProductKey,
     ) -> PlanningQuote: ...
 

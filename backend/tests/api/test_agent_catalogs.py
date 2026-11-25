@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import cast
 from uuid import uuid4
 
@@ -10,6 +11,7 @@ import httpx
 import pytest
 
 from app.main import create_app
+from app.research.knowledge.service import KnowledgeService
 from app.shared.config import AppSettings
 from tests.api import agent_fixtures as fixtures
 
@@ -89,3 +91,85 @@ async def test_planning_inputs_are_explicitly_disabled_when_flag_off(
         profile = await client.get("/api/v1/planning-profiles")
         assert profile.status_code == 403
         assert profile.json()["code"] == "manual_planning_disabled"
+
+
+@pytest.mark.asyncio
+async def test_planning_pool_and_policy_reads_do_not_require_existing_profile(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "app.main.AppSettings",
+        lambda: AppSettings(
+            database_url=None,
+            cors_allowed_origins=(fixtures.ORIGIN,),
+            interactive_agent_enabled=False,
+        ),
+    )
+    app = create_app(interactive_components=fixtures.components())
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="http://localhost:8000",
+    ) as client:
+        await _bootstrap(client)
+        pool = await client.get("/api/v1/planning-pool")
+        assert pool.status_code == 200
+        assert pool.json() == {"poolId": None, "generation": 0, "refs": None}
+
+        policy = await client.get("/api/v1/planning-risk-policies")
+        assert policy.status_code == 200
+        assert policy.json() is None
+
+        invalid = await client.post(
+            "/api/v1/planning-venue-rules/refresh",
+            json={
+                "requestId": str(uuid4()),
+                "product": {
+                    "venue": "binance_usdm",
+                    "symbol": "BTCUSDT",
+                    "settlement": "USDT",
+                    "kind": "linear_perpetual",
+                },
+            },
+            headers={"Origin": fixtures.ORIGIN},
+        )
+        assert invalid.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_knowledge_publish_rejects_path_document_mismatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "app.main.AppSettings",
+        lambda: AppSettings(
+            database_url=None,
+            cors_allowed_origins=(fixtures.ORIGIN,),
+            interactive_agent_enabled=False,
+        ),
+    )
+    actual_document = uuid4()
+    body_document = uuid4()
+    version = SimpleNamespace(document_id=actual_document)
+    components = replace(
+        fixtures.components(),
+        knowledge=cast(KnowledgeService, fixtures.FakeKnowledge(version)),
+    )
+    app = create_app(interactive_components=components)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="http://localhost:8000",
+    ) as client:
+        csrf = await _bootstrap(client)
+        response = await client.post(
+            f"/api/v1/research-knowledge/{body_document}/versions",
+            json={
+                "requestId": str(uuid4()),
+                "expectedVersion": 1,
+                "ref": {"versionId": str(uuid4()), "sha256": "a" * 64},
+            },
+            headers={"Origin": fixtures.ORIGIN, "X-CSRF-Token": csrf},
+        )
+        assert response.status_code == 409
+        assert response.json()["code"] == "knowledge_document_mismatch"

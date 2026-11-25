@@ -68,7 +68,15 @@ async def test_run_detail_messages_artifacts_and_event_catch_up(
         occurred_at=fixtures.NOW,
         payload={"status": "queued", "product": run.input.product.model_dump(mode="json")},
     )
-    runs.events = (event,)
+    second_event = RunEvent(
+        run_id=run.run_id,
+        revision=1,
+        sequence=2,
+        event_type=RunEventType.RUN_STARTED,
+        occurred_at=fixtures.NOW,
+        payload={"status": "running"},
+    )
+    runs.events = (event, second_event)
     record = RecordedUserMessage(
         request_id=fixtures.uuid4(),
         message_id=fixtures.uuid4(),
@@ -128,3 +136,19 @@ async def test_run_detail_messages_artifacts_and_event_catch_up(
         assert streamed.headers["x-accel-buffering"] == "no"
         assert "id: 1" in streamed.text
         assert '"eventType":"run.queued"' in streamed.text
+
+        resumed = await client.get(
+            f"/api/v1/agent-runs/{run.run_id}/events",
+            headers={"Accept": "text/event-stream", "Last-Event-ID": "1"},
+        )
+        assert resumed.status_code == 200
+        assert "id: 1" not in resumed.text
+        assert "id: 2" in resumed.text
+        assert '"eventType":"run.started"' in resumed.text
+
+        invalid = await client.get(
+            f"/api/v1/agent-runs/{run.run_id}/events",
+            headers={"Accept": "text/event-stream", "Last-Event-ID": "bad"},
+        )
+        assert invalid.status_code == 400
+        assert invalid.json()["code"] == "invalid_event_page"

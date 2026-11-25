@@ -29,7 +29,11 @@ from app.agent.interactive.graph import (
     GraphDependencies,
     build_interactive_graph,
 )
-from app.agent.interactive.model_port import AnalysisArtifactStager, PlanReviewPort
+from app.agent.interactive.model_port import (
+    AnalysisArtifactStager,
+    PlanRevalidationResult,
+    PlanReviewPort,
+)
 from app.agent.interactive.tools.contracts import ToolHandler
 from app.agent.interactive.tools.gateway import ToolGateway
 from app.agent.interactive.tools.planning_tool import PlanningToolHandler
@@ -71,9 +75,10 @@ from app.infrastructure.persistence.strategy_catalog import SqlAlchemyStrategyCa
 from app.market.gateway import PublicMarketGateway
 from app.research.knowledge.service import KnowledgeService
 from app.research.strategies.service import StrategyEvaluatorRegistry, StrategyService
-from app.shared.agent_types import ArtifactRef
+from app.shared.agent_types import JsonValue
 from app.shared.config import AppSettings
 from app.trade_planning.commitments import CommitmentService
+from app.trade_planning.contracts import PlanReadiness
 from app.trade_planning.feedback import FeedbackService
 from app.trade_planning.input_service import PlanningInputService
 from app.trade_planning.ports import ManualPlanNotFoundError
@@ -82,6 +87,45 @@ from app.trade_planning.service import ManualPlanningService
 
 # 与 T09 网关/T07 coordinator 共享的策略版本；修改需同时更新审计/工具门禁测试。
 INTERACTIVE_POLICY_VERSION = "interactive_planning_v1"
+
+
+# 冻结事实目录：重放当前策略评估，只允许本次工具/评估实际产生的事实标识。
+class StrategyFactCatalog:
+    def __init__(
+        self,
+        *,
+        runs: SqlAlchemyAgentRunRepository,
+        strategies: StrategyService,
+    ) -> None:
+        self._runs = runs
+        self._strategies = strategies
+
+    async def allowed_fact_ids(
+        self,
+        context: ExecutionContext,
+        snapshot: object,
+    ) -> frozenset[str]:
+        evidence = context.evidence_epoch
+        if evidence is None:
+            return frozenset()
+        if snapshot is None or not hasattr(snapshot, "input"):
+            snapshot = await self._runs.get(
+                context.fence.workspace_id,
+                context.fence.run_id,
+            )
+        if snapshot is None:
+            return frozenset()
+        input_data = getattr(snapshot, "input", None)
+        parameters = getattr(input_data, "parameters", None)
+        if not isinstance(parameters, dict):
+            return frozenset()
+        evaluation = await self._strategies.evaluate(
+            context.fence.workspace_id,
+            context.strategy_ref,
+            cast(dict[str, JsonValue], parameters),
+            evidence,
+        )
+        return frozenset(fact.fact_id for fact in evaluation.facts)
 
 
 # 显式重验端口：只读取稳定计划身份并追加新核验版本；不重新调用模型/工具。
@@ -99,12 +143,17 @@ class ManualPlanRevalidationAdapter:
         self,
         context: ExecutionContext,
         plan_id: UUID,
-    ) -> tuple[ArtifactRef, ...]:
+    ) -> PlanRevalidationResult:
         view = await self._plans.read(context.fence.workspace_id, plan_id)
         if view is None:
             raise ManualPlanNotFoundError("手动计划不存在")
         result = await self._planning.revalidate(context, view.plan_ref)
-        return (result.plan_ref,)
+        # 重验可能已保存 blocked/needs_inputs 检查版本；任务不能显示 completed。
+        allowed = {PlanReadiness.READY_FOR_REVIEW, PlanReadiness.READY_FOR_MANUAL_EXECUTION}
+        reason = (
+            None if result.readiness in allowed else f"plan_revalidation_{result.readiness.value}"
+        )
+        return PlanRevalidationResult(refs=(result.plan_ref,), reason_code=reason)
 
 
 # 生产装配：session_factory 必备；MCP runtime 由 main 先构造/挂载，再在这里查询客户端登记。
@@ -154,7 +203,11 @@ async def build_interactive_components(
             runs=run_repository,
             strategies=strategy_service,
         ),
-        quote_source=PublicMarketPlanningQuoteSource(market=market, clock=clock),
+        quote_source=PublicMarketPlanningQuoteSource(
+            market=market,
+            budget=budget,
+            clock=clock,
+        ),
         plan_repository=plan_repository,
         clock=clock,
     )
@@ -175,21 +228,26 @@ async def build_interactive_components(
         clock=clock,
     )
     planning_tool = PlanningToolHandler(planning_service, clock=clock)
+    planning_enabled = settings.manual_planning_enabled
 
     # MCP 可用时用真实 TCP 只读客户端替换同名本地策略处理器；不可用时保留受控本地实现，
     # 但能力接口明确 mcpAvailable=false，不能把本地调用冒充 MCP 发送。
     handlers: list[ToolHandler] = list(research_tools.handlers())
-    mcp_available = mcp_runtime is not None
-    if mcp_runtime is not None:
+    # 只有具备宿主根挂载入口的 runtime 才算可用；仅有一个不完整对象不能报告 MCP 成功。
+    mcp_available = mcp_runtime is not None and getattr(mcp_runtime, "mount_app", None) is not None
+    if mcp_runtime is not None and mcp_available:
         mcp_registry = await mcp_runtime.build_client_registry()
         mcp_handler = McpToolClient(
             registry=mcp_registry,
             tool=strategy_definition_tool(),
+            budget=budget,
             clock=clock,
         )
         handlers = [handler for handler in handlers if handler.tool.name != mcp_handler.tool.name]
         handlers.append(mcp_handler)
-    handlers.append(planning_tool)
+    # 手动规划关闭时目录中不得出现规划工具；旧任务即使携带 planning refs 也无工具可调用。
+    if planning_enabled:
+        handlers.append(planning_tool)
     tool_descriptors = [handler.tool for handler in handlers]
     tool_catalog = ToolRegistry(tool_descriptors)
     gateway = ToolGateway(
@@ -213,6 +271,8 @@ async def build_interactive_components(
         store=run_repository,
         plans=plan_repository,
         reviews=interaction_repository,
+        runs=run_repository,
+        facts=StrategyFactCatalog(runs=run_repository, strategies=strategy_service),
         clock=clock,
     )
     history = run_repository
@@ -238,11 +298,18 @@ async def build_interactive_components(
         tools=gateway,
         model=model,
         interactions=InteractionService(interaction_repository),
+        messages=MessageService(message_repository),
         artifacts=cast(AnalysisArtifactStager, artifact_service),
-        plan_reviews=cast(PlanReviewPort, artifact_service),
-        revalidations=ManualPlanRevalidationAdapter(
-            plans=plan_repository,
-            planning=planning_service,
+        # 规划关闭时连 AP-01 恢复/重验端口也不注入；已有等待任务只能安全降级，
+        # 不能因历史材料继续生成或采纳新计划。
+        plan_reviews=cast(PlanReviewPort, artifact_service) if planning_enabled else None,
+        revalidations=(
+            ManualPlanRevalidationAdapter(
+                plans=plan_repository,
+                planning=planning_service,
+            )
+            if planning_enabled
+            else None
         ),
         clock=clock,
     )
@@ -283,7 +350,8 @@ async def build_interactive_components(
         planning_products=product_catalog.supported_products,
         model_available=model.available,
         mcp_available=mcp_available,
-        planning_enabled=settings.manual_planning_enabled,
+        planning_enabled=planning_enabled,
+        tool_names=tuple(tool.name for tool in tool_catalog.tools),
         unavailable_reasons=(
             *(() if model.available else ("model_not_configured",)),
             *(() if mcp_available else ("mcp_unavailable",)),

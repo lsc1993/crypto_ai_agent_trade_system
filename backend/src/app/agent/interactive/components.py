@@ -37,6 +37,7 @@ class WorkerPort(Protocol):
 # 本地 MCP 宿主协议；只允许挂载固定的同进程只读服务。
 class McpHostPort(Protocol):
     app: ASGIApp
+    mount_app: ASGIApp
 
     def lifespan(self) -> AbstractAsyncContextManager[None]: ...
 
@@ -64,6 +65,7 @@ class InteractiveComponents:
     model_available: bool = False
     mcp_available: bool = False
     planning_enabled: bool = False
+    tool_names: tuple[str, ...] = ()
     unavailable_reasons: tuple[str, ...] = ()
     worker: WorkerPort | None = None
     mcp_runtime: McpHostPort | None = None

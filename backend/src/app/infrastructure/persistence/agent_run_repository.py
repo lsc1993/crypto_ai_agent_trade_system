@@ -5,7 +5,7 @@
 # T08 追加冻结证据 epoch 与内部 context manifest 的围栏持久化，二者均不可变。
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from typing import cast
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
@@ -731,7 +731,76 @@ class SqlAlchemyAgentRunRepository:
             raise AgentRunError("storage_unavailable") from None
 
     # 保存业务产物（市场报告/决策）；只接受公开类型，内部 context_manifest 走独立入口。
+    # 多产物在同一事务提交，避免报告成功、决策失败时公开列表出现半成品。
     # 产物 ID 由 run/revision/type/正文指纹稳定派生，重放相同内容返回同一引用。
+    async def save_business_artifacts(
+        self,
+        fence: RunFence,
+        artifacts: Sequence[tuple[str, str | None, JsonObject]],
+    ) -> tuple[ArtifactRef, ...]:
+        if not artifacts:
+            return ()
+        prepared: list[tuple[str, str | None, JsonObject, str, UUID]] = []
+        seen: set[UUID] = set()
+        for artifact_type, quality, document in artifacts:
+            if artifact_type not in PUBLIC_ARTIFACT_TYPES:
+                raise AgentRunError("integrity_violation")
+            if quality not in {None, "complete", "degraded", "unknown"}:
+                raise AgentRunError("integrity_violation")
+            try:
+                digest = sha256_json(document)
+            except TypeError as error:
+                raise AgentRunError("integrity_violation") from error
+            artifact_id = uuid5(
+                NAMESPACE_URL,
+                f"business-artifact:{fence.run_id}:{fence.revision}:{artifact_type}:{digest}",
+            )
+            if artifact_id in seen:
+                raise AgentRunError("integrity_violation")
+            seen.add(artifact_id)
+            prepared.append((artifact_type, quality, document, digest, artifact_id))
+        try:
+            async with self._factory() as session, session.begin():
+                await _lock_live_fence(session, fence)
+                refs: list[ArtifactRef] = []
+                for artifact_type, quality, document, digest, artifact_id in prepared:
+                    existing = await session.get(AgentArtifactRecord, artifact_id)
+                    if existing is not None:
+                        if (
+                            existing.workspace_id != fence.workspace_id
+                            or existing.run_id != fence.run_id
+                            or existing.revision != fence.revision
+                            or existing.artifact_type != artifact_type
+                            or existing.quality != quality
+                            or existing.sha256 != digest
+                        ):
+                            raise AgentRunError("integrity_violation")
+                        refs.append(ArtifactRef(artifact_id=artifact_id, sha256=digest))
+                        continue
+                    session.add(
+                        AgentArtifactRecord(
+                            id=artifact_id,
+                            workspace_id=fence.workspace_id,
+                            run_id=fence.run_id,
+                            revision=fence.revision,
+                            artifact_type=artifact_type,
+                            quality=quality,
+                            sha256=digest,
+                            document=cast(dict[str, object], document),
+                            parent_artifact_id=None,
+                            created_at=self._now(),
+                        )
+                    )
+                    refs.append(ArtifactRef(artifact_id=artifact_id, sha256=digest))
+                await session.flush()
+                return tuple(refs)
+        except AgentRunError:
+            raise
+        except IntegrityError:
+            raise AgentRunError("storage_unavailable") from None
+        except SQLAlchemyError:
+            raise AgentRunError("storage_unavailable") from None
+
     async def save_business_artifact(
         self,
         fence: RunFence,
@@ -740,67 +809,11 @@ class SqlAlchemyAgentRunRepository:
         quality: str | None,
         document: JsonObject,
     ) -> ArtifactRef:
-        if artifact_type not in PUBLIC_ARTIFACT_TYPES:
-            raise AgentRunError("integrity_violation")
-        if quality not in {None, "complete", "degraded", "unknown"}:
-            raise AgentRunError("integrity_violation")
-        payload = document
-        try:
-            digest = sha256_json(payload)
-        except TypeError as error:
-            raise AgentRunError("integrity_violation") from error
-        artifact_id = uuid5(
-            NAMESPACE_URL,
-            f"business-artifact:{fence.run_id}:{fence.revision}:{artifact_type}:{digest}",
+        refs = await self.save_business_artifacts(
+            fence,
+            ((artifact_type, quality, document),),
         )
-        try:
-            async with self._factory() as session, session.begin():
-                await _lock_live_fence(session, fence)
-                existing = await session.get(AgentArtifactRecord, artifact_id)
-                if existing is not None:
-                    if (
-                        existing.workspace_id != fence.workspace_id
-                        or existing.run_id != fence.run_id
-                        or existing.revision != fence.revision
-                        or existing.artifact_type != artifact_type
-                        or existing.quality != quality
-                        or existing.sha256 != digest
-                    ):
-                        raise AgentRunError("integrity_violation")
-                    return ArtifactRef(artifact_id=artifact_id, sha256=digest)
-                session.add(
-                    AgentArtifactRecord(
-                        id=artifact_id,
-                        workspace_id=fence.workspace_id,
-                        run_id=fence.run_id,
-                        revision=fence.revision,
-                        artifact_type=artifact_type,
-                        quality=quality,
-                        sha256=digest,
-                        document=cast(dict[str, object], payload),
-                        parent_artifact_id=None,
-                        created_at=self._now(),
-                    )
-                )
-                await session.flush()
-                return ArtifactRef(artifact_id=artifact_id, sha256=digest)
-        except AgentRunError:
-            raise
-        except IntegrityError:
-            existing = await self._load_artifact_row(
-                fence.workspace_id,
-                fence.run_id,
-                artifact_id,
-            )
-            if (
-                existing is not None
-                and existing.artifact_type == artifact_type
-                and existing.sha256 == digest
-            ):
-                return ArtifactRef(artifact_id=artifact_id, sha256=digest)
-            raise AgentRunError("integrity_violation") from None
-        except SQLAlchemyError:
-            raise AgentRunError("storage_unavailable") from None
+        return refs[0]
 
     # 列出公开业务产物；内部 context_manifest 永不返回。复算正文指纹并重建安全投影。
     async def list_business_artifacts(
@@ -836,21 +849,6 @@ class SqlAlchemyAgentRunRepository:
             raise
         except SQLAlchemyError:
             raise AgentRunError("storage_unavailable") from None
-
-    async def _load_artifact_row(
-        self,
-        workspace_id: UUID,
-        run_id: UUID,
-        artifact_id: UUID,
-    ) -> AgentArtifactRecord | None:
-        async with self._factory() as session:
-            return await session.scalar(
-                select(AgentArtifactRecord).where(
-                    AgentArtifactRecord.id == artifact_id,
-                    AgentArtifactRecord.workspace_id == workspace_id,
-                    AgentArtifactRecord.run_id == run_id,
-                )
-            )
 
     # 读取端不能只验证 SHA；行 workspace/run/revision 与文档、引用证据必须同时一致。
     async def load_context_manifest(

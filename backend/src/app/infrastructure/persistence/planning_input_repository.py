@@ -347,6 +347,52 @@ class SqlAlchemyPlanningInputRepository:
         except SQLAlchemyError:
             raise PlanningRepositoryError("公开规则写入不可用") from None
 
+    # 读取当前最新资料；不要求已有政策/规则，供 GET 在首次补录阶段显示精确版本。
+    async def get_current_profile(
+        self,
+        workspace_id: UUID,
+    ) -> PlanningProfileSnapshot | None:
+        try:
+            async with self._factory() as session:
+                row = await session.scalar(
+                    select(PlanningProfileRecord)
+                    .where(PlanningProfileRecord.workspace_id == workspace_id)
+                    .order_by(
+                        PlanningProfileRecord.pool_generation.desc(),
+                        PlanningProfileRecord.created_at.desc(),
+                        PlanningProfileRecord.id.desc(),
+                    )
+                    .limit(1)
+                )
+                return None if row is None else _profile_from_row(row)
+        except (ValidationError, ValueError, TypeError) as error:
+            raise PlanningRepositoryError("当前规划资料读取校验失败") from error
+        except SQLAlchemyError:
+            raise PlanningRepositoryError("当前规划资料读取不可用") from None
+
+    # 读取当前最新政策；即使尚无 profile 也能重读已创建政策，避免组合查询吞掉状态。
+    async def get_current_policy(
+        self,
+        workspace_id: UUID,
+    ) -> PlanningRiskPolicy | None:
+        try:
+            async with self._factory() as session:
+                row = await session.scalar(
+                    select(PlanningRiskPolicyRecord)
+                    .where(PlanningRiskPolicyRecord.workspace_id == workspace_id)
+                    .order_by(
+                        PlanningRiskPolicyRecord.pool_generation.desc(),
+                        PlanningRiskPolicyRecord.created_at.desc(),
+                        PlanningRiskPolicyRecord.id.desc(),
+                    )
+                    .limit(1)
+                )
+                return None if row is None else _policy_from_row(row)
+        except (ValidationError, ValueError, TypeError) as error:
+            raise PlanningRepositoryError("当前风险政策读取校验失败") from error
+        except SQLAlchemyError:
+            raise PlanningRepositoryError("当前风险政策读取不可用") from None
+
     # 一致性读取当前池、最新资料/政策/规则和资料关联成本；读取锁阻止代次在组合期间变化。
     async def resolve_current(self, workspace_id: UUID) -> CurrentPlanningInputs | None:
         try:

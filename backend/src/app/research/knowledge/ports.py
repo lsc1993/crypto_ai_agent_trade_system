@@ -16,6 +16,12 @@ from app.shared.agent_types import PageQuery, VersionPage, VersionRef
 
 # 知识索引端口：导入先创建不可变草稿，发布后才进入检索；归档停止新检索但保留历史读取。
 class KnowledgeIndex(Protocol):
+    async def get_version(
+        self,
+        workspace_id: UUID,
+        ref: VersionRef,
+    ) -> KnowledgeVersion | None: ...
+
     async def import_text(
         self,
         workspace_id: UUID,

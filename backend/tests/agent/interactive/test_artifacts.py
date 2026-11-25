@@ -2,6 +2,7 @@
 # 使用合成证据/计划替身；不连接数据库、模型、订单或真实资金。
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import timedelta
 from typing import Any, cast
 from uuid import UUID, uuid4
@@ -9,7 +10,7 @@ from uuid import UUID, uuid4
 import pytest
 
 from app.agent.interactive.artifacts import InteractiveArtifactService
-from app.agent.interactive.model_port import AnalysisStagingError
+from app.agent.interactive.model_port import AnalysisStagingError, ClaimFactRef
 from app.agent_runs.decisions import ControlAction
 from app.agent_runs.interactions import (
     HumanInteraction,
@@ -28,21 +29,24 @@ from tests.api import agent_fixtures
 class FakeStore:
     def __init__(self) -> None:
         self.documents: list[tuple[str, JsonObject]] = []
+        self.fail = False
 
-    async def save_business_artifact(
+    async def save_business_artifacts(
         self,
         fence: RunFence,
-        *,
-        artifact_type: str,
-        quality: str | None,
-        document: JsonObject,
-    ) -> ArtifactRef:
-        _ = fence, quality
-        self.documents.append((artifact_type, document))
+        artifacts: Sequence[tuple[str, str | None, JsonObject]],
+    ) -> tuple[ArtifactRef, ...]:
+        _ = fence
+        if self.fail:
+            raise RuntimeError("synthetic storage failure")
         from app.shared.agent_types import ArtifactRef as Ref
         from app.shared.agent_types import sha256_json
 
-        return Ref(artifact_id=uuid4(), sha256=sha256_json(document))
+        refs: list[Ref] = []
+        for artifact_type, _quality, document in artifacts:
+            self.documents.append((artifact_type, document))
+            refs.append(Ref(artifact_id=uuid4(), sha256=sha256_json(document)))
+        return tuple(refs)
 
 
 class FakePlans:
@@ -83,16 +87,29 @@ class FakeReviewReader:
         return self.answer
 
 
+class FakeFacts:
+    def __init__(self, ids: tuple[str, ...]) -> None:
+        self.ids = frozenset(ids)
+        self.calls = 0
+
+    async def allowed_fact_ids(self, context: ExecutionContext, snapshot: object) -> frozenset[str]:
+        _ = context, snapshot
+        self.calls += 1
+        return self.ids
+
+
 def _service(
     view: ManualPlanView,
     *,
     answer: tuple[HumanInteraction, InteractionDecision] | None = None,
+    facts: FakeFacts | None = None,
 ) -> tuple[InteractiveArtifactService, FakeStore]:
     store = FakeStore()
     service = InteractiveArtifactService(
         store=store,
         plans=cast(ManualPlanRepository, FakePlans(view)),
         reviews=FakeReviewReader(answer),
+        facts=facts,
         clock=lambda: graph_fixtures.NOW,
     )
     return service, store
@@ -136,6 +153,68 @@ async def test_report_and_decision_stage_without_plan_financial_values() -> None
         view.plan.target_net_reward,
     ):
         assert str(value) not in serialized
+
+
+@pytest.mark.asyncio
+async def test_unverified_numeric_text_and_fact_references_are_rejected() -> None:
+    view = agent_fixtures.plan_view()
+    context = _context(view)
+    base = graph_fixtures.final_analysis()
+    numeric_block = base.market_blocks[0].model_copy(update={"text": "价格 100 USDT 正在突破。"})
+    numeric = base.model_copy(update={"market_blocks": (numeric_block,)})
+    numeric_service, numeric_store = _service(view)
+    with pytest.raises(AnalysisStagingError) as numeric_error:
+        await numeric_service.validate_and_stage(context, numeric)
+    assert numeric_error.value.code == "analysis_numeric_claim"
+    assert numeric_store.documents == []
+
+    summary = base.model_copy(update={"safe_summary": "目标价 120 USDT。"})
+    with pytest.raises(AnalysisStagingError) as summary_error:
+        await _service(view)[0].validate_and_stage(context, summary)
+    assert summary_error.value.code == "analysis_numeric_claim"
+
+    fact_block = base.market_blocks[0].model_copy(
+        update={"fact_refs": (ClaimFactRef(target="market_structure", fact_id="known_fact"),)}
+    )
+    fact_analysis = base.model_copy(update={"market_blocks": (fact_block,)})
+    with pytest.raises(AnalysisStagingError) as fact_error:
+        await _service(view)[0].validate_and_stage(context, fact_analysis)
+    assert fact_error.value.code == "analysis_fact_catalog_unavailable"
+
+    facts = FakeFacts(("known_fact",))
+    valid_service, valid_store = _service(view, facts=facts)
+    refs = await valid_service.validate_and_stage(context, fact_analysis)
+    assert len(refs) == 2
+    assert facts.calls == 1
+    assert len(valid_store.documents) == 2
+
+
+@pytest.mark.asyncio
+async def test_plan_validation_happens_before_any_public_artifact_is_written() -> None:
+    view = agent_fixtures.plan_view()
+    blocked = view.model_copy(update={"readiness": PlanReadiness.BLOCKED})
+    blocked_service, blocked_store = _service(blocked)
+    with pytest.raises(AnalysisStagingError):
+        await blocked_service.validate_and_stage(
+            _context(view),
+            graph_fixtures.final_analysis(
+                plan_ref=view.plan_ref,
+                selected_candidate_id=str(view.plan.candidate.candidate_id),
+            ),
+        )
+    assert blocked_store.documents == []
+
+    failing_service, failing_store = _service(view)
+    failing_store.fail = True
+    with pytest.raises(RuntimeError):
+        await failing_service.validate_and_stage(
+            _context(view),
+            graph_fixtures.final_analysis(
+                plan_ref=view.plan_ref,
+                selected_candidate_id=str(view.plan.candidate.candidate_id),
+            ),
+        )
+    assert failing_store.documents == []
 
 
 @pytest.mark.asyncio

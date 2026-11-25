@@ -91,6 +91,12 @@ class ResearchMcpRuntime:
             lifespan=self._starlette_lifespan,
         )
         self.app: ASGIApp = _InternalServiceAuth(root, credential)
+        # 宿主嵌入用根挂载：外层 FastAPI 已把 MCP_MOUNT_PATH 前缀剥离，内层不能再要求同前缀。
+        host_root = Starlette(
+            routes=[Mount("/", app=mcp_app)],
+            lifespan=self._starlette_lifespan,
+        )
+        self.mount_app: ASGIApp = _InternalServiceAuth(host_root, credential)
 
     # Starlette 自带 lifespan：uvicorn 直接运行 runtime.app 时会启动/关闭 SDK manager。
     @asynccontextmanager

@@ -40,6 +40,7 @@ from app.agent.interactive.model_port import (
     ModelControlDecision,
     ModelDecision,
     ModelPort,
+    PlanRevalidationResult,
     PlanReviewPort,
     ToolBatch,
 )
@@ -138,6 +139,11 @@ class InteractionPort(Protocol):
     ) -> HumanInteraction: ...
 
 
+# 消息应用端口：prepare 在读取上下文前推进已应用水位，避免等待审核期间的新消息永久阻塞提交。
+class MessagePort(Protocol):
+    async def mark_applied(self, fence: RunFence, up_to_seq: int) -> RunSnapshot: ...
+
+
 # 计划重验端口：用户显式重验任务不重新调用模型，只对已采纳计划追加确定性检查版本。
 # 返回的引用必须包含新的计划版本引用，不能把旧计划或报告引用冒充重验结果。
 class PlanRevalidationPort(Protocol):
@@ -145,7 +151,7 @@ class PlanRevalidationPort(Protocol):
         self,
         context: ExecutionContext,
         plan_id: UUID,
-    ) -> tuple[ArtifactRef, ...]: ...
+    ) -> PlanRevalidationResult: ...
 
 
 # 图依赖显式注入全部端口；不导入数据库、执行服务、交易风控或 T14 报告实现。
@@ -159,6 +165,8 @@ class GraphDependencies:
     model: ModelPort
     interactions: InteractionPort
     artifacts: AnalysisArtifactStager
+    # T14 接线：生产必须注入消息服务；缺失时若存在待应用消息则安全降级，不能静默丢消息。
+    messages: MessagePort | None = None
     # T14 接线：没有计划审核端口时，带 plan_ref 的最终分析只能安全降级，
     # 不能生成 coordinator 无法采纳的旧材料指纹。
     plan_reviews: PlanReviewPort | None = None
@@ -376,7 +384,7 @@ async def _revalidate_plan(
     if port is None:
         return _terminal(scope, SegmentOutcomeKind.DEGRADED, "plan_revalidation_unavailable")
     try:
-        refs = await port.revalidate(scope.context, plan_id)
+        result = await port.revalidate(scope.context, plan_id)
     except AgentContractError as error:
         return _terminal(
             scope,
@@ -397,9 +405,16 @@ async def _revalidate_plan(
         )
     except Exception:
         return _terminal(scope, SegmentOutcomeKind.DEGRADED, "plan_revalidation_failed")
-    unique = _unique_refs(tuple(refs))
+    unique = _unique_refs(result.refs)
     if not unique:
         return _terminal(scope, SegmentOutcomeKind.DEGRADED, "plan_revalidation_missing")
+    if result.reason_code is not None:
+        return _terminal(
+            scope,
+            SegmentOutcomeKind.DEGRADED,
+            result.reason_code,
+            refs=unique,
+        )
     return _terminal(scope, SegmentOutcomeKind.COMPLETED, refs=unique)
 
 
@@ -455,9 +470,37 @@ async def _prepare(state: InteractiveGraphState) -> dict[str, object]:
             raise AgentRunError("run_state_conflict")
         scope.snapshot = snapshot
         scope.applied_seq = snapshot.applied_message_seq
+        # 等待审核期间收到的消息必须在恢复/模型调用前应用；否则 coordinator 会因
+        # received > applied 永久重排，AP-01 的回答无法收尾。应用恰好推进到当前水位。
+        if snapshot.received_message_seq > snapshot.applied_message_seq:
+            messages = deps.messages
+            if messages is None:
+                return _terminal(scope, SegmentOutcomeKind.DEGRADED, "messages_pending")
+            try:
+                applied = await messages.mark_applied(
+                    scope.context.fence,
+                    snapshot.received_message_seq,
+                )
+            except AgentRunError as error:
+                if error.code == "run_cancelling":
+                    return _terminal(scope, SegmentOutcomeKind.CANCELLED, "user_cancelled")
+                if error.code in {"lease_lost", "run_state_conflict"}:
+                    raise
+                return _terminal(
+                    scope,
+                    SegmentOutcomeKind.DEGRADED,
+                    _safe_reason(error.code, "messages_pending"),
+                )
+            if applied.revision != scope.context.fence.revision:
+                raise AgentRunError("run_state_conflict")
+            scope.snapshot = applied
+            scope.applied_seq = applied.applied_message_seq
         # 显式重验是确定性任务：不冻结新证据、不调用模型，只追加计划检查版本。
         if snapshot.input.revalidate_plan_id is not None:
             return await _revalidate_plan(scope, snapshot)
+        # 计划旗标关闭时，旧任务即使带 planning refs 也不能继续构建/恢复 AP-01。
+        if deps.plan_reviews is None and snapshot.input.planning is not None:
+            return _terminal(scope, SegmentOutcomeKind.DEGRADED, "manual_planning_disabled")
         # AP-01 已响应后任务会被重新排队；必须在任何模型调用前恢复并原子提交采纳提案，
         # 不能把用户决定当成新的自由研究目标再次付费推理。
         if deps.plan_reviews is not None:
@@ -677,6 +720,13 @@ async def _control(state: InteractiveGraphState) -> dict[str, object]:
     if not isinstance(decision, ModelControlDecision):
         return _terminal(scope, SegmentOutcomeKind.DEGRADED, "model_decision_invalid")
     proposal = decision.proposal
+    # 计划采纳必须由 FINALIZE 用计划语义材料和已暂存产物创建；CONTROL 直接提案没有
+    # 计划版本/候选绑定，不能生成 coordinator 无法采纳的伪 AP-01。
+    if proposal.action in {
+        ControlAction.ADOPT_MANUAL_PLAN,
+        ControlAction.ADOPT_REVISED_PLAN,
+    }:
+        return _terminal(scope, SegmentOutcomeKind.DEGRADED, "plan_review_requires_final_analysis")
     guard = DecisionPolicy.classify(proposal, scope.context)
     if guard.action is GuardAction.REJECT:
         return _terminal(scope, SegmentOutcomeKind.DEGRADED, guard.reason_code)
@@ -808,6 +858,11 @@ async def _finalize(state: InteractiveGraphState) -> dict[str, object]:
     if material.plan_ref != decision.plan_ref:
         return _terminal(scope, SegmentOutcomeKind.DEGRADED, "plan_review_material_invalid")
     material_hash = material.material_hash
+    now = require_utc(deps.clock())
+    if material.expires_at <= now:
+        return _terminal(scope, SegmentOutcomeKind.DEGRADED, "plan_expired")
+    # 审核有效期不能超过计划本身；否则计划已过期仍可被用户响应并进入采纳。
+    review_expires_at = min(now + deps.interaction_ttl, material.expires_at)
     draft = InteractionDraft(
         request_id=uuid5(
             NAMESPACE_URL,
@@ -815,7 +870,7 @@ async def _finalize(state: InteractiveGraphState) -> dict[str, object]:
         ),
         action=ControlAction.ADOPT_MANUAL_PLAN,
         material_hash=material_hash,
-        expires_at=require_utc(deps.clock()) + deps.interaction_ttl,
+        expires_at=review_expires_at,
         material_refs=unique_refs,
         safe_reason=guard.reason_code,
     )

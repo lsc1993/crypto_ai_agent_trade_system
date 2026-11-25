@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
 from app.agent_runs.segments import ExecutionContext
-from app.shared.agent_types import ArtifactRef, require_utc
+from app.shared.agent_types import ArtifactRef, ProductKey, require_utc
 from app.trade_planning.checklist import build_manual_checklist
 from app.trade_planning.contracts import (
     CheckStatus,
@@ -114,16 +114,20 @@ class ManualPlanningService:
         refs: PlanningRefs,
         *,
         order_operation: OrderOperation = OrderOperation.LIMIT,
+        expected_product: ProductKey | None = None,
     ) -> PlanningResult:
         workspace_id = context.fence.workspace_id
         await self._current_generation(workspace_id, refs)
         profile, policy, rules, costs = await self._load_inputs(workspace_id, refs)
+        # 运行证据/candidate 来自任务产品；资料产品必须一致，防止 BTC 研究套用 ETH 报价与规则。
+        if expected_product is not None and profile.product != expected_product:
+            raise PlanningServiceError("planning_product_mismatch")
         candidate = await self._candidates.load_candidate(context, candidate_id)
         if str(candidate.candidate_id) != candidate_id:
             raise PlanningServiceError("planning_candidate_mismatch")
         if candidate.strategy_ref != context.strategy_ref:
             raise PlanningServiceError("planning_candidate_strategy_mismatch")
-        quote = await self._quotes.load_quote(workspace_id, profile.product)
+        quote = await self._quotes.load_quote(context, profile.product)
         now = self._now()
         request = PlanningRequest(
             candidate=candidate,
@@ -170,7 +174,7 @@ class ManualPlanningService:
             raise ManualPlanStorageError("计划材料指纹校验失败")
         await self._current_generation(workspace_id, plan.refs)
         profile, policy, rules, costs = await self._load_inputs(workspace_id, plan.refs)
-        quote = await self._quotes.load_quote(workspace_id, profile.product)
+        quote = await self._quotes.load_quote(context, profile.product)
         now = self._now()
 
         request = PlanningRequest(

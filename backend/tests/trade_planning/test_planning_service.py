@@ -137,8 +137,8 @@ class FixedCandidateSource:
 class FixedQuoteSource:
     quote: Any
 
-    async def load_quote(self, workspace_id: UUID, product: ProductKey) -> Any:
-        _ = (workspace_id, product)
+    async def load_quote(self, context: ExecutionContext, product: ProductKey) -> Any:
+        _ = (context, product)
         return self.quote
 
 
@@ -264,6 +264,26 @@ def _service(
         clock=lambda: NOW,
     )
     return service, plans
+
+
+@pytest.mark.asyncio
+async def test_build_rejects_run_product_that_differs_from_planning_profile() -> None:
+    inputs, request = _inputs()
+    service, _ = _service(inputs, request)
+    eth = ProductKey(
+        venue="binance_usdm",
+        symbol="ETHUSDT",
+        settlement="USDT",
+        kind="linear_perpetual",
+    )
+    with pytest.raises(PlanningServiceError) as error:
+        await service.build(
+            _context(),
+            str(request.candidate.candidate_id),
+            request.refs,
+            expected_product=eth,
+        )
+    assert error.value.code == "planning_product_mismatch"
 
 
 @pytest.mark.asyncio

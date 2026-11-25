@@ -272,6 +272,10 @@ class FakeKnowledgeIndex:
         self.error = error
         self.queries: list[KnowledgeQuery] = []
 
+    async def get_version(self, workspace_id: UUID, ref: VersionRef) -> Any:
+        _ = workspace_id, ref
+        return None
+
     async def search(self, workspace_id: UUID, query: KnowledgeQuery) -> tuple[KnowledgeHit, ...]:
         _ = workspace_id
         self.queries.append(query)

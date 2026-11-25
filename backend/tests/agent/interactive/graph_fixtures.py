@@ -530,6 +530,24 @@ class FakeStager:
         return (ArtifactRef(artifact_id=uuid4(), sha256="f" * 64),)
 
 
+# 消息应用替身：记录 prepare 推进到哪个水位，返回更新后的同一任务快照。
+class FakeMessagePort:
+    def __init__(self, snapshot: RunSnapshot) -> None:
+        self.snapshot = snapshot
+        self.calls: list[int] = []
+
+    async def mark_applied(self, fence: RunFence, up_to_seq: int) -> RunSnapshot:
+        _ = fence
+        self.calls.append(up_to_seq)
+        self.snapshot = self.snapshot.model_copy(
+            update={
+                "applied_message_seq": up_to_seq,
+                "state_version": self.snapshot.state_version + 1,
+            }
+        )
+        return self.snapshot
+
+
 # 计划审核替身：默认没有已回答审核；finalize 时返回合成计划语义材料，供 AP-01 测试。
 # 材料值只用于路由断言，不代表真实计划/采纳或财务内容。
 class FakePlanReviews:
@@ -538,10 +556,12 @@ class FakePlanReviews:
         *,
         answered: AnsweredPlanReview | None = None,
         material_hash: str = "a" * 64,
+        expires_at: datetime | None = None,
         error: Exception | None = None,
     ) -> None:
         self.answered = answered
         self.material_hash = material_hash
+        self.expires_at = expires_at or (NOW + timedelta(hours=1))
         self.error = error
         self.material_calls: list[tuple[ExecutionContext, ArtifactRef]] = []
 
@@ -558,6 +578,7 @@ class FakePlanReviews:
             material_hash=self.material_hash,
             pool_id=uuid4(),
             pool_generation=1,
+            expires_at=self.expires_at,
         )
 
     async def answered_for(self, context: ExecutionContext) -> AnsweredPlanReview | None:

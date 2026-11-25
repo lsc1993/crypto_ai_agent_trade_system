@@ -51,6 +51,23 @@ class PlanningInputService:
     async def get_pool(self, workspace_id: UUID) -> PlanningPool | None:
         return await self._repository.get_pool(workspace_id)
 
+    # 读取最新资料/政策，不要求组合已完整；GET 在首次补录阶段也能显示精确版本。
+    async def get_current_profile(
+        self,
+        workspace_id: UUID,
+    ) -> PlanningProfileSnapshot | None:
+        return await self._repository.get_current_profile(workspace_id)
+
+    async def get_current_policy(
+        self,
+        workspace_id: UUID,
+    ) -> PlanningRiskPolicy | None:
+        return await self._repository.get_current_policy(workspace_id)
+
+    # 组合当前完整 refs；任何缺失/过期返回 None，由调用方显示补录而非伪造。
+    async def get_refs(self, workspace_id: UUID) -> PlanningRefs | None:
+        return await self.resolve_refs(workspace_id)
+
     # 创建不可变资料版本；成本与保证金在同一仓储事务中冻结，产品范围在此先行拒绝。
     async def create_profile(
         self,

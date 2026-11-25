@@ -77,8 +77,8 @@ class FixedCandidateSource:
 class FixedQuoteSource:
     quote: PlanningQuote
 
-    async def load_quote(self, workspace_id: UUID, product: ProductKey) -> PlanningQuote:
-        _ = (workspace_id, product)
+    async def load_quote(self, context: ExecutionContext, product: ProductKey) -> PlanningQuote:
+        _ = (context, product)
         return self.quote
 
 

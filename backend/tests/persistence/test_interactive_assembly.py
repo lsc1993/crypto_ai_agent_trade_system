@@ -2,16 +2,85 @@
 # 不启动 worker、不调用模型、不连接外部行情；仅证明组件组合与端口签名可构造。
 from __future__ import annotations
 
-from typing import cast
+from types import SimpleNamespace
+from typing import Any, cast
 from uuid import uuid4
 
 import httpx
 import pytest
 
-from app.infrastructure.interactive_agent import build_interactive_components
+from app.infrastructure.interactive_agent import (
+    ManualPlanRevalidationAdapter,
+    build_interactive_components,
+)
 from app.market.gateway import PublicMarketGateway
+from app.shared.agent_types import ArtifactRef
 from app.shared.config import AppSettings
+from app.trade_planning.contracts import PlanReadiness
+from app.trade_planning.service import ManualPlanningService
+from tests.agent.interactive import graph_fixtures
 from tests.conftest import MigratedDatabase
+
+
+@pytest.mark.asyncio
+async def test_revalidation_blocked_readiness_degrades_task_and_keeps_version() -> None:
+    reference = ArtifactRef(artifact_id=uuid4(), sha256="a" * 64)
+    view = SimpleNamespace(plan_ref=reference)
+    plans = SimpleNamespace(read=_read_view(view))
+    planning = SimpleNamespace(revalidate=_blocked_revalidation(reference))
+    adapter = ManualPlanRevalidationAdapter(
+        plans=cast(Any, plans),
+        planning=cast(ManualPlanningService, planning),
+    )
+    result = await adapter.revalidate(
+        graph_fixtures.context(),
+        uuid4(),
+    )
+    assert result.refs == (reference,)
+    assert result.reason_code == "plan_revalidation_blocked"
+
+
+def _read_view(view: Any) -> Any:
+    async def read(workspace_id: Any, plan_id: Any) -> Any:
+        _ = workspace_id, plan_id
+        return view
+
+    return read
+
+
+def _blocked_revalidation(plan_ref: ArtifactRef) -> Any:
+    async def revalidate(context: Any, ref: Any) -> Any:
+        _ = context, ref
+        return SimpleNamespace(readiness=PlanReadiness.BLOCKED, plan_ref=plan_ref)
+
+    return revalidate
+
+
+@pytest.mark.asyncio
+async def test_planning_disabled_removes_tool_from_production_catalog(
+    migrated_database: MigratedDatabase,
+) -> None:
+    settings = AppSettings(
+        database_url=None,
+        interactive_agent_enabled=True,
+        manual_planning_enabled=False,
+    )
+    transport = httpx.AsyncClient()
+    try:
+        components = await build_interactive_components(
+            settings=settings,
+            session_factory=migrated_database.session_factory,
+            market=cast(PublicMarketGateway, object()),
+            mcp_runtime=None,
+            model_transport=transport,
+            allowed_origins=("http://localhost:5173",),
+        )
+    finally:
+        await transport.aclose()
+
+    assert components.planning_enabled is False
+    assert "build_manual_trade_plan" not in components.tool_names
+    assert "read_market_evidence" in components.tool_names
 
 
 @pytest.mark.asyncio

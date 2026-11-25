@@ -339,6 +339,26 @@ class FakePlanningInputs:
         _ = workspace_id
         return None if self.current is None else self.current.pool
 
+    async def get_current_profile(self, workspace_id: UUID) -> Any:
+        _ = workspace_id
+        return None if self.current is None else self.current.profile
+
+    async def get_current_policy(self, workspace_id: UUID) -> Any:
+        _ = workspace_id
+        return None if self.current is None else self.current.policy
+
+    async def get_refs(self, workspace_id: UUID) -> Any:
+        _ = workspace_id
+        return None
+
+    async def refresh_venue_rules(
+        self, workspace_id: UUID, product: Any, *, request_id: UUID
+    ) -> Any:
+        _ = workspace_id, product, request_id
+        if self.current is None or self.current.venue_rules is None:
+            raise AssertionError("no synthetic venue rules")
+        return self.current.venue_rules
+
 
 class FakeFeedback:
     def __init__(self) -> None:
@@ -432,9 +452,24 @@ class FakeCatalog:
 
 
 class FakeKnowledge:
+    def __init__(self, version: Any = None) -> None:
+        self.version = version
+
     async def list_versions(self, workspace_id: UUID, query: Any) -> VersionPage[Any]:
         _ = workspace_id, query
         return VersionPage(items=(), page=1, page_size=20, total=0)
+
+    async def get_version(self, workspace_id: UUID, ref: Any) -> Any:
+        _ = workspace_id, ref
+        return self.version
+
+    async def publish(self, *args: Any, **kwargs: Any) -> Any:
+        _ = args, kwargs
+        raise AssertionError("not used")
+
+    async def archive(self, *args: Any, **kwargs: Any) -> None:
+        _ = args, kwargs
+        raise AssertionError("not used")
 
 
 class FakeWorker:

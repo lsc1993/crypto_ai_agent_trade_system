@@ -32,8 +32,10 @@ from app.shared.agent_types import (
 from app.trade_planning.inputs import (
     PlanningProfileDraft,
     PlanningProfileSnapshot,
+    PlanningRefs,
     PlanningRiskPolicy,
     PlanningRiskPolicyDraft,
+    VenueRuleSnapshot,
 )
 
 
@@ -169,6 +171,22 @@ class PlanningRiskPolicyView(AgentModel):
     policy: PlanningRiskPolicy | None
 
 
+# 当前池代次与完整 refs；首次无 pool 时 poolId 为 null、generation=0，客户端用 0 建首版。
+class PlanningPoolView(AgentModel):
+    pool_id: UUID | None
+    generation: int = Field(ge=0)
+    refs: PlanningRefs | None = None
+
+
+class VenueRuleRefreshInput(AgentModel):
+    request_id: UUID
+    product: ProductKey
+
+
+class VenueRuleView(AgentModel):
+    rule: VenueRuleSnapshot
+
+
 # --- 启动任务 -----------------------------------------------------------------
 
 
@@ -210,6 +228,7 @@ __all__ = [
     "PageView",
     "PlanningProfileCreate",
     "PlanningProfileView",
+    "PlanningPoolView",
     "PlanningRiskPolicyCreate",
     "PlanningRiskPolicyView",
     "StartAgentRun",
@@ -217,4 +236,6 @@ __all__ = [
     "StrategyDraftUpdate",
     "StrategyPublishInput",
     "StrategyVersionView",
+    "VenueRuleRefreshInput",
+    "VenueRuleView",
 ]

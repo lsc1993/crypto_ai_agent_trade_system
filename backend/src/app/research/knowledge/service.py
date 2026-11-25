@@ -32,6 +32,14 @@ class KnowledgeService:
     def _now(self) -> datetime:
         return require_utc(self._clock())
 
+    # 按精确引用读取版本；发布路由用文档归属核对，避免路径 A 配正文 B。
+    async def get_version(
+        self,
+        workspace_id: UUID,
+        ref: VersionRef,
+    ) -> KnowledgeVersion | None:
+        return await self._index.get_version(workspace_id, ref)
+
     # 用户声明发布时间只能是过去或现在；写入不可变版本前失败，避免未来时点冒充历史可得。
     async def import_text(
         self,
