@@ -1264,9 +1264,9 @@ T07 提交边界未变：未修改 worker/审计协调器；活动时间在返�
 
 ## T14：安全产物、受限 HTTP/SSE 与生产装配
 
-- 状态：`verified`（实现、聚焦/SQL/静态/统一后端 full 均完成）；`review_status=awaiting_review`，T15 未开始。
-- 日期：2026-11-25；执行模型：DeepSeek Harness / `deepseek-flash`（具体构建版本未知）；文档版本：需求 v2.0、架构 v2.0、实施计划 v1.1、契约 v1.1（新增 C8.2）。
-- 基线：`main` 的 `ed7d626`；分支 `t14-interactive-api`；实现 tip `5c2dad16e4ed53b3a4a444e28ef1607d6f5452cb`（tree `71a081794b744e5c3166e374b89f2105511c9d77`）；隔离工作区 `D:/project_git/t14`。主工作区保持干净，未合并/推送/部署。
+- 状态：`verified`（首轮实现及 R1 修复后的聚焦/SQL/静态/统一后端 full 均完成）；`review_status=awaiting_review`，T15 未开始。
+- 日期：2026-11-25；执行模型：DeepSeek Harness / `deepseek-flash`（具体构建版本未知）；文档版本：需求 v2.0、架构 v2.0、实施计划 v1.1、契约 v1.1（新增 C8.2/C8.3）。
+- 首轮实现 tip：`5c2dad16e4ed53b3a4a444e28ef1607d6f5452cb`（tree `71a081794b744e5c3166e374b89f2105511c9d77`）；首轮审查 `changes_requested`。R1 修复 tip：`75cffef186464a6e78fc327eefaffacbd879a2d7`（tree `02fde44121404270153cc94ec8464c267709a3ec`），审查范围 `5c2dad1..75cffef`。基线仍为 `main` 的 `ed7d626`；分支 `t14-interactive-api`；隔离工作区 `D:/project_git/t14`。
 - FR/AC/HN：FR-07/FR-08/FR-09/FR-11/FR-12/FR-14/FR-15/FR-16/FR-17 的 HTTP/装配范围；AC-01 至 AC-03/AC-09 至 AC-19/AC-21 至 AC-30 的受控 API/产物/会话证据；HN-01/HN-05/HN-07/HN-11/HN-12/HN-13/HN-14/HN-15 按实现归属。真实模型语义质量、前端与业务库迁移不在本轮。
 - 改动：54 个文件、+5615/-43（含文档/测试）；新增 `reports/interactive.py`、`agent/interactive/{artifacts,components}.py`、`tools/planning_tool.py`、`adapters/planning_ports.py`、`api/{agent_session,agent_responses,agent_dependencies}.py`、`api/routes/{agent_runs,strategies,knowledge,planning_profiles,manual_plans}.py`、`infrastructure/interactive_agent.py`；修改图/工具契约/任务契约/仓储/协调器/错误映射/config/main/router 及 4 份维护文档。
 - 关键取舍：公开产物只含 `market_report`/`decision` 安全内容或 `plan_ref`，内部 `context_manifest` 永不投影；AP-01 使用计划语义 `material_hash`，从 ANSWERED 审核恢复，approve 交 coordinator 原子采纳、reject/request_changes 安全完成；非采纳 ANSWERED 在终态收尾为 applied。图在冻结证据后把 epoch 写回片段 `ExecutionContext`，供工具/产物核对。会话为 HttpOnly SameSite=Strict Cookie + 会话绑定 CSRF，写入另验 Origin/Host。规划工具只返回引用/readiness/阻断检查名，阻断/过期/服务拒绝 degraded。生产组件由 `build_interactive_components` 组合，功能旗标默认关闭；MCP 不可用/模型密钥缺失在能力接口明确原因，不回退 Mock。
@@ -1275,6 +1275,25 @@ T07 提交边界未变：未修改 worker/审计协调器；活动时间在返�
 - 过程偏差：T14 测试与实现同批落地，未先运行取得红阶段；Step 2 未执行。宿主环境注入 `CORS_ALLOWED_ORIGINS`/`DEEPSEEK_MODEL`/`DATABASE_URL`，验证命令在进程内清除前两者并按默认值断言；未修改 `.env`。
 - 未验证：前端 lint/typecheck/Vitest/build、浏览器/HTTP e2e、真实模型调用与语义质量、真实 MCP TCP 发送、业务库迁移/部署、完整进程重启与跨进程工具历史恢复、SSE 实时订阅/心跳。当前没有启动生产服务，也没有修改 `.env`/凭证/业务库或发起真实资金操作。
 - 审查请求：`docs/superpowers/reviews/manual-agent/T14-review-request.md`。本轮只在原审查助手对当前版本给出正式通过结论后放行 T15。
+
+### T14 首轮审查 R1–R12 修复
+
+2026-11-25 原审查助手对 `5c2dad1`/tree `71a0817` 判定 `changes_requested`（6 P1 + 6 P2，报告 `docs/superpowers/reviews/manual-agent/T14-review-result.md`），T15 暂缓。开发按报告逐项修复：
+
+- F1：关闭手动规划时生产目录不登记规划工具、任务准入拒绝 planning refs、图对旧 planning 任务降级且不注入 AP-01/重验端口；规划 build 核对运行产品与资料产品。
+- F2：图 prepare 在上下文/审核恢复前调用 `MessageService.mark_applied` 推进本修订消息水位，覆盖等待审核留言后的 approve。
+- F3：新增 `ResearchMcpRuntime.mount_app` 根挂载，宿主只挂一次前缀；能力接口要求挂载入口，ASGI 测试未认证请求返回 401 而非 404。
+- F4：MCP 每个实际 HTTP 请求在 C5 账本预留/发送/结算，成功使用逻辑传输结果引用；两次调用累计 6 个独立传输动作。规划报价读取也接入一次公开传输尝试。
+- F5：`ManualPlanningService.build` 新增 `expected_product`，在候选/报价/暂存前拒绝跨产品资料。
+- F6：拒绝未绑定数值正文/摘要，fact_refs 必须来自注入的冻结事实目录；计划、事实、数值校验通过后批量暂存。生产事实目录重放当前策略评估事实，测试注入合法事实目录验证可发布。
+- F7：新增 `save_business_artifacts` 单事务批量写入；服务先完成计划校验再写报告/决策，失败不留下半成品。
+- F8：CONTROL 直接计划采纳降级 `plan_review_requires_final_analysis`；FINALIZE 审核到期取 TTL 与计划到期较早者。
+- F9：`PlanRevalidationResult` 携带新版本 ref 与 readiness 原因；blocked/needs 状态使任务降级但保留检查版本，不改写旧采纳/占用。
+- F10：SSE 读取 `Last-Event-ID` 并与 `after` 取较大值，非法值 400；补充重连测试。
+- F11：新增 `GET /planning-pool`（poolId/generation/refs）与 `POST /planning-venue-rules/refresh`；profile/policy GET 改为独立最新读取，不再因无 profile 丢失政策。
+- F12：知识发布核对路径 document_id 与精确版本文档绑定，不一致 409 且不改写。
+
+新增/修改回归覆盖上述路径（含真实 MCP 传输计数、T14 SQL 批量产物、ASGI MCP 挂载、SSE header、控制提案拒绝、TTL 上限、产品不匹配、事实/数值拒绝）。R1 最终验证：聚焦 305 passed（`.tmp/pytest/t14-r1-focused`）、T14 SQL 6 passed（`.tmp/pytest/t14-r1-sql`）、统一后端 full `verification=passed`、1701 collected / 1701 passed / 0 failed / 0 skipped（`.tmp/quality/t14-r1-full-backend.json`）；Ruff/格式/Pyright/架构门禁/迁移链通过。审查请求见 `docs/superpowers/reviews/manual-agent/T14-rereview-request.md`；本轮仍不自行标记正式通过。
 
 ## 后续接续规则
 

@@ -380,6 +380,7 @@
   实际：T14 聚焦 43、交互式/API/报告/安全聚焦 145、隔离 PostgreSQL full 1686 passed；生产装配冒烟 1、SQL 产物/历史 2 passed；lifespan 注入测试验证 worker 与 MCP lifespan 同启停；旧报告/API/安全回归通过。未启动真实生产服务或真实 TCP MCP 发送。
 - [x] **Step 5：提交 `feat: expose reviewed manual planning workflows`。** FR-07/FR-08/FR-09/FR-11/FR-12，AC-01 至 AC-03/AC-09 至 AC-19/AC-21 至 AC-30，HN-01 至 HN-15 按实现归属验证。
   实现 tip `5c2dad16e4ed53b3a4a444e28ef1607d6f5452cb`（tree `71a081794b744e5c3166e374b89f2105511c9d77`；54 个文件，+5615/-43，含测试与文档）。统一后端 full：`verification=passed`、1686 collected / 1686 passed / 0 failed / 0 skipped；T14 最终聚焦 212、SQL 3、Ruff/格式/Pyright/架构门禁/迁移链通过。正式审查状态为 `awaiting_review`；未执行前端/浏览器、真实模型、真实 TCP MCP 发送、业务库迁移或生产部署。审查请求 `docs/superpowers/reviews/manual-agent/T14-review-request.md`；T15 未开始。
+  R1（2026-11-25）：首轮审查对 `5c2dad1` 判定 `changes_requested`（F1–F12，6 P1 + 6 P2）；修复 tip `75cffef186464a6e78fc327eefaffacbd879a2d7`（tree `02fde44121404270153cc94ec8464c267709a3ec`，40 个文件 +1378/-191），覆盖规划旗标/产品绑定、消息应用、MCP 单前缀挂载与逐请求传输预算、事实/数值校验与原子产物、CONTROL 采纳拒绝/TTL、重验降级、SSE Last-Event-ID、规划池/规则入口和知识路径绑定。R1 聚焦 305、T14 SQL 6、统一后端 full 1701 passed；复审请求 `docs/superpowers/reviews/manual-agent/T14-rereview-request.md`，T15 仍暂缓。
 
 ### T15：前端契约、适配器与策略/知识/规划资料页面（D4-U）
 

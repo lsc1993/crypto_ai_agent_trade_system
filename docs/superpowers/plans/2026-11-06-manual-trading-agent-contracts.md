@@ -313,6 +313,21 @@ AgentCapabilities 只含 enabled、modelAvailable、mcpAvailable、planningProdu
 - **重验入口**：`POST /manual-plans/{id}/revalidations` 要求计划已采纳、持有当前采纳任务且 `expectedVersion == poolGeneration`；创建同线程、以原采纳任务为 parent 的新 run，并携带 `revalidate_plan_id`。worker 的 prepare 分支直接调用 `ManualPlanningService.revalidate`，不重新调用模型；计划语义材料变化时安全降级并保留旧计划草案。把 `revalidate_plan_id` 为 None 的请求从规范指纹中排除，保持旧请求兼容。
 - **未实现/限制**：真实模型、真实 TCP MCP 发送、业务库迁移、前端、浏览器 e2e、完整生产进程恢复、后台规则刷新入口和 assistant/tool 历史持久化均未在本任务验证；`GET /manual-plans/{id}/commitment-resolutions` 只读取本地处理历史，不代表交易所对账。
 
+### C8.3 T14 首轮审查 R1 修复（F1–F12）
+
+- **F1 规划旗标**：关闭 `manual_planning_enabled` 时生产工具目录不登记 `build_manual_trade_plan`，`POST /agent-runs` 拒绝带 `planning` 的准入，图对带 planning refs 的旧任务返回 `manual_planning_disabled`，且不注入 AP-01/重验端口；能力接口保持关闭原因。
+- **F2 消息应用**：图 prepare 在读取上下文/恢复审核前调用注入的 `MessageService.mark_applied(fence, received_message_seq)`，推进本修订水位；测试覆盖等待审核时留言后 approve 恰好应用一次并提交采纳提案。
+- **F3 MCP 挂载**：`ResearchMcpRuntime.mount_app` 以根路径暴露固定工具端点，宿主只在外层挂 `MCP_MOUNT_PATH` 一次；`mcpAvailable` 还要求 runtime 具备宿主挂载入口。测试通过应用 lifespan 请求未认证路径得到 401（而不是 404）。
+- **F4 传输预算**：每个实际 MCP HTTP 请求在发送前向 C5 账本预留 `TRANSPORT`、发送后结算（成功需逻辑传输结果引用，网络异常 UNKNOWN，协议/响应失败 FAILED）；多次调用共享任务账本。规划报价读取同样在 C5 预留/结算一次公开传输尝试。测试覆盖单次 3 请求、两次调用累计 6 个独立动作序号。
+- **F5 产品绑定**：`ManualPlanningService.build(..., expected_product=run.product)` 在读取候选/报价/暂存前拒绝资料产品与运行产品不一致；规划工具传入 `RunInput.product`。
+- **F6 产物完整性**：正文与安全摘要用 `contains_unbound_numeric_claim` 拒绝未绑定数值；`fact_refs` 必须属于注入的冻结事实目录（生产重放当前策略评估事实）。报告/决策在计划、事实、数值全部通过后才批量暂存；失败不留下公开产物。
+- **F7 原子产物**：仓储 `save_business_artifacts` 在同一事务写入报告/决策，任一类型/指纹/写入失败整体不提交；服务先完成计划校验再调用批量写入。
+- **F8 两个 AP-01 入口**：CONTROL 中模型直接提出 `adopt_manual_plan`/`adopt_revised_plan` 直接降级 `plan_review_requires_final_analysis`；FINALIZE 的审核到期取 min(交互 TTL, 计划到期)，计划过期不再创建待办。
+- **F9 重验状态**：`PlanRevalidationResult` 保留新检查版本引用和稳定原因；blocked/needs_inputs/needs_revalidation 等 readiness 使任务 `degraded` 并保留引用，旧采纳/占用不重写。
+- **F10 SSE 重连**：事件读取优先采用 `Last-Event-ID`（与 `after` 取较大值，非法值 400）；补拉后关闭时下一次重连从最后事件继续，测试覆盖显式 after 与自动 header。
+- **F11 规划资料引导**：`GET /planning-pool` 返回当前 `poolId/generation/refs`（空库 generation=0）；`GET /planning-profiles`/`risk-policies` 使用独立最新读取，不再因无 profile 丢失已创建政策；新增 `POST /planning-venue-rules/refresh` 建立首份公开规则快照。
+- **F12 知识路径绑定**：`KnowledgeService.get_version` 按精确 ref 读取文档；发布路由拒绝路径 document_id 与正文版本 document_id 不一致（409），两个文档均不改写。
+
 ## C9. 前向迁移与配置契约
 
 | 任务 | 新迁移文件（`backend/alembic/versions/`） | 主表及约束 |
