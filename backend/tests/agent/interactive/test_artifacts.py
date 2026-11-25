@@ -2,7 +2,7 @@
 # 使用合成证据/计划替身；不连接数据库、模型、订单或真实资金。
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import timedelta
 from typing import Any, cast
 from uuid import UUID, uuid4
@@ -19,7 +19,7 @@ from app.agent_runs.interactions import (
 )
 from app.agent_runs.segments import ExecutionContext, RunFence
 from app.reports.interactive import DECISION_ARTIFACT_TYPE, MARKET_REPORT_ARTIFACT_TYPE
-from app.shared.agent_types import ArtifactRef, JsonObject
+from app.shared.agent_types import ArtifactRef, JsonObject, ProductKey
 from app.trade_planning.contracts import ManualPlanView, PlanReadiness
 from app.trade_planning.ports import ManualPlanRepository
 from tests.agent.interactive import graph_fixtures
@@ -88,14 +88,27 @@ class FakeReviewReader:
 
 
 class FakeFacts:
-    def __init__(self, ids: tuple[str, ...]) -> None:
-        self.ids = frozenset(ids)
+    def __init__(self, facts: Mapping[str, frozenset[UUID]]) -> None:
+        self.facts = dict(facts)
         self.calls = 0
 
-    async def allowed_fact_ids(self, context: ExecutionContext, snapshot: object) -> frozenset[str]:
+    async def allowed_facts(
+        self,
+        context: ExecutionContext,
+        snapshot: object,
+    ) -> Mapping[str, frozenset[UUID]]:
         _ = context, snapshot
         self.calls += 1
-        return self.ids
+        return self.facts
+
+
+class FakeRuns:
+    def __init__(self, snapshot: Any) -> None:
+        self.snapshot = snapshot
+
+    async def get(self, workspace_id: UUID, run_id: UUID) -> Any:
+        _ = workspace_id, run_id
+        return self.snapshot
 
 
 def _service(
@@ -103,6 +116,8 @@ def _service(
     *,
     answer: tuple[HumanInteraction, InteractionDecision] | None = None,
     facts: FakeFacts | None = None,
+    runs: FakeRuns | None = None,
+    planning_enabled: bool = True,
 ) -> tuple[InteractiveArtifactService, FakeStore]:
     store = FakeStore()
     service = InteractiveArtifactService(
@@ -110,6 +125,8 @@ def _service(
         plans=cast(ManualPlanRepository, FakePlans(view)),
         reviews=FakeReviewReader(answer),
         facts=facts,
+        runs=runs,
+        planning_enabled=planning_enabled,
         clock=lambda: graph_fixtures.NOW,
     )
     return service, store
@@ -181,12 +198,70 @@ async def test_unverified_numeric_text_and_fact_references_are_rejected() -> Non
         await _service(view)[0].validate_and_stage(context, fact_analysis)
     assert fact_error.value.code == "analysis_fact_catalog_unavailable"
 
-    facts = FakeFacts(("known_fact",))
+    mismatch_service, mismatch_store = _service(
+        view,
+        facts=FakeFacts({"known_fact": frozenset({uuid4()})}),
+    )
+    with pytest.raises(AnalysisStagingError) as mismatch_error:
+        await mismatch_service.validate_and_stage(context, fact_analysis)
+    assert mismatch_error.value.code == "analysis_fact_evidence_mismatch"
+    assert mismatch_store.documents == []
+
+    marker_block = base.market_blocks[0].model_copy(
+        update={"text": "旧格式引用 [[fact:abcdefabcdefabcdefabcdef]]。"}
+    )
+    marker = base.model_copy(update={"market_blocks": (marker_block,)})
+    with pytest.raises(AnalysisStagingError) as marker_error:
+        await _service(view)[0].validate_and_stage(context, marker)
+    assert marker_error.value.code == "analysis_inline_fact_marker"
+
+    facts = FakeFacts({"known_fact": frozenset(fact_block.evidence_ids)})
     valid_service, valid_store = _service(view, facts=facts)
     refs = await valid_service.validate_and_stage(context, fact_analysis)
     assert len(refs) == 2
     assert facts.calls == 1
     assert len(valid_store.documents) == 2
+
+
+@pytest.mark.asyncio
+async def test_plan_reference_is_rejected_when_planning_is_disabled() -> None:
+    view = agent_fixtures.plan_view()
+    service, store = _service(view, planning_enabled=False)
+    with pytest.raises(AnalysisStagingError) as error:
+        await service.validate_and_stage(
+            _context(view),
+            graph_fixtures.final_analysis(
+                plan_ref=view.plan_ref,
+                selected_candidate_id=str(view.plan.candidate.candidate_id),
+            ),
+        )
+    assert error.value.code == "manual_planning_disabled"
+    assert store.documents == []
+
+
+@pytest.mark.asyncio
+async def test_direct_plan_reference_must_match_current_run_product() -> None:
+    view = agent_fixtures.plan_view()
+    base = agent_fixtures.snapshot()
+    eth = ProductKey(
+        venue="binance_usdm",
+        symbol="ETHUSDT",
+        settlement="USDT",
+        kind="linear_perpetual",
+    )
+    snapshot = base.model_copy(update={"input": base.input.model_copy(update={"product": eth})})
+    service, store = _service(view, runs=FakeRuns(snapshot))
+
+    with pytest.raises(AnalysisStagingError) as error:
+        await service.validate_and_stage(
+            _context(view),
+            graph_fixtures.final_analysis(
+                plan_ref=view.plan_ref,
+                selected_candidate_id=str(view.plan.candidate.candidate_id),
+            ),
+        )
+    assert error.value.code == "plan_product_mismatch"
+    assert store.documents == []
 
 
 @pytest.mark.asyncio

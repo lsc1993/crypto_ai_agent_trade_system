@@ -316,7 +316,34 @@ class SqlAlchemyAgentRunRepository:
         *,
         applied_seq: int,
     ) -> ContextHistory:
-        if applied_seq < 0:
+        return await self._context_history(
+            fence,
+            through_seq=applied_seq,
+            require_applied=True,
+        )
+
+    # 上下文构建专用：包含到 through_seq 为止的全部已记录消息，允许 applied_at 尚为空。
+    # 图必须在上下文成功构建后才调用 mark_applied；此读取是“即将应用”而非“已应用”视图。
+    async def load_for_application(
+        self,
+        fence: RunFence,
+        *,
+        through_seq: int,
+    ) -> ContextHistory:
+        return await self._context_history(
+            fence,
+            through_seq=through_seq,
+            require_applied=False,
+        )
+
+    async def _context_history(
+        self,
+        fence: RunFence,
+        *,
+        through_seq: int,
+        require_applied: bool,
+    ) -> ContextHistory:
+        if through_seq < 0:
             raise AgentRunError("invalid_message")
         try:
             async with self._factory() as session:
@@ -327,18 +354,16 @@ class SqlAlchemyAgentRunRepository:
                     or run.revision != fence.revision
                 ):
                     raise AgentRunError("run_state_conflict")
+                statement = select(AgentUserMessageRecord).where(
+                    AgentUserMessageRecord.workspace_id == fence.workspace_id,
+                    AgentUserMessageRecord.run_id == fence.run_id,
+                    AgentUserMessageRecord.sequence <= through_seq,
+                )
+                if require_applied:
+                    statement = statement.where(AgentUserMessageRecord.applied_at.is_not(None))
                 rows = list(
                     (
-                        await session.scalars(
-                            select(AgentUserMessageRecord)
-                            .where(
-                                AgentUserMessageRecord.workspace_id == fence.workspace_id,
-                                AgentUserMessageRecord.run_id == fence.run_id,
-                                AgentUserMessageRecord.sequence <= applied_seq,
-                                AgentUserMessageRecord.applied_at.is_not(None),
-                            )
-                            .order_by(AgentUserMessageRecord.sequence)
-                        )
+                        await session.scalars(statement.order_by(AgentUserMessageRecord.sequence))
                     ).all()
                 )
                 messages: list[ContextUserMessage] = []

@@ -351,6 +351,12 @@ class FakePlanningInputs:
         _ = workspace_id
         return None
 
+    async def get_pool_and_refs(self, workspace_id: UUID) -> Any:
+        _ = workspace_id
+        if self.current is None:
+            return None, None
+        return self.current.pool, None
+
     async def refresh_venue_rules(
         self, workspace_id: UUID, product: Any, *, request_id: UUID
     ) -> Any:

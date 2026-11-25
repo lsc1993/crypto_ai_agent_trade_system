@@ -4,7 +4,7 @@
 # 本模块不启动真实交易、私有账户或资金操作；真实模型是否可用由注入配置决定并如实暴露。
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import cast
 from uuid import UUID
@@ -100,32 +100,32 @@ class StrategyFactCatalog:
         self._runs = runs
         self._strategies = strategies
 
-    async def allowed_fact_ids(
+    async def allowed_facts(
         self,
         context: ExecutionContext,
         snapshot: object,
-    ) -> frozenset[str]:
+    ) -> Mapping[str, frozenset[UUID]]:
         evidence = context.evidence_epoch
         if evidence is None:
-            return frozenset()
+            return {}
         if snapshot is None or not hasattr(snapshot, "input"):
             snapshot = await self._runs.get(
                 context.fence.workspace_id,
                 context.fence.run_id,
             )
         if snapshot is None:
-            return frozenset()
+            return {}
         input_data = getattr(snapshot, "input", None)
         parameters = getattr(input_data, "parameters", None)
         if not isinstance(parameters, dict):
-            return frozenset()
+            return {}
         evaluation = await self._strategies.evaluate(
             context.fence.workspace_id,
             context.strategy_ref,
             cast(dict[str, JsonValue], parameters),
             evidence,
         )
-        return frozenset(fact.fact_id for fact in evaluation.facts)
+        return {fact.fact_id: frozenset(fact.evidence_ids) for fact in evaluation.facts}
 
 
 # 显式重验端口：只读取稳定计划身份并追加新核验版本；不重新调用模型/工具。
@@ -273,6 +273,7 @@ async def build_interactive_components(
         reviews=interaction_repository,
         runs=run_repository,
         facts=StrategyFactCatalog(runs=run_repository, strategies=strategy_service),
+        planning_enabled=planning_enabled,
         clock=clock,
     )
     history = run_repository

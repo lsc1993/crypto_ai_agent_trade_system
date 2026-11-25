@@ -306,6 +306,15 @@ class FakeHistoryReader:
         self.calls.append((fence, applied_seq))
         return self.history
 
+    async def load_for_application(
+        self,
+        fence: RunFence,
+        *,
+        through_seq: int,
+    ) -> ContextHistory:
+        self.calls.append((fence, through_seq))
+        return self.history
+
 
 # 证据事实投影替身：只返回安全公开文本，未知类型返回 None；可注入固定文本。
 class FakeEvidenceProjector:
@@ -461,6 +470,17 @@ async def test_new_messages_must_all_be_present_before_advancing_watermark() -> 
     assert 3 in model_context.manifest.message_sequences
     assert "新增一" in serialized
     assert "新增二" in serialized
+
+    # 紧预算不能把新消息降级为可裁剪旧历史；必需块放不下必须失败且不推进水位。
+    tight = _builder(
+        snapshot=snapshot,
+        strategy=strategy,
+        history=history,
+        max_input_units=1,
+    )
+    with pytest.raises(ContextBuildError) as tight_error:
+        await tight.build(_context(strategy), _evidence(), applied_seq=3)
+    assert tight_error.value.code == "context_budget_exceeded"
 
     missing = _builder(
         snapshot=snapshot,

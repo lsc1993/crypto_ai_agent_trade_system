@@ -131,7 +131,14 @@ class BoundedMcpTransport(httpx2.AsyncBaseTransport):
                 await self._after_request(token, False, False, "mcp_response_error")
             raise
         if self._after_request is not None and token is not None:
-            await self._after_request(token, True, False, None)
+            # 2xx/3xx 之外的 HTTP 响应表示本次 MCP 请求未成功；3xx 已被上方拒绝。
+            response_ok = 200 <= bounded.status_code < 400
+            await self._after_request(
+                token,
+                response_ok,
+                False,
+                None if response_ok else "mcp_http_error",
+            )
         return bounded
 
     async def aclose(self) -> None:

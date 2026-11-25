@@ -398,10 +398,15 @@ class FakeEvidence:
 # 上下文构建端口替身：记录 build 参数并返回预先构造的安全上下文。
 class FakeContexts:
     def __init__(
-        self, value: ModelContext | None = None, *, error: Exception | None = None
+        self,
+        value: ModelContext | None = None,
+        *,
+        error: Exception | None = None,
+        order: list[str] | None = None,
     ) -> None:
         self.value = value
         self.error = error
+        self.order = order
         self.calls: list[tuple[ExecutionContext, EvidenceEpoch, int]] = []
 
     async def build(
@@ -412,6 +417,8 @@ class FakeContexts:
         applied_seq: int,
     ) -> ModelContext:
         self.calls.append((context, evidence, applied_seq))
+        if self.order is not None:
+            self.order.append("context")
         if self.error is not None:
             raise self.error
         assert self.value is not None
@@ -532,13 +539,16 @@ class FakeStager:
 
 # 消息应用替身：记录 prepare 推进到哪个水位，返回更新后的同一任务快照。
 class FakeMessagePort:
-    def __init__(self, snapshot: RunSnapshot) -> None:
+    def __init__(self, snapshot: RunSnapshot, *, order: list[str] | None = None) -> None:
         self.snapshot = snapshot
+        self.order = order
         self.calls: list[int] = []
 
     async def mark_applied(self, fence: RunFence, up_to_seq: int) -> RunSnapshot:
         _ = fence
         self.calls.append(up_to_seq)
+        if self.order is not None:
+            self.order.append("mark_applied")
         self.snapshot = self.snapshot.model_copy(
             update={
                 "applied_message_seq": up_to_seq,

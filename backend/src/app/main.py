@@ -4,6 +4,7 @@
 import asyncio
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import NoReturn, cast
 from uuid import UUID
@@ -430,6 +431,38 @@ def build_news_sources(
 
 
 # 接收可替换的网关、仓储与时钟，返回完成路由及 state 装配的 FastAPI；资源启停交给 lifespan。
+# 宿主监听端口就绪探测：只发送未认证请求并期待内部鉴权 401，不读取凭据或业务响应。
+# 端口不一致/不可达时能力接口不能报告 MCP 可用；探测超时只影响能力标记，不阻止启动。
+async def _mcp_endpoint_ready(port: int, *, timeout: float = 1.0) -> bool:
+    writer = None
+    try:
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection("127.0.0.1", port),
+            timeout=timeout,
+        )
+        writer.write(
+            (
+                "POST /internal/agent-mcp/mcp HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{port}\r\n"
+                "Content-Type: application/json\r\n"
+                "Content-Length: 2\r\n"
+                "Connection: close\r\n\r\n{}"
+            ).encode()
+        )
+        await writer.drain()
+        status_line = await asyncio.wait_for(reader.readline(), timeout=timeout)
+        return b" 401 " in status_line
+    except (TimeoutError, OSError):
+        return False
+    finally:
+        if writer is not None:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except OSError:
+                pass
+
+
 def create_app(
     market_gateway: PublicMarketGateway | None = None,
     market_research_reader: PersistedMarketReader | None = None,
@@ -808,6 +841,22 @@ def create_app(
                     mcp_runtime=interactive_mcp_runtime,
                     model_transport=interactive_model_client,
                     allowed_origins=settings.cors_allowed_origins,
+                )
+                app.state.interactive_components = built_components
+            if (
+                built_components is not None
+                and interactive_mcp_runtime is not None
+                and built_components.mcp_available
+                and not await _mcp_endpoint_ready(settings.agent_internal_api_port)
+            ):
+                # 登记端口与宿主监听端口不一致/不可达时 fail-closed，不报告 MCP 可用。
+                built_components = replace(
+                    built_components,
+                    mcp_available=False,
+                    unavailable_reasons=(
+                        *built_components.unavailable_reasons,
+                        "mcp_unreachable",
+                    ),
                 )
                 app.state.interactive_components = built_components
             if built_components is not None and built_components.worker is not None:

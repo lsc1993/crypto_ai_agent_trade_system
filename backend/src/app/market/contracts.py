@@ -7,7 +7,7 @@ from decimal import Decimal, InvalidOperation
 from enum import StrEnum
 from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, PlainSerializer, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PlainSerializer, field_validator, model_validator
 
 from app.market.symbols import ResearchSymbol
 
@@ -181,6 +181,27 @@ class CandleSeries(_MarketModel):
         if open_times != tuple(sorted(open_times)):
             raise ValueError("K 线必须按开始时间升序排列")
         return self
+
+
+# 单端点公开报价：只读取 ticker 的最后价与来源时间，供规划读取使用。
+class PublicPriceQuote(_MarketModel):
+    price: DecimalValue
+    observed_at: UtcDateTime
+    fetched_at: UtcDateTime
+    source: str = Field(min_length=1, max_length=128)
+
+    @field_validator("price", mode="before")
+    @classmethod
+    def parse_price(cls, value: object) -> Decimal:
+        if isinstance(value, bool) or not isinstance(value, (Decimal, str)):
+            raise ValueError("报价必须是 Decimal 或十进制字符串")
+        try:
+            parsed = Decimal(value)
+        except (InvalidOperation, ValueError) as error:
+            raise ValueError("报价必须是有效十进制数") from error
+        if not parsed.is_finite() or parsed <= 0:
+            raise ValueError("报价必须是有限正数")
+        return parsed
 
 
 # 研究标的的价格、涨跌幅、成交量、费率与未平仓量摘要，同时保留来源新鲜度。

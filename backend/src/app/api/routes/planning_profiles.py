@@ -57,8 +57,7 @@ async def get_planning_pool(
     access: ReadAccess,
 ) -> PlanningPoolView:
     _require_planning(components)
-    pool = await components.planning_inputs.get_pool(access.workspace_id)
-    refs = await components.planning_inputs.get_refs(access.workspace_id)
+    pool, refs = await components.planning_inputs.get_pool_and_refs(access.workspace_id)
     return PlanningPoolView(
         pool_id=None if pool is None else pool.pool_id,
         generation=0 if pool is None else pool.generation,

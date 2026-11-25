@@ -49,6 +49,7 @@ class _Harness:
     stager: fixtures.FakeStager
     plan_reviews: fixtures.FakePlanReviews | None
     messages: fixtures.FakeMessagePort
+    order: list[str]
 
 
 # 阻塞模型替身：用于证明 runner 在等待模型时被取消也会在 finally 记录活动时间。
@@ -88,13 +89,15 @@ async def _run(
 ) -> tuple[SegmentOutcome, _Harness]:
     execution_context = fixtures.context()
     snapshot = fixtures.snapshot(execution_context, received_seq=received_seq)
-    message_port = fixtures.FakeMessagePort(snapshot)
+    order: list[str] = []
+    message_port = fixtures.FakeMessagePort(snapshot, order=order)
     harness = _Harness(
         context=execution_context,
         runs=runs or fixtures.FakeRuns(snapshot),
         budget=budget or fixtures.FakeBudget(),
         evidence=evidence or fixtures.FakeEvidence(),
-        contexts=contexts or fixtures.FakeContexts(fixtures.model_context(execution_context)),
+        contexts=contexts
+        or fixtures.FakeContexts(fixtures.model_context(execution_context), order=order),
         tools=tools or fixtures.FakeTools(),
         model=model or fixtures.FakeModel(decisions),
         interactions=interactions or fixtures.FakeInteractions(),
@@ -103,6 +106,7 @@ async def _run(
             None if disable_plan_reviews else (plan_reviews or fixtures.FakePlanReviews())
         ),
         messages=message_port,
+        order=order,
     )
     runner = build_interactive_graph(
         GraphDependencies(
@@ -581,7 +585,7 @@ async def test_answered_plan_approval_resumes_without_model_call_and_prepares_ad
 
 
 @pytest.mark.asyncio
-async def test_pending_message_is_applied_once_before_answered_plan_resume() -> None:
+async def test_answered_plan_review_with_pending_message_builds_then_resumes() -> None:
     reference = fixtures.plan_ref()
     answered = AnsweredPlanReview(
         interaction_id=fixtures.uuid4(),
@@ -602,11 +606,27 @@ async def test_pending_message_is_applied_once_before_answered_plan_resume() -> 
         received_seq=1,
     )
 
+    assert harness.contexts.calls[-1][2] == 1
     assert harness.messages.calls == [1]
+    assert harness.order == ["context", "mark_applied"]
     assert outcome.kind is SegmentOutcomeKind.COMPLETED
     assert outcome.applied_message_seq == 1
     assert outcome.plan_proposal is not None
     assert outcome.plan_proposal.material_hash == "c" * 64
+
+
+@pytest.mark.asyncio
+async def test_pending_message_is_built_into_context_before_mark_applied() -> None:
+    outcome, harness = await _run(
+        decisions=[fixtures.final_analysis()],
+        received_seq=1,
+    )
+
+    assert outcome.kind is SegmentOutcomeKind.COMPLETED
+    assert harness.contexts.calls[-1][2] == 1
+    assert harness.messages.calls == [1]
+    assert harness.order == ["context", "mark_applied"]
+    assert outcome.applied_message_seq == 1
 
 
 @pytest.mark.asyncio
@@ -654,7 +674,25 @@ async def test_plan_final_analysis_degrades_without_plan_review_port() -> None:
     )
 
     assert outcome.kind is SegmentOutcomeKind.DEGRADED
-    assert outcome.safe_reason == "plan_review_unavailable"
+    assert outcome.safe_reason == "manual_planning_disabled"
+
+
+@pytest.mark.asyncio
+async def test_plan_reference_is_not_staged_when_planning_disabled() -> None:
+    reference = fixtures.plan_ref()
+    outcome, harness = await _run(
+        decisions=[
+            fixtures.final_analysis(
+                plan_ref=reference,
+                selected_candidate_id="candidate_1",
+            )
+        ],
+        disable_plan_reviews=True,
+    )
+
+    assert outcome.kind is SegmentOutcomeKind.DEGRADED
+    assert outcome.safe_reason == "manual_planning_disabled"
+    assert harness.stager.calls == []
 
 
 @pytest.mark.asyncio

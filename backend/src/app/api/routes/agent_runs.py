@@ -13,6 +13,7 @@ from fastapi.responses import StreamingResponse
 
 from app.agent.interactive.components import InteractiveComponents
 from app.agent_runs.contracts import RunSnapshot
+from app.agent_runs.decisions import ControlAction
 from app.agent_runs.interactions import FeedbackReceipt, HumanInteraction, InteractionResponse
 from app.agent_runs.messages import MessageReceipt, UserMessage
 from app.api.agent_dependencies import (
@@ -37,6 +38,8 @@ from app.api.errors import ApiError
 from app.reports.interactive import InteractiveArtifactView, manual_plan_artifact_view
 
 router = APIRouter(tags=["agent-runs"])
+# 与 PostgreSQL Integer 事件序号列对齐；超出范围必须在 SQL 前稳定拒绝。
+_MAX_EVENT_SEQUENCE = 2_147_483_647
 
 
 # 能力接口：只返回旗标/可用性和稳定原因，不回显配置值、密钥、模型版本或 MCP 凭据。
@@ -62,6 +65,14 @@ async def get_capabilities(
     if enabled and not model_available:
         reasons.append("model_not_configured")
     mcp_available = bool(getattr(components, "mcp_available", False))
+    if enabled and not mcp_available:
+        reasons.extend(
+            reason
+            for reason in getattr(components, "unavailable_reasons", ())
+            if reason == "mcp_unreachable"
+        )
+        if "mcp_unreachable" not in reasons:
+            reasons.append("mcp_unavailable")
     planning_enabled = bool(getattr(components, "planning_enabled", False))
     if enabled and not planning_enabled:
         reasons.append("manual_planning_disabled")
@@ -226,6 +237,15 @@ async def respond_agent_interaction(
 ) -> FeedbackReceipt:
     if body.interaction_id != item_id:
         raise ApiError(400, "review_conflict", "审核响应与路径待办标识不一致")
+    if not components.planning_enabled:
+        items = await components.interactions.list_interactions(access.workspace_id, run_id)
+        target = next((item for item in items if item.interaction_id == item_id), None)
+        if target is not None and target.action in {
+            ControlAction.ADOPT_MANUAL_PLAN,
+            ControlAction.ADOPT_REVISED_PLAN,
+        }:
+            # 旗标关闭后旧 AP-01 仍可能可见；可读取历史，但不能接收新的计划采纳响应。
+            raise ApiError(403, "manual_planning_disabled", "手动规划未启用")
     return await components.interactions.respond(access.workspace_id, run_id, body)
 
 
@@ -255,14 +275,16 @@ async def list_agent_events(
     after: Annotated[int, Query(ge=0)] = 0,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
 ):
+    if after > _MAX_EVENT_SEQUENCE:
+        raise ApiError(400, "invalid_event_page", "事件游标超出可表示范围")
     last_event_id = request.headers.get("last-event-id")
     if last_event_id is not None:
         try:
             last_seq = int(last_event_id)
         except ValueError:
             raise ApiError(400, "invalid_event_page", "Last-Event-ID 必须是序号") from None
-        if last_seq < 0:
-            raise ApiError(400, "invalid_event_page", "Last-Event-ID 必须是非负序号")
+        if last_seq < 0 or last_seq > _MAX_EVENT_SEQUENCE:
+            raise ApiError(400, "invalid_event_page", "Last-Event-ID 超出可表示范围")
         after = max(after, last_seq)
     page = await components.runs.list_events(
         access.workspace_id,

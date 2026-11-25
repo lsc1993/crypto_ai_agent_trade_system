@@ -143,9 +143,12 @@ async def test_message_history_only_returns_applied_messages(
     )
     assert receipt.received_message_seq == 1
 
-    # 记录但尚未应用的消息不进入上下文历史。
+    # 记录但尚未应用的消息不进入“已应用”历史；上下文构建专用读取必须包含它。
     before = await runs.load(context.fence, applied_seq=0)
     assert before.messages == ()
+    pending = await runs.load_for_application(context.fence, through_seq=1)
+    assert len(pending.messages) == 1
+    assert pending.messages[0].text == "合成补充上下文。"
 
     applied = await messages.mark_applied(context.fence, 1)
     assert applied.applied_message_seq == 1

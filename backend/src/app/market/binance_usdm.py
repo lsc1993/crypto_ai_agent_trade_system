@@ -30,6 +30,7 @@ from app.market.contracts import (
     MarketDetail,
     MarketSummary,
     MarketTimeframe,
+    PublicPriceQuote,
 )
 from app.market.funding_history import FundingHistory, FundingPoint
 from app.market.symbols import ResearchSymbol
@@ -208,6 +209,25 @@ class BinanceUsdmPublicMarketGateway:
             *(self._get_summary(symbol) for symbol in symbols),
         )
         return tuple(summaries)
+
+    # 单端点报价：只读 ticker，不读取摘要其他端点或 K 线；规划报价因此恰好一次 HTTP。
+    async def get_quote(self, symbol: ResearchSymbol) -> PublicPriceQuote:
+        payload = await self._get_public_json(
+            "/fapi/v1/ticker/24hr",
+            {"symbol": symbol},
+            max_attempts=1,
+        )
+        row = _mapping_payload(payload)
+        fetched_at = self._now()
+        observed_at = _timestamp(row, "closeTime")
+        if observed_at > fetched_at:
+            raise MarketDataUnavailableError("market_data_invalid_response", "公开报价时间来自未来")
+        return PublicPriceQuote(
+            price=_decimal(row, "lastPrice"),
+            observed_at=observed_at,
+            fetched_at=fetched_at,
+            source=SOURCE_NAME,
+        )
 
     # 获取一个标的的摘要与指定周期 K 线，并由各缓存独立控制新鲜度。
     async def get_market(
@@ -455,13 +475,21 @@ class BinanceUsdmPublicMarketGateway:
         )
 
     # 访问白名单公开端点并将网络、限流、状态码和 JSON 异常映射为稳定错误码。
-    async def _get_public_json(self, path: str, params: dict[str, str]) -> object:
+    async def _get_public_json(
+        self,
+        path: str,
+        params: dict[str, str],
+        *,
+        max_attempts: int = MAX_ATTEMPTS,
+    ) -> object:
         """访问白名单公开端点并将网络、限流、状态码和 JSON 异常映射为稳定错误码。"""
         # 路径校验在发请求前执行，即使此方法被未来调用点复用也不能越过白名单。
         if path not in ALLOWED_PATHS:
             raise ValueError("公开市场数据路径不在允许列表中")
+        if max_attempts < 1:
+            raise ValueError("公开市场请求至少需要一次尝试")
 
-        for attempt in range(MAX_ATTEMPTS):
+        for attempt in range(max_attempts):
             try:
                 async with self._client.stream(
                     "GET",
@@ -475,7 +503,7 @@ class BinanceUsdmPublicMarketGateway:
                     retry_after = _retry_after(response)
                     response_body = await _read_bounded_body(response) if status_code < 300 else b""
             except httpx.TimeoutException as error:
-                if attempt + 1 == MAX_ATTEMPTS:
+                if attempt + 1 == max_attempts:
                     raise MarketDataUnavailableError(
                         "market_data_timeout",
                         "公开行情请求超时",
@@ -483,7 +511,7 @@ class BinanceUsdmPublicMarketGateway:
                 await self._sleep(0)
                 continue
             except httpx.HTTPError as error:
-                if attempt + 1 == MAX_ATTEMPTS:
+                if attempt + 1 == max_attempts:
                     raise MarketDataUnavailableError(
                         "market_data_unavailable",
                         "公开行情服务不可用",
@@ -493,7 +521,7 @@ class BinanceUsdmPublicMarketGateway:
 
             # 限流与短暂上游故障允许有限重试；客户端错误和非 JSON 响应直接失败并使用稳定错误码。
             if status_code == 429:
-                if attempt + 1 == MAX_ATTEMPTS:
+                if attempt + 1 == max_attempts:
                     raise MarketDataUnavailableError(
                         "market_data_rate_limited",
                         "公开行情请求受到限流",
@@ -501,7 +529,7 @@ class BinanceUsdmPublicMarketGateway:
                 await self._sleep(retry_after)
                 continue
             if status_code >= 500:
-                if attempt + 1 == MAX_ATTEMPTS:
+                if attempt + 1 == max_attempts:
                     raise MarketDataUnavailableError(
                         "market_data_unavailable",
                         "公开行情服务不可用",

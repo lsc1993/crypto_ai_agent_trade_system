@@ -36,7 +36,7 @@ from app.agent_runs.budget import (
     BudgetStatus,
     initial_budget_limits,
 )
-from app.agent_runs.contracts import RunInput, RunSnapshot, RunStatus
+from app.agent_runs.contracts import AgentRunError, RunInput, RunSnapshot, RunStatus
 from app.agent_runs.segments import ExecutionContext, RunFence
 from app.infrastructure.mcp.client import McpToolClient
 from app.infrastructure.mcp.registry import (
@@ -166,12 +166,20 @@ class FakeRuns:
 
 class FakeBudget:
     # 只记录网关预留/发送/结算顺序；不替代真实 SQL 预算账本的并发与围栏。
-    def __init__(self) -> None:
+    def __init__(self, *, transport_limit: int | None = None) -> None:
+        self.transport_limit = transport_limit
         self.requests: list[AttemptRequest] = []
         self.results: list[tuple[UUID, AttemptResult]] = []
         self._attempts: dict[UUID, StepAttempt] = {}
 
     async def reserve(self, fence: RunFence, request: AttemptRequest) -> StepAttempt:
+        if (
+            request.category is AttemptCategory.TRANSPORT
+            and self.transport_limit is not None
+            and sum(1 for item in self.requests if item.category is AttemptCategory.TRANSPORT)
+            >= self.transport_limit
+        ):
+            raise AgentRunError("budget_exhausted")
         self.requests.append(request)
         attempt = StepAttempt(
             attempt_id=uuid4(),
@@ -354,9 +362,14 @@ class _Harness:
         self.context = context
 
 
-def _harness(*, registry: McpEndpointRegistry, catalog: SpyCatalog) -> _Harness:
+def _harness(
+    *,
+    registry: McpEndpointRegistry,
+    catalog: SpyCatalog,
+    budget: FakeBudget | None = None,
+) -> _Harness:
     strategy = catalog.strategy
-    budget = FakeBudget()
+    budget = budget or FakeBudget()
     tool = strategy_definition_tool()
     client = McpToolClient(registry=registry, tool=tool, budget=budget)
     tool_registry = ToolRegistry([tool])
@@ -444,6 +457,27 @@ async def test_multiple_mcp_calls_accumulate_shared_transport_attempts() -> None
 
 
 @pytest.mark.asyncio
+async def test_transport_budget_exhaustion_stops_before_extra_http_requests() -> None:
+    port = reserve_loopback_port()
+    strategy = _strategy()
+    catalog = SpyCatalog(strategy)
+    runtime = build_research_mcp(catalog, port=port)
+    registry = await runtime.build_client_registry()
+    budget = FakeBudget(transport_limit=1)
+    harness = _harness(registry=registry, catalog=catalog, budget=budget)
+    async with serve_loopback(runtime.app, port=port):
+        observation = await harness.client.call(harness.context, _request())
+
+    assert observation.status is ToolObservationStatus.DEGRADED
+    assert observation.reason_code == "mcp_budget_exhausted"
+    assert harness.client.last_request_count == 1
+    assert catalog.calls == []
+    assert (
+        len([item for item in budget.requests if item.category is AttemptCategory.TRANSPORT]) == 1
+    )
+
+
+@pytest.mark.asyncio
 async def test_missing_service_credential_degrades_without_reading_strategy() -> None:
     port = reserve_loopback_port()
     strategy = _strategy()
@@ -461,6 +495,10 @@ async def test_missing_service_credential_degrades_without_reading_strategy() ->
     assert observation.status is ToolObservationStatus.DEGRADED
     assert observation.reason_code == "mcp_unavailable"
     assert catalog.calls == []
+    assert any(
+        result.status is AttemptStatus.FAILED and result.reason_code == "mcp_http_error"
+        for _attempt_id, result in harness.budget.results
+    )
 
 
 @pytest.mark.asyncio

@@ -276,6 +276,14 @@ class ContextHistory(AgentModel):
 class ContextHistoryReader(Protocol):
     async def load(self, fence: RunFence, *, applied_seq: int) -> ContextHistory: ...
 
+    # 供“即将应用”的上下文读取：包含到 through_seq 为止的已记录消息，允许尚未写 applied_at。
+    async def load_for_application(
+        self,
+        fence: RunFence,
+        *,
+        through_seq: int,
+    ) -> ContextHistory: ...
+
 
 # manifest 中实际使用/省略的块类别；用于审计哪些上下文影响了本次模型调用。
 class ContextBlockKind(StrEnum):
@@ -862,7 +870,9 @@ class ContextBuilder:
 
     async def _load_history(self, fence: RunFence, applied_seq: int) -> ContextHistory:
         try:
-            return await self._history.load(fence, applied_seq=applied_seq)
+            # 读取到目标水位为止的全部已记录消息；尚未 applied 的本次新消息也必须进入
+            # 必含集合，图只会在上下文成功构建后才持久化应用水位。
+            return await self._history.load_for_application(fence, through_seq=applied_seq)
         except Exception as error:
             raise ContextBuildError("history_unavailable") from error
 

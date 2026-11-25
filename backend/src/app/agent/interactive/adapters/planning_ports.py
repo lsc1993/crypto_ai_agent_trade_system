@@ -3,7 +3,7 @@
 # 不读取私有账户、订单、费率和保证金；报价引用是本次公开观测的确定性引用，不是成交保证。
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import cast
 from uuid import NAMESPACE_URL, UUID, uuid5
@@ -18,8 +18,9 @@ from app.agent_runs.budget import BudgetLedger
 from app.agent_runs.contracts import AgentRunError
 from app.agent_runs.ports import AgentRunReader
 from app.agent_runs.segments import ExecutionContext
-from app.market.contracts import MarketTimeframe
+from app.market.contracts import MarketTimeframe, PublicPriceQuote
 from app.market.gateway import PublicMarketGateway
+from app.market.symbols import ResearchSymbol
 from app.research.evidence import EvidenceUnavailableError
 from app.research.strategies.contracts import PriceCandidate
 from app.research.strategies.service import StrategyService
@@ -124,7 +125,24 @@ class PublicMarketPlanningQuoteSource:
                 )
                 raise
         try:
-            detail = await self._market.get_market(product.symbol, (QUOTE_TIMEFRAME,))
+            quote_loader: Callable[[ResearchSymbol], Awaitable[PublicPriceQuote]] | None = getattr(
+                self._market,
+                "get_quote",
+                None,
+            )
+            if callable(quote_loader):
+                # 生产网关的单端点报价恰好一次 HTTP；预算只预留一次，冷缓存也不会
+                # 像摘要+K线那样放大成多个请求。
+                quote = await quote_loader(product.symbol)
+                price = quote.price
+                observed_at = require_utc(quote.observed_at)
+                source = quote.source
+            else:
+                # 兼容未实现单端点报价的测试/旧网关；生产装配始终走上面的单端点分支。
+                detail = await self._market.get_market(product.symbol, (QUOTE_TIMEFRAME,))
+                price = detail.summary.price
+                observed_at = require_utc(detail.summary.freshness.observed_at)
+                source = detail.summary.freshness.source
         except AgentRunError:
             raise
         except Exception:
@@ -143,20 +161,18 @@ class PublicMarketPlanningQuoteSource:
                 AttemptStatus.SUCCEEDED,
                 None,
             )
-        observed_at = require_utc(detail.summary.freshness.observed_at)
         now = require_utc(self._clock())
         if observed_at > now:
             raise PlanningServiceError("planning_quote_from_future")
         expires_at = min(observed_at + QUOTE_VALIDITY, now + QUOTE_VALIDITY)
         if expires_at <= now:
             raise PlanningServiceError("planning_quote_stale")
-        price = detail.summary.price
         payload: dict[str, JsonValue] = {
             "product": product.model_dump(mode="json", by_alias=False),
             "price": str(price),
             "observedAt": observed_at.isoformat(),
             "expiresAt": expires_at.isoformat(),
-            "source": detail.summary.freshness.source,
+            "source": source,
         }
         digest = sha256_json(cast(JsonValue, payload))
         return PlanningQuote(
@@ -167,7 +183,7 @@ class PublicMarketPlanningQuoteSource:
             price=price,
             observed_at=observed_at,
             expires_at=expires_at,
-            source=detail.summary.freshness.source,
+            source=source,
             max_adverse_price=price,
         )
 

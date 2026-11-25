@@ -2,15 +2,17 @@
 # 不连接数据库、模型或真实 MCP 网络；真实 TCP 发送仍归 T10/T17 验证。
 from __future__ import annotations
 
+import socket
 from contextlib import asynccontextmanager
-from typing import Any
+from dataclasses import replace
+from typing import Any, cast
 
 import pytest
 from fastapi.testclient import TestClient
 from starlette.applications import Starlette
 
 from app.infrastructure.mcp.registry import McpServiceCredential
-from app.infrastructure.mcp.server import build_research_mcp
+from app.infrastructure.mcp.server import ResearchMcpRuntime, build_research_mcp
 from app.main import create_app
 from app.shared.config import AppSettings
 from tests.api import agent_fixtures as fixtures
@@ -99,6 +101,40 @@ def test_host_mount_uses_single_mcp_prefix_and_requires_service_credential(
             headers={"Authorization": credential.authorization_header()},
         )
         assert authorized.status_code != 404
+
+
+def test_unreachable_mcp_port_is_reported_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    monkeypatch.setattr(
+        "app.main.AppSettings",
+        lambda: AppSettings(
+            database_url=None,
+            cors_allowed_origins=(fixtures.ORIGIN,),
+            interactive_agent_enabled=False,
+            agent_internal_api_port=port,
+        ),
+    )
+    components = replace(fixtures.components(), mcp_available=True)
+    runtime = FakeMcpRuntime()
+    app = create_app(
+        interactive_components=components,
+        interactive_mcp_runtime=cast(ResearchMcpRuntime, runtime),
+    )
+
+    with TestClient(app, base_url=f"http://127.0.0.1:{port}") as client:
+        current = app.state.interactive_components
+        assert current.mcp_available is False
+        assert "mcp_unreachable" in current.unavailable_reasons
+
+        boot = client.post("/api/v1/agent-session", headers={"Origin": fixtures.ORIGIN})
+        assert boot.status_code == 200
+        capabilities = client.get("/api/v1/agent-capabilities")
+        assert capabilities.status_code == 200
+        payload = capabilities.json()
+        assert payload["mcpAvailable"] is False
+        assert "mcp_unreachable" in payload["unavailableReasons"]
 
 
 def test_mcp_port_and_mount_are_not_enabled_without_flag(

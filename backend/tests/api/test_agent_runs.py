@@ -152,3 +152,18 @@ async def test_run_detail_messages_artifacts_and_event_catch_up(
         )
         assert invalid.status_code == 400
         assert invalid.json()["code"] == "invalid_event_page"
+
+        too_high = await client.get(
+            f"/api/v1/agent-runs/{run.run_id}/events",
+            params={"after": "2147483648"},
+            headers={"Accept": "text/event-stream"},
+        )
+        assert too_high.status_code == 400
+        assert too_high.json()["code"] == "invalid_event_page"
+
+        header_too_high = await client.get(
+            f"/api/v1/agent-runs/{run.run_id}/events",
+            headers={"Accept": "text/event-stream", "Last-Event-ID": "2147483648"},
+        )
+        assert header_too_high.status_code == 400
+        assert header_too_high.json()["code"] == "invalid_event_page"

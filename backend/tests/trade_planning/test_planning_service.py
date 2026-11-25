@@ -32,7 +32,12 @@ from app.trade_planning.contracts import (
     PlanReadiness,
     ValidationCheck,
 )
-from app.trade_planning.input_repository import CurrentPlanningInputs, PlanningPool
+from app.trade_planning.input_repository import (
+    CurrentPlanningInputs,
+    PlanningInputRepository,
+    PlanningPool,
+)
+from app.trade_planning.input_service import PlanningInputService
 from app.trade_planning.inputs import (
     CostAssumptions,
     PlanningProfileSnapshot,
@@ -77,8 +82,11 @@ class StaticInputRepository:
     costs: CostAssumptions
     generation: int = 1
     calls: list[str] = field(default_factory=list[str])
+    pool_reads: int = 0
+    current_reads: int = 0
 
     async def get_pool(self, workspace_id: UUID) -> PlanningPool:
+        self.pool_reads += 1
         return PlanningPool(
             pool_id=self.profile.pool_id,
             workspace_id=workspace_id,
@@ -106,6 +114,7 @@ class StaticInputRepository:
         return self.costs if ref == self.costs.ref else None
 
     async def resolve_current(self, workspace_id: UUID) -> CurrentPlanningInputs | None:
+        self.current_reads += 1
         return CurrentPlanningInputs(
             pool=PlanningPool(
                 pool_id=self.profile.pool_id,
@@ -264,6 +273,22 @@ def _service(
         clock=lambda: NOW,
     )
     return service, plans
+
+
+@pytest.mark.asyncio
+async def test_pool_and_refs_share_one_consistent_current_read() -> None:
+    inputs, _ = _inputs()
+    service = PlanningInputService(
+        cast(PlanningInputRepository, inputs),
+        clock=lambda: NOW,
+    )
+
+    pool, refs = await service.get_pool_and_refs(uuid4())
+
+    assert inputs.current_reads == 1
+    assert inputs.pool_reads == 0
+    assert pool is not None and refs is not None
+    assert refs.pool_generation == pool.generation
 
 
 @pytest.mark.asyncio
