@@ -357,6 +357,7 @@ AgentCapabilities 只含 enabled、modelAvailable、mcpAvailable、planningProdu
 
 - **R4-1 P2 幂等键计划绑定**：`_load_revalidation_marker` 在返回标记引用前读取 `ManualPlanVersionRecord`，核对版本属于当前工作台、指纹与标记一致，并在传入目标计划时比较 `version.plan_id`。同一 run/revision 的幂等键绑定另一计划时返回稳定 `ManualPlanConflictError(code="manual_plan_revalidation_conflict")`，不返回首个计划的结果，也不写入新检查版本。适配器读取标记时传入当前目标计划，仓储 `stage_revalidation` 命中分支同样校验；同计划重领复用与独立 run 重新取价正例保留。
 - **非阻塞测试稳定性**：`AgentSessionManager.cookie_max_age` 使用会话管理器自身时钟计算 Cookie `Max-Age`，路由不再使用宿主系统时间；固定时钟夹具下 Cookie 不再降为 1 秒，回归断言 `Max-Age=28800`。该修复不改变生产会话 TTL，只消除测试时钟基准不一致。
+- **批准记录**：2026-11-26 用户传回原审查助手 R5 正式复审 `approved`（`reviewed_tip=153e4f9`、`reviewed_tree=beaf0b0`，报告 `T14-rereview-153e4f9.md`）；T14 审查门槛通过，按用户指令合并到 `main` 并推送。真实模型、业务库迁移/部署、浏览器/SSE 等仍未验收。
 
 ## C9. 前向迁移与配置契约
 

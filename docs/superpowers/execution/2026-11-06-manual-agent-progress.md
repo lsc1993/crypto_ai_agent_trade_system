@@ -1264,7 +1264,7 @@ T07 提交边界未变：未修改 worker/审计协调器；活动时间在返�
 
 ## T14：安全产物、受限 HTTP/SSE 与生产装配
 
-- 状态：`verified`（首轮实现及 R1 修复后的聚焦/SQL/静态/统一后端 full 均完成）；`review_status=awaiting_review`，T15 未开始。
+- 状态：`verified`/`approved`（`reviewed_tip=153e4f9`、`reviewed_tree=beaf0b0`；报告 `T14-rereview-153e4f9.md`）；R5 复审通过，按用户指令合并到 `main` 并推送；T15 可开始，但本轮止于合并/推送。
 - 日期：2026-11-25；执行模型：DeepSeek Harness / `deepseek-flash`（具体构建版本未知）；文档版本：需求 v2.0、架构 v2.0、实施计划 v1.1、契约 v1.1（新增 C8.2/C8.3）。
 - 首轮实现 tip：`5c2dad16e4ed53b3a4a444e28ef1607d6f5452cb`（tree `71a081794b744e5c3166e374b89f2105511c9d77`）；首轮审查 `changes_requested`。R1 修复 tip：`75cffef186464a6e78fc327eefaffacbd879a2d7`（tree `02fde44121404270153cc94ec8464c267709a3ec`），审查范围 `5c2dad1..75cffef`。基线仍为 `main` 的 `ed7d626`；分支 `t14-interactive-api`；隔离工作区 `D:/project_git/t14`。
 - FR/AC/HN：FR-07/FR-08/FR-09/FR-11/FR-12/FR-14/FR-15/FR-16/FR-17 的 HTTP/装配范围；AC-01 至 AC-03/AC-09 至 AC-19/AC-21 至 AC-30 的受控 API/产物/会话证据；HN-01/HN-05/HN-07/HN-11/HN-12/HN-13/HN-14/HN-15 按实现归属。真实模型语义质量、前端与业务库迁移不在本轮。
@@ -1342,6 +1342,8 @@ R4 验证：聚焦集合 `332 passed`（`.tmp/pytest/t14-r4-focused-final`）；
 - 非阻塞测试稳定性：`AgentSessionManager.cookie_max_age` 改用会话管理器自身时钟，路由不再用宿主系统时间计算 Max-Age；固定时钟夹具下 Cookie 不再降为 1 秒，回归断言 `Max-Age=28800`。
 
 R5 验证：聚焦集合 `332 passed`（`.tmp/pytest/t14-r5-focused-final`）；定向真实 PostgreSQL 回归 `108 passed`（`.tmp/pytest/t14-r5-sql`，含新增跨计划冲突用例）；统一后端 full `verification=passed`、`1735 collected / 1735 passed / 0 failed / 0 skipped / 0 collection errors`（`.tmp/quality/t14-r5-full-backend.json`）。Ruff/格式/Pyright/架构/迁移链通过。审查请求见 `docs/superpowers/reviews/manual-agent/T14-rereview-r5-request.md`；本轮仍不自行标记正式通过。
+
+2026-11-26 用户传回原审查助手 R5 正式复审结论 `approved`（`reviewed_tip=153e4f9fc64ec1542991d7220950eac34af8636f`、`reviewed_tree=beaf0b007777e4a003d00b857dc4d1d79b1a085c`，报告 `docs/superpowers/reviews/manual-agent/T14-rereview-153e4f9.md`）：R4-1 关闭，未发现新阻塞项；T14 审查门槛通过。本轮按用户指令将 `t14-interactive-api` fast-forward 合并到 `main` 并推送远端；T15 可开始。
 
 ## 后续接续规则
 
