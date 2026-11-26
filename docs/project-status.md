@@ -56,7 +56,7 @@
 
 ## 本次整理的行为
 
-2026-11-26 T14 R5 正式复审结论为 `approved`（`reviewed_tip=153e4f9`、`reviewed_tree=beaf0b0`；报告 `T14-rereview-153e4f9.md`）：R4-1 关闭，未发现新阻塞项。T14 审查门槛通过；按用户指令将 `t14-interactive-api` fast-forward 合并到 `main` 并推送远端。T14 当前为 `verified`/`approved`；T15 可开始，但本轮止于合并/推送。真实模型、业务库迁移/部署、浏览器/SSE 等仍未验收。
+2026-11-26 T14 R5 正式复审结论为 `approved`（`reviewed_tip=153e4f9`、`reviewed_tree=beaf0b0`；报告 `T14-rereview-153e4f9.md`）：R4-1 关闭，未发现新阻塞项。T14 审查门槛通过；按用户指令将 `t14-interactive-api` fast-forward 合并到 `main`（T14 合并 tip `6398e75`），并在 main 记录本次合并/推送后推送远端。T14 当前为 `verified`/`approved`；T15 可开始，但本轮止于合并/推送。真实模型、业务库迁移/部署、浏览器/SSE 等仍未验收。
 
 2026-11-26 T14 R4 正式复审仍判 `changes_requested`（1 P2；报告 `T14-rereview-7c0a130.md`）后，R5 修复落地：重验幂等标记在返回前核对引用版本的工作台、指纹与目标计划，同一 run/revision 换计划返回稳定 `manual_plan_revalidation_conflict`，不返回首个计划结果、不追加版本；同计划重领复用和独立 run 重新取价保持。另让会话 Cookie Max-Age 使用会话管理器时钟，消除固定时钟测试下 1 秒过期的波动。新的实现/验证 tip 与复审范围见 `docs/superpowers/reviews/manual-agent/T14-rereview-r5-request.md`；在用户传回原审查助手正式通过结论前，T14 仍为 `awaiting_review`，T15 不得开始。首轮至第四轮审查记录保留在进度、契约 C8.3–C8.7 和对应复审请求中。
 

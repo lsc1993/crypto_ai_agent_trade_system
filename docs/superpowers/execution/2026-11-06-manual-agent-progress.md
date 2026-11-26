@@ -1343,7 +1343,7 @@ R4 验证：聚焦集合 `332 passed`（`.tmp/pytest/t14-r4-focused-final`）；
 
 R5 验证：聚焦集合 `332 passed`（`.tmp/pytest/t14-r5-focused-final`）；定向真实 PostgreSQL 回归 `108 passed`（`.tmp/pytest/t14-r5-sql`，含新增跨计划冲突用例）；统一后端 full `verification=passed`、`1735 collected / 1735 passed / 0 failed / 0 skipped / 0 collection errors`（`.tmp/quality/t14-r5-full-backend.json`）。Ruff/格式/Pyright/架构/迁移链通过。审查请求见 `docs/superpowers/reviews/manual-agent/T14-rereview-r5-request.md`；本轮仍不自行标记正式通过。
 
-2026-11-26 用户传回原审查助手 R5 正式复审结论 `approved`（`reviewed_tip=153e4f9fc64ec1542991d7220950eac34af8636f`、`reviewed_tree=beaf0b007777e4a003d00b857dc4d1d79b1a085c`，报告 `docs/superpowers/reviews/manual-agent/T14-rereview-153e4f9.md`）：R4-1 关闭，未发现新阻塞项；T14 审查门槛通过。本轮按用户指令将 `t14-interactive-api` fast-forward 合并到 `main` 并推送远端；T15 可开始。
+2026-11-26 用户传回原审查助手 R5 正式复审结论 `approved`（`reviewed_tip=153e4f9fc64ec1542991d7220950eac34af8636f`、`reviewed_tree=beaf0b007777e4a003d00b857dc4d1d79b1a085c`，报告 `docs/superpowers/reviews/manual-agent/T14-rereview-153e4f9.md`）：R4-1 关闭，未发现新阻塞项；T14 审查门槛通过。本轮按用户指令将 `t14-interactive-api` fast-forward 合并到 `main`（T14 合并 tip `6398e75`），并在 main 记录本次合并/推送后推送远端；T15 可开始。
 
 ## 后续接续规则
 
