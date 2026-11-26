@@ -339,6 +339,14 @@ AgentCapabilities 只含 enabled、modelAvailable、mcpAvailable、planningProdu
 - **F11 同代次投影**：`PlanningInputService.get_pool_and_refs` 在一次 `resolve_current` 中同时产出顶层 pool 与 refs；`GET /planning-pool` 不再分两次读取，避免响应混合第 N/N+1 代。
 - **F1 关闭旗标产物/响应**：FINALIZE 在暂存前检查计划审核端口，关闭时不写带 `plan_ref` 的公开决策；产物服务自身也以 `planning_enabled` fail-closed。旧 AP-01 的响应入口在规划关闭时拒绝计划采纳回答（可读历史），不推断实际采纳。
 
+### C8.5 T14 第三轮复审（R3）修复
+
+- **F2 提前返回分支的消息应用**：图 prepare 对确定性重验、关闭规划旧任务和已回答 AP-01 恢复，都先调用 `_apply_pending_messages` 构建包含新留言的上下文并 `mark_applied`，再执行重验/恢复；重验因此只执行一次，不会先追加检查版本再被 `messages_pending` 重排。存在未应用留言时，证据/上下文/预算/水位推进的不可恢复失败以 `FAILED` 终结，成功应用后才返回 `DEGRADED`，使 coordinator 看到 `applied == received` 并正常终结，而不是无限重排。
+- **F5 恢复与采纳 SQL 的产品绑定**：`InteractiveArtifactService.answered_for`/`material_for` 读取当前运行修订产品并在 `_checked_plan_material` 比较；旧 AP-01 恢复无法读取运行产品时以 `plan_product_unverified` fail-closed。`apply_plan_adoption` 在池/任务锁内读取运行修订 `RunInput`，在写采纳/占用前再次比较 `plan.product == run.product`，不一致返回 `plan_product_mismatch`。SQL 回归用 ETH 运行 + 已批准 BTC 计划验证恢复拒绝且无采纳/占用，同产品正例保留。
+- **F3 MCP 可用性刷新**：lifespan 启动时先 fail-closed 标记 `mcp_unreachable`，不再把“宿主尚未监听”的一次失败固定；后台任务在启动窗口以短间隔探测登记端口的未认证 401，之后回落 0.5 秒周期，并在临时不可达恢复后重新报告可用。真实 uvicorn 同端口启动后能力接口恢复 `mcpAvailable=true`；错端口保持不可用；探针 401→503→401 恢复后状态随之刷新。关闭时取消探测任务。
+- **F4 单端点报价与失败结算**：`PublicMarketPlanningQuoteSource` 只接受 `SingleEndpointQuoteGateway`；缺少 `get_quote` 的旧网关在构造时拒绝，删除聚合 `get_market` 回退，一次报价仍只预留/发送一个 `TRANSPORT`。`MarketDataUnavailableError.response_received` 区分已收到 3xx/4xx/5xx/无效响应（账本 `FAILED`、`planning_quote_failed`）与超时/连接失败（`UNKNOWN`）。真实 Binance 网关 + `httpx.MockTransport` 回归覆盖 200/400/503/连接错误各一次 GET、一次预留和不同结算。
+- **F11 三态一致读取**：`PlanningInputRepository.resolve_current_view` 在单事务返回 `CurrentPlanningView(pool, current)`；`get_pool_and_refs` 只调用一次，无池、有池但无资料、资料完整三态均来自同一快照，不再回退 `get_pool`。单元与真实 PostgreSQL 回归覆盖三态及“首次补齐后同一响应携带新代次和完整 refs”。
+
 ## C9. 前向迁移与配置契约
 
 | 任务 | 新迁移文件（`backend/alembic/versions/`） | 主表及约束 |

@@ -66,7 +66,7 @@ T11 的模型图仅通过注入的 `ToolPort` 消费已登记工具，未把 MCP
 
 `infrastructure/interactive_agent.py` 是唯一生产装配工厂：SQL 仓储、预算/证据/上下文、工具网关、模型、规划服务、产物服务、worker 与 MCP 客户端显式组合；`main.create_app` 只在旗标与数据库可用时创建，内部 MCP 由同一 lifespan 启停。MCP 不可用时保留受控本地策略读取但能力接口报告 `mcpAvailable=false`；模型密钥缺失报告 `modelNotConfigured`。HTTP/前端、真实模型、真实 MCP 发送、业务库迁移和进程恢复仍需 T15–T18/部署验收。
 
-首轮独立审查后 R1 修复补充：规划关闭时目录/准入/旧任务/AP-01 全部 fail-closed，规划 build 核对运行产品与资料产品；图 prepare 先应用本修订消息水位；MCP 宿主只挂一次前缀并逐实际 HTTP 请求使用 C5 TRANSPORT 账本；公开产物拒绝未绑定数值并核对冻结事实目录，报告/决策单事务批量写入；CONTROL 直接计划采纳被拒绝，审核到期不超过计划到期；重验 blocked 保留版本但任务降级；SSE 支持 Last-Event-ID；新增 planning-pool/venue-rule 刷新和知识路径文档绑定。R2 进一步改为：上下文专用读取包含未 applied 的本次留言，图先构建必含上下文再推进水位；规划报价走单端点一次传输；FINALIZE 比对计划与运行产品；lifespan 探测 MCP 注册端口；事实绑定证据并拒绝内联标记；SSE 游标上界；pool/refs 单快照；关闭规划时禁止公开带 plan_ref 决策与旧 AP-01 采纳响应。详见契约 C8.3/C8.4 与 T14 R2 复审请求；仍未取得原审查助手对 R2 的正式结论。
+首轮独立审查后 R1 修复补充：规划关闭时目录/准入/旧任务/AP-01 全部 fail-closed，规划 build 核对运行产品与资料产品；图 prepare 先应用本修订消息水位；MCP 宿主只挂一次前缀并逐实际 HTTP 请求使用 C5 TRANSPORT 账本；公开产物拒绝未绑定数值并核对冻结事实目录，报告/决策单事务批量写入；CONTROL 直接计划采纳被拒绝，审核到期不超过计划到期；重验 blocked 保留版本但任务降级；SSE 支持 Last-Event-ID；新增 planning-pool/venue-rule 刷新和知识路径文档绑定。R2 进一步改为：上下文专用读取包含未 applied 的本次留言，图先构建必含上下文再推进水位；规划报价走单端点一次传输；FINALIZE 比对计划与运行产品；lifespan 探测 MCP 注册端口；事实绑定证据并拒绝内联标记；SSE 游标上界；pool/refs 单快照；关闭规划时禁止公开带 plan_ref 决策与旧 AP-01 采纳响应。R3 又改为：确定性重验/关闭规划/旧 AP-01 恢复都先应用待处理留言，准备阶段不可恢复失败以 FAILED 终结；恢复和采纳 SQL 双重核对运行产品；MCP 可用性在宿主监听后后台刷新并支持恢复；规划报价只接受单端点 `get_quote` 并区分已知失败/未知传输；规划池三态读取单事务化。详见契约 C8.3–C8.5 与 T14 R3 复审请求；仍未取得原审查助手对 R3 的正式结论。
 
 ## AI Agent 生成与维护代码的注释要求
 

@@ -1310,6 +1310,18 @@ T07 提交边界未变：未修改 worker/审计协调器；活动时间在返�
 
 R2 最终 tip：`100639f09a590d5b0e8db86f3fd0417029725930`（tree `46cb2308946e8cf250fda0327375c6b4dc52ffee`；24 个文件 +744/-95）。R2 聚焦 313 passed（`.tmp/pytest/t14-r2-focused-final`）、T14 SQL 6 passed（`.tmp/pytest/t14-r2-sql`）、统一后端 full `verification=passed`、1709 collected / 1709 passed / 0 failed / 0 skipped（`.tmp/quality/t14-r2-full-backend-final.json`）；Ruff/格式/Pyright/架构/迁移链通过。审查请求见 `docs/superpowers/reviews/manual-agent/T14-rereview-r2-request.md`；本轮仍不自行标记正式通过。
 
+### T14 第三轮复审 R3 修复
+
+2026-11-26 复审对 `100639f`/tree `46cb230` 仍判 `changes_requested`（2 P1 + 3 P2，报告 `docs/superpowers/reviews/manual-agent/T14-rereview-100639f.md`），T15 继续暂缓。R3 修复：
+
+- F2：确定性重验、关闭规划旧任务、已回答 AP-01 恢复都先构建并应用待处理留言再继续；重验只执行一次；未应用留言存在时，准备阶段的不可恢复失败以 FAILED 终结，成功应用后 DEGRADED 可正常终结，不再被 coordinator 无限 `messages_pending` 重排。回归覆盖关旗标旧任务、带留言重验、紧预算/缺消息端口。
+- F5：`answered_for`/`material_for` 恢复路径重做运行产品比较；无法读取运行快照 fail-closed；`apply_plan_adoption` 在最终 SQL 内读取运行修订产品并与计划比较，跨产品返回 `plan_product_mismatch`，不写采纳/占用。
+- F3：lifespan 不再用启动瞬间的一次连接失败固定 `mcp_unreachable`；后台探测在宿主监听后刷新 `app.state.interactive_components`，临时不可达恢复后重新报告可用；关闭时取消任务。真实 uvicorn 同端口/错端口/恢复旅程有回归。
+- F4：规划报价只接受单端点 `get_quote`，旧聚合网关构造即拒绝且无 `get_market` 回退；已收到 3xx/4xx/5xx/无效响应结算 FAILED，超时/连接失败结算 UNKNOWN；真实 Binance 网关 + MockTransport 覆盖 200/400/503/连接错误各一次 GET 和一次预留。
+- F11：新增 `resolve_current_view` 单事务三态投影；`get_pool_and_refs` 只读一次，不再在空结果后另读 pool；单元与 SQL 覆盖无池/有池缺资料/完整及首次补齐交错。
+
+R3 验证：聚焦集合 `329 passed`（`.tmp/pytest/t14-r3-focused-final`）；定向真实 PostgreSQL 回归 `8 passed`（`.tmp/pytest/t14-r3-sql-final`）；统一后端 full `verification=passed`、`1727 collected / 1727 passed / 0 failed / 0 skipped / 0 collection errors`（`.tmp/quality/t14-r3-full-backend.json`）。Ruff/格式/Pyright/架构/迁移链通过。审查请求见 `docs/superpowers/reviews/manual-agent/T14-rereview-r3-request.md`；本轮仍不自行标记正式通过。
+
 ## 后续接续规则
 
 1. T00 已由原审查助手正式通过，`reviewed_tip` 为 `f870de1`，并以 fast-forward 方式合并到 `main`。
