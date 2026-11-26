@@ -97,6 +97,7 @@ import type {
   KnowledgeVersion,
 } from "../../domain/knowledge";
 import type {
+  PlanningPool,
   PlanningProfileInput,
   PlanningProfileSnapshot,
   PlanningRiskPolicy,
@@ -359,10 +360,11 @@ export class MockWorkbenchApi implements WorkbenchApi {
   }
 
   publishKnowledge(
+    documentId: string,
     ref: VersionRef,
     meta: CommandMeta,
   ): Promise<KnowledgeVersion> {
-    return this.agentApi.publishKnowledge(ref, meta);
+    return this.agentApi.publishKnowledge(documentId, ref, meta);
   }
 
   archiveKnowledge(id: string, meta: CommandMeta): Promise<void> {
@@ -371,6 +373,15 @@ export class MockWorkbenchApi implements WorkbenchApi {
 
   searchKnowledge(input: KnowledgeQuery): Promise<KnowledgeHit[]> {
     return this.agentApi.searchKnowledge(input);
+  }
+
+  getPlanningPool(): Promise<PlanningPool> {
+    return this.agentApi.getPlanningPool();
+  }
+
+  // Mock 演示测试用：模拟规则刷新单独推进资金池代次。
+  simulateVenueRuleRefresh(): number {
+    return this.agentApi.simulateVenueRuleRefresh();
   }
 
   getPlanningProfile(): Promise<PlanningProfileSnapshot | null> {

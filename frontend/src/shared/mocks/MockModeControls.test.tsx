@@ -64,6 +64,8 @@ describe("Mock mode controls", () => {
         Promise.reject(new Error("not called by the shell")),
       searchKnowledge: () =>
         Promise.reject(new Error("not called by the shell")),
+      getPlanningPool: () =>
+        Promise.reject(new Error("not called by the shell")),
       getPlanningProfile: () =>
         Promise.reject(new Error("not called by the shell")),
       getPlanningRiskPolicy: () =>

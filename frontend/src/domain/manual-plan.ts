@@ -4,15 +4,15 @@
 import { z } from "zod";
 
 import {
+  agentDecimalStringSchema as decimalStringSchema,
+  agentNonNegativeDecimalStringSchema as nonNegativeDecimalStringSchema,
+  agentPositiveDecimalStringSchema as positiveDecimalStringSchema,
   artifactRefSchema,
   planningRefsSchema,
   productKeySchema,
   versionRefSchema,
 } from "./agent-common";
 import {
-  decimalStringSchema,
-  nonNegativeDecimalStringSchema,
-  positiveDecimalStringSchema,
   utcIsoStringSchema,
   uuidSchema,
 } from "./primitives";
@@ -162,6 +162,14 @@ export const planningRiskPolicySchema = planningRiskPolicyFieldsSchema.extend({
   poolGeneration: z.number().int().nonnegative(),
   declaredAt: utcIsoStringSchema,
   source: z.literal("user_declared"),
+});
+
+// T14 的权威资金池视图：空工作台 poolId 为 null、generation=0；refs 可能为 null。
+// 规划写入必须使用这里的 generation，而不是从不可变资料/政策快照推断。
+export const planningPoolSchema = z.object({
+  poolId: uuidSchema.nullable(),
+  generation: z.number().int().nonnegative(),
+  refs: planningRefsSchema.nullable(),
 });
 
 export const priceCandidateSchema = z.object({
@@ -406,6 +414,7 @@ export type PlanReadiness = z.infer<typeof planReadinessSchema>;
 export type PlanningFeedbackReceipt = z.infer<
   typeof planningFeedbackReceiptSchema
 >;
+export type PlanningPool = z.infer<typeof planningPoolSchema>;
 export type PlanningCommitmentReceipt = z.infer<
   typeof planningCommitmentReceiptSchema
 >;

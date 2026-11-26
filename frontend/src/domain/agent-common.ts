@@ -1,6 +1,7 @@
 // T15 Agent 工作台共享前端契约：版本/产物引用、产品键、命令元数据与驼峰分页。
 // 该文件只描述服务端安全 DTO 的形状，不包含金额计算；金融值一律沿用 DecimalString。
 // 其他新领域单向依赖本文件，避免 agent-run 与 manual-plan 相互导入运行时 Zod Schema。
+import Decimal from "decimal.js";
 import { z } from "zod";
 
 import {
@@ -10,6 +11,42 @@ import {
 } from "./primitives";
 
 export type { Page } from "./primitives";
+
+// 新 Agent DTO 对齐后端 DecimalText：整数最多 30 位、小数最多 18 位，并且绝对值
+// 不超过 30 个 1；不能复用旧工作台“总位数 38”的规则，否则 21+18 位线格式会解码失败。
+const AGENT_DECIMAL_PATTERN = /^-?(?:0|[1-9][0-9]{0,29})(?:\.[0-9]{1,18})?$/;
+const MAX_AGENT_ABSOLUTE = new Decimal("1".repeat(30));
+
+function withinAgentDecimalBounds(value: string): boolean {
+  try {
+    return new Decimal(value).abs().lessThanOrEqualTo(MAX_AGENT_ABSOLUTE);
+  } catch {
+    return false;
+  }
+}
+
+export const agentDecimalStringSchema = z
+  .string()
+  .regex(
+    AGENT_DECIMAL_PATTERN,
+    "Expected an agent decimal string with at most 30 integer and 18 fraction digits",
+  )
+  .refine((value) => value !== "-0" && !/^-0\.0+$/.test(value), {
+    message: "Negative zero is not canonical",
+  })
+  .refine(withinAgentDecimalBounds, {
+    message: "Decimal exceeds the backend absolute value limit",
+  });
+
+export const agentPositiveDecimalStringSchema = agentDecimalStringSchema.refine(
+  (value) => !value.startsWith("-") && !/^0(?:\.0+)?$/.test(value),
+  { message: "Expected a value greater than zero" },
+);
+
+export const agentNonNegativeDecimalStringSchema =
+  agentDecimalStringSchema.refine((value) => !value.startsWith("-"), {
+    message: "Expected a non-negative decimal string",
+  });
 
 // 服务端 VersionRef/ArtifactRef 只允许 64 位小写十六进制指纹。
 export const sha256Schema = z.string().regex(/^[0-9a-f]{64}$/);

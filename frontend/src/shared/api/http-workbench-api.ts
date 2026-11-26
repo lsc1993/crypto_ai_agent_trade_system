@@ -110,6 +110,7 @@ import type {
   KnowledgeVersion,
 } from "../../domain/knowledge";
 import type {
+  PlanningPool,
   PlanningProfileInput,
   PlanningProfileSnapshot,
   PlanningRiskPolicy,
@@ -276,10 +277,11 @@ export class HttpWorkbenchApi implements WorkbenchApi {
   }
 
   publishKnowledge(
+    documentId: string,
     ref: VersionRef,
     meta: CommandMeta,
   ): Promise<KnowledgeVersion> {
-    return this.agentApi.publishKnowledge(ref, meta);
+    return this.agentApi.publishKnowledge(documentId, ref, meta);
   }
 
   archiveKnowledge(id: string, meta: CommandMeta): Promise<void> {
@@ -288,6 +290,10 @@ export class HttpWorkbenchApi implements WorkbenchApi {
 
   searchKnowledge(input: KnowledgeQuery): Promise<KnowledgeHit[]> {
     return this.agentApi.searchKnowledge(input);
+  }
+
+  getPlanningPool(): Promise<PlanningPool> {
+    return this.agentApi.getPlanningPool();
   }
 
   getPlanningProfile(): Promise<PlanningProfileSnapshot | null> {

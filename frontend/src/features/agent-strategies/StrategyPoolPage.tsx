@@ -1,6 +1,7 @@
 // T15 策略池页面：读取不可变策略版本，展示组合组成、能力与评估器边界。
 // 页面只通过 WorkbenchApi 读取/停用目录；不执行策略代码、不生成候选、不把能力标记当作可实施结论。
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useState } from "react";
 
 import { useWorkbenchApi } from "../../app/providers";
 import { PageState } from "../../components/common/PageState";
@@ -8,6 +9,7 @@ import type {
   StrategyCapability,
   StrategyVersion,
 } from "../../domain/agent-strategy";
+import { readAllPages } from "../../shared/api/page-fetch";
 
 const capabilityLabels: Record<StrategyCapability, string> = {
   research: "研究分析",
@@ -36,22 +38,29 @@ function shortDigest(value: string): string {
 export function StrategyPoolPage() {
   const api = useWorkbenchApi();
   const queryClient = useQueryClient();
+  const [page, setPage] = useState(1);
   const strategiesQuery = useQuery({
-    queryKey: ["agent-strategies"],
-    queryFn: () => api.listStrategies({ page: 1, pageSize: 100 }),
+    queryKey: ["agent-strategies", page],
+    queryFn: () => api.listStrategies({ page, pageSize: 100 }),
   });
+  const totalPages = Math.max(
+    1,
+    Math.ceil((strategiesQuery.data?.total ?? 0) / 100),
+  );
   const capabilitiesQuery = useQuery({
     queryKey: ["agent-capabilities"],
     queryFn: () => api.getAgentCapabilities(),
   });
   const archiveMutation = useMutation({
-    mutationFn: (version: StrategyVersion) => {
-      // 服务端按策略目录定义的当前代次做 CAS；列表只暴露发布版本的代次，因此取同
-      // strategyId 的最大已知值。若期间有新发布/草稿变更，服务端仍会 409。
-      const knownVersions =
-        strategiesQuery.data?.items.filter(
-          (item) => item.strategyId === version.strategyId,
-        ) ?? [];
+    mutationFn: async (version: StrategyVersion) => {
+      // 服务端按策略目录定义的当前代次做 CAS；列表单页只暴露部分版本，
+      // 归档前读取全部页取得同 strategyId 的最大已知代次，避免跨页旧值 409。
+      const allVersions = await readAllPages((query) =>
+        api.listStrategies(query),
+      );
+      const knownVersions = allVersions.filter(
+        (item) => item.strategyId === version.strategyId,
+      );
       const expectedVersion = Math.max(
         ...knownVersions.map((item) => item.stateVersion),
         version.stateVersion,
@@ -198,6 +207,31 @@ export function StrategyPoolPage() {
             );
           })}
         </div>
+      ) : null}
+      {strategiesQuery.isSuccess && strategiesQuery.data.total > 100 ? (
+        <nav aria-label="策略目录分页" className="agent-pagination">
+          <button
+            className="secondary-action"
+            disabled={page <= 1}
+            type="button"
+            onClick={() => setPage((current) => Math.max(1, current - 1))}
+          >
+            上一页
+          </button>
+          <span>
+            第 {page} / {totalPages} 页 · 共 {strategiesQuery.data.total} 个版本
+          </span>
+          <button
+            className="secondary-action"
+            disabled={page >= totalPages}
+            type="button"
+            onClick={() =>
+              setPage((current) => Math.min(totalPages, current + 1))
+            }
+          >
+            下一页
+          </button>
+        </nav>
       ) : null}
     </section>
   );

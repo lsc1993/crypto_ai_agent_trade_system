@@ -21,6 +21,7 @@ import {
   knowledgeVersionSchema,
 } from "../../domain/knowledge";
 import type {
+  PlanningPool,
   PlanningProfileInput,
   PlanningProfileSnapshot,
   PlanningRiskPolicy,
@@ -40,6 +41,7 @@ import {
   strategyVersionSchema,
 } from "../../domain/agent-strategy";
 import type { AgentCatalogApi } from "./agent-workbench-contract";
+import { WorkbenchHttpError } from "./http-transport";
 
 const PRODUCT_BTC = {
   venue: "binance_usdm" as const,
@@ -77,6 +79,10 @@ export class AgentMockApi implements AgentCatalogApi {
   private readonly strategies: StrategyVersion[];
   private readonly drafts = new Map<string, StrategyDraft>();
   private readonly knowledge: KnowledgeVersion[];
+  // 策略/知识目录的当前代次与发布版本行分离，模拟生产仓储的 definition/document
+  // state_version；归档/发布 CAS 以这里为准，而不是按某个版本行猜测。
+  private readonly strategyGeneration = new Map<string, number>();
+  private readonly knowledgeGeneration = new Map<string, number>();
   private profile: PlanningProfileSnapshot | null = null;
   private policy: PlanningRiskPolicy | null = null;
   private poolGeneration = 0;
@@ -84,6 +90,24 @@ export class AgentMockApi implements AgentCatalogApi {
   constructor() {
     this.strategies = demoStrategies();
     this.knowledge = demoKnowledge();
+    for (const version of this.strategies) {
+      this.strategyGeneration.set(
+        version.strategyId,
+        Math.max(
+          this.strategyGeneration.get(version.strategyId) ?? 0,
+          version.stateVersion,
+        ),
+      );
+    }
+    for (const version of this.knowledge) {
+      this.knowledgeGeneration.set(
+        version.documentId,
+        Math.max(
+          this.knowledgeGeneration.get(version.documentId) ?? 0,
+          version.stateVersion,
+        ),
+      );
+    }
   }
 
   getAgentCapabilities(): Promise<AgentCapabilities> {
@@ -110,7 +134,7 @@ export class AgentMockApi implements AgentCatalogApi {
   }
 
   listStrategies(query: PageQuery): Promise<Page<StrategyVersion>> {
-    return Promise.resolve(pageOf(this.strategies, query));
+    return Promise.resolve(pageOf(sortByPublishedDesc(this.strategies), query));
   }
 
   createStrategyDraft(input: StrategyDraftInput): Promise<StrategyDraft> {
@@ -165,39 +189,61 @@ export class AgentMockApi implements AgentCatalogApi {
       return Promise.reject(new Error("strategy draft version conflict"));
     }
     const publishedAt = nowIso();
+    const nextGeneration =
+      (this.strategyGeneration.get(draft.strategyId) ?? 0) + 1;
     const version = strategyVersionSchema.parse({
       ...draft,
       ref: versionRef(draft.draftId, JSON.stringify(draft)),
       publishedAt,
-      stateVersion: draft.stateVersion + 1,
+      stateVersion: nextGeneration,
       archived: false,
       archivedAt: null,
     });
     this.strategies.push(version);
+    this.strategyGeneration.set(draft.strategyId, nextGeneration);
     this.drafts.delete(id);
     return Promise.resolve(version);
   }
 
   archiveStrategy(id: string, meta: CommandMeta): Promise<void> {
-    void meta;
+    const currentGeneration = this.strategyGeneration.get(id) ?? 0;
+    if (meta.expectedVersion !== currentGeneration) {
+      return Promise.reject(
+        new WorkbenchHttpError(
+          409,
+          "strategy_conflict",
+          "策略目录版本已变化，请重新读取",
+        ),
+      );
+    }
     const archivedAt = nowIso();
+    let changed = false;
     for (let index = 0; index < this.strategies.length; index += 1) {
       const version = this.strategies[index];
-      if (version?.strategyId !== id) {
+      if (version?.strategyId !== id || version.archived) {
         continue;
       }
       this.strategies[index] = strategyVersionSchema.parse({
         ...version,
         archived: true,
         archivedAt,
-        stateVersion: version.stateVersion + 1,
       });
+      changed = true;
+    }
+    if (changed) {
+      this.strategyGeneration.set(id, currentGeneration + 1);
     }
     return Promise.resolve();
   }
 
   listKnowledge(query: PageQuery): Promise<Page<KnowledgeVersion>> {
-    return Promise.resolve(pageOf(this.knowledge, query));
+    // 生产公开目录只返回已发布版本（含已归档文档）；草稿不在列表中。
+    const published = this.knowledge.filter(
+      (version) => version.status === "published",
+    );
+    return Promise.resolve(
+      pageOf(sortByPublishedDesc(published), query),
+    );
   }
 
   importKnowledge(input: KnowledgeImportInput): Promise<KnowledgeVersion> {
@@ -226,6 +272,7 @@ export class AgentMockApi implements AgentCatalogApi {
   }
 
   publishKnowledge(
+    documentId: string,
     ref: VersionRef,
     meta: CommandMeta,
   ): Promise<KnowledgeVersion> {
@@ -236,30 +283,64 @@ export class AgentMockApi implements AgentCatalogApi {
     if (current === undefined) {
       return Promise.reject(new Error("knowledge version not found"));
     }
+    if (current.documentId !== documentId) {
+      return Promise.reject(
+        new WorkbenchHttpError(
+          409,
+          "knowledge_document_mismatch",
+          "知识路径文档与正文版本不一致",
+        ),
+      );
+    }
+    if (current.stateVersion !== meta.expectedVersion) {
+      return Promise.reject(
+        new WorkbenchHttpError(
+          409,
+          "knowledge_conflict",
+          "知识草稿代次已变化，请重新读取",
+        ),
+      );
+    }
+    const nextGeneration =
+      (this.knowledgeGeneration.get(documentId) ?? 0) + 1;
     const published = knowledgeVersionSchema.parse({
       ...current,
       status: "published",
-      stateVersion: Math.max(current.stateVersion, meta.expectedVersion) + 1,
+      stateVersion: nextGeneration,
       publishedAt: nowIso(),
     });
     this.knowledge[index] = published;
+    this.knowledgeGeneration.set(documentId, nextGeneration);
     return Promise.resolve(published);
   }
 
   archiveKnowledge(id: string, meta: CommandMeta): Promise<void> {
-    void meta;
+    const currentGeneration = this.knowledgeGeneration.get(id) ?? 0;
+    if (meta.expectedVersion !== currentGeneration) {
+      return Promise.reject(
+        new WorkbenchHttpError(
+          409,
+          "knowledge_conflict",
+          "知识文档代次已变化，请重新读取",
+        ),
+      );
+    }
     const archivedAt = nowIso();
+    let changed = false;
     for (let index = 0; index < this.knowledge.length; index += 1) {
       const version = this.knowledge[index];
-      if (version?.documentId !== id) {
+      if (version?.documentId !== id || version.archived) {
         continue;
       }
       this.knowledge[index] = knowledgeVersionSchema.parse({
         ...version,
         archived: true,
         archivedAt,
-        stateVersion: version.stateVersion + 1,
       });
+      changed = true;
+    }
+    if (changed) {
+      this.knowledgeGeneration.set(id, currentGeneration + 1);
     }
     return Promise.resolve();
   }
@@ -301,6 +382,22 @@ export class AgentMockApi implements AgentCatalogApi {
     return Promise.resolve(hits);
   }
 
+  // 公开权威资金池视图；页面写入必须使用这里的 generation。
+  getPlanningPool(): Promise<PlanningPool> {
+    return Promise.resolve({
+      poolId: this.poolGeneration === 0 ? null : POOL_ID,
+      generation: this.poolGeneration,
+      refs: null,
+    });
+  }
+
+  // 仅供 Mock 页面测试模拟“刷新场所规则会单独推进资金池代次”；
+  // 不是 AgentCatalogApi 能力，也不代表生产页面提供规则刷新入口。
+  simulateVenueRuleRefresh(): number {
+    this.poolGeneration += 1;
+    return this.poolGeneration;
+  }
+
   getPlanningProfile(): Promise<PlanningProfileSnapshot | null> {
     return Promise.resolve(this.profile);
   }
@@ -313,7 +410,13 @@ export class AgentMockApi implements AgentCatalogApi {
     input: PlanningProfileInput & CommandMeta,
   ): Promise<PlanningProfileSnapshot> {
     if (input.expectedVersion !== this.poolGeneration) {
-      return Promise.reject(new Error("planning generation conflict"));
+      return Promise.reject(
+        new WorkbenchHttpError(
+          409,
+          "planning_generation_conflict",
+          "资金池代次已变化，请重新读取",
+        ),
+      );
     }
     const generation = this.poolGeneration + 1;
     const declaredAt = nowIso();
@@ -348,7 +451,13 @@ export class AgentMockApi implements AgentCatalogApi {
     input: PlanningRiskPolicyInput & CommandMeta,
   ): Promise<PlanningRiskPolicy> {
     if (input.expectedVersion !== this.poolGeneration) {
-      return Promise.reject(new Error("planning generation conflict"));
+      return Promise.reject(
+        new WorkbenchHttpError(
+          409,
+          "planning_generation_conflict",
+          "资金池代次已变化，请重新读取",
+        ),
+      );
     }
     const generation = this.poolGeneration + 1;
     const declaredAt = nowIso();
@@ -383,6 +492,20 @@ function pageOf<T>(items: T[], query: PageQuery): Page<T> {
     pageSize: query.pageSize,
     total: items.length,
   };
+}
+
+// 与生产仓储一致：published_at 倒序，同刻按版本 ID 倒序，保证分页稳定。
+function sortByPublishedDesc<
+  T extends { publishedAt: string | null; ref: { versionId: string } },
+>(items: T[]): T[] {
+  return [...items].sort((left, right) => {
+    const timeOrder = (right.publishedAt ?? "").localeCompare(
+      left.publishedAt ?? "",
+    );
+    return timeOrder !== 0
+      ? timeOrder
+      : right.ref.versionId.localeCompare(left.ref.versionId);
+  });
 }
 
 function demoStrategies(): StrategyVersion[] {

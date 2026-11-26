@@ -109,6 +109,8 @@ function remoteApi(
       Promise.reject(new Error("Unexpected remote archiveKnowledge call")),
     searchKnowledge: () =>
       Promise.reject(new Error("Unexpected remote searchKnowledge call")),
+    getPlanningPool: () =>
+      Promise.reject(new Error("Unexpected remote getPlanningPool call")),
     getPlanningProfile: () =>
       Promise.reject(new Error("Unexpected remote getPlanningProfile call")),
     getPlanningRiskPolicy: () =>

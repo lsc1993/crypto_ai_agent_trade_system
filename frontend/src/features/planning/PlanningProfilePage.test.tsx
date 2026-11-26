@@ -1,6 +1,6 @@
 // T15 本地规划资料页面回归：未知不填 0、政策变更前后差异、候选绑定保证金字段可见。
 // 表单只把数据交给 WorkbenchApi Mock；不写入聊天、URL、localStorage 或前端日志。
-import { render, screen, within } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 
@@ -12,6 +12,39 @@ import type {
   PlanningRiskPolicyInput,
 } from "../../domain/manual-plan";
 import { MockWorkbenchApi } from "../../shared/api/mock-workbench-api";
+
+const product = {
+  venue: "binance_usdm" as const,
+  symbol: "BTCUSDT",
+  settlement: "USDT" as const,
+  kind: "linear_perpetual" as const,
+};
+
+function profileInput(): PlanningProfileInput {
+  return {
+    product,
+    planningCapital: null,
+    availableMargin: null,
+    remainingSingleTradeRisk: null,
+    remainingDailyLoss: null,
+    remainingPortfolioRisk: null,
+    existingPositionNotional: null,
+    existingPositionMargin: null,
+    existingPositionRisk: null,
+    openOrderNotional: null,
+    openOrderMargin: null,
+    openOrderRisk: null,
+    dailyRiskAsOf: null,
+    cooldownStatus: null,
+    cooldownUntil: null,
+    circuitBreakerActive: null,
+    leverage: null,
+    marginMode: null,
+    positionMode: null,
+    marginEvidence: null,
+    costs: null,
+  };
+}
 
 function policyInput(): PlanningRiskPolicyInput {
   return {
@@ -63,7 +96,9 @@ describe("planning profile page", () => {
     ).toBeVisible();
 
     await user.type(screen.getByLabelText("规划资金（USDT）"), "10000");
-    await user.click(screen.getByRole("button", { name: "保存规划资料" }));
+    const saveProfile = screen.getByRole("button", { name: "保存规划资料" });
+    await waitFor(() => expect(saveProfile).toBeEnabled());
+    await user.click(saveProfile);
 
     expect(await screen.findByText("规划资料已保存。")).toBeVisible();
     const submitted = api.profiles.at(-1);
@@ -96,8 +131,201 @@ describe("planning profile page", () => {
     expect(
       screen.getByText("单笔最大风险（USDT）：100 → 200"),
     ).toBeVisible();
-    await user.click(screen.getByRole("button", { name: "保存风险政策" }));
+    const savePolicy = screen.getByRole("button", { name: "保存风险政策" });
+    await waitFor(() => expect(savePolicy).toBeEnabled());
+    await user.click(savePolicy);
     expect(await screen.findByText("风险政策已保存。")).toBeVisible();
+  });
+
+  it("uses the authoritative pool generation after a venue-rule refresh", async () => {
+    const user = userEvent.setup();
+    const api = new CapturingMockApi();
+    // 模拟场所规则刷新只推进资金池代次；此时资料/政策快照仍为空（最大快照代次为 0）。
+    api.simulateVenueRuleRefresh();
+    renderPlanning(api);
+
+    expect(
+      await screen.findByText(/尚未录入本地规划资料/),
+    ).toBeVisible();
+    await user.type(screen.getByLabelText("规划资金（USDT）"), "10000");
+    const saveProfile = screen.getByRole("button", { name: "保存规划资料" });
+    await waitFor(() => expect(saveProfile).toBeEnabled());
+    await user.click(saveProfile);
+
+    expect(await screen.findByText("规划资料已保存。")).toBeVisible();
+    expect(api.profiles.at(-1)?.expectedVersion).toBe(1);
+  });
+
+  it("rejects an edit made stale by a concurrent rule refresh, then retries after rereading", async () => {
+    const user = userEvent.setup();
+    const api = new CapturingMockApi();
+    renderPlanning(api);
+
+    expect(
+      await screen.findByText(/尚未录入本地规划资料/),
+    ).toBeVisible();
+    await user.type(screen.getByLabelText("规划资金（USDT）"), "10000");
+    const save = screen.getByRole("button", { name: "保存规划资料" });
+    await waitFor(() => expect(save).toBeEnabled());
+
+    // 编辑期间资金池代次被规则刷新推进；旧页面仍持有 0。
+    api.simulateVenueRuleRefresh();
+    await user.click(save);
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "资金池代次已变化，请重新读取",
+    );
+    expect(api.profiles.at(-1)?.expectedVersion).toBe(0);
+    expect(await screen.findByText("当前资金池代次：1")).toBeVisible();
+
+    await user.click(save);
+    expect(await screen.findByText("规划资料已保存。")).toBeVisible();
+    expect(api.profiles.at(-1)?.expectedVersion).toBe(1);
+  });
+
+  it("preserves original UTC seconds for unchanged cooldown and margin validity", async () => {
+    const user = userEvent.setup();
+    const api = new CapturingMockApi();
+    const cooldownUntil = "2030-01-02T03:04:05.123456Z";
+    const marginValidUntil = "2030-01-02T03:04:05.654321Z";
+    await api.createPlanningProfile({
+      ...profileInput(),
+      planningCapital: "10000",
+      availableMargin: "5000",
+      remainingSingleTradeRisk: "100",
+      remainingDailyLoss: "300",
+      remainingPortfolioRisk: "500",
+      existingPositionNotional: "0",
+      existingPositionMargin: "0",
+      existingPositionRisk: "0",
+      openOrderNotional: "0",
+      openOrderMargin: "0",
+      openOrderRisk: "0",
+      dailyRiskAsOf: "2026-11-26",
+      cooldownStatus: "active",
+      cooldownUntil,
+      circuitBreakerActive: false,
+      leverage: "3",
+      marginMode: "isolated",
+      positionMode: "one_way",
+      marginEvidence: {
+        marginMode: "isolated",
+        leverage: "3",
+        applicableNotional: "1000",
+        applicableEntryPrice: "100",
+        applicableQuantity: "1",
+        applicableProduct: product,
+        applicableDirection: "long",
+        maintenanceMarginRate: "0.005",
+        maintenanceMarginAmount: "5",
+        requiredMargin: "100",
+        liquidationPriceReference: "80",
+        triggerPriceBasis: "mark_price",
+        source: "合成保证金资料",
+        validUntil: marginValidUntil,
+      },
+      requestId: crypto.randomUUID(),
+      expectedVersion: 0,
+    });
+
+    renderPlanning(api);
+    await screen.findByRole("region", { name: "当前规划资料" });
+    const capital = screen.getByLabelText("规划资金（USDT）");
+    await user.clear(capital);
+    await user.type(capital, "20000");
+    const save = screen.getByRole("button", { name: "保存规划资料" });
+    await waitFor(() => expect(save).toBeEnabled());
+    await user.click(save);
+
+    expect(await screen.findByText("规划资料已保存。")).toBeVisible();
+    const saved = api.profiles.at(-1);
+    expect(saved?.cooldownUntil).toBe(cooldownUntil);
+    expect(saved?.marginEvidence?.validUntil).toBe(marginValidUntil);
+  });
+
+  it("requires cost re-entry when the profile already has an immutable cost version", async () => {
+    const user = userEvent.setup();
+    const api = new CapturingMockApi();
+    await api.createPlanningProfile({
+      ...profileInput(),
+      planningCapital: "10000",
+      availableMargin: "5000",
+      remainingSingleTradeRisk: "100",
+      remainingDailyLoss: "300",
+      remainingPortfolioRisk: "500",
+      existingPositionNotional: "0",
+      existingPositionMargin: "0",
+      existingPositionRisk: "0",
+      openOrderNotional: "0",
+      openOrderMargin: "0",
+      openOrderRisk: "0",
+      dailyRiskAsOf: "2026-11-26",
+      cooldownStatus: "none",
+      circuitBreakerActive: false,
+      leverage: "3",
+      marginMode: "isolated",
+      positionMode: "one_way",
+      costs: {
+        entryFeeRate: "0.001",
+        stopExitFeeRate: "0.001",
+        targetExitFeeRate: "0.001",
+        slippageRate: "0.0005",
+        spreadRate: "0.0001",
+        holdingCostRate: "0",
+        slippageUpperBound: "0.001",
+        spreadUpperBound: "0.0005",
+        holdingCostUpperBound: "0.0001",
+        source: "合成成本资料",
+        validUntil: "2030-01-02T03:04:05.000000Z",
+      },
+      requestId: crypto.randomUUID(),
+      expectedVersion: 0,
+    });
+
+    renderPlanning(api);
+    await screen.findByRole("region", { name: "当前规划资料" });
+    const save = screen.getByRole("button", { name: "保存规划资料" });
+    await waitFor(() => expect(save).toBeEnabled());
+
+    await user.click(save);
+    await waitFor(() =>
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "当前资料已有成本版本",
+      ),
+    );
+    expect(api.profiles).toHaveLength(1);
+
+    await user.type(screen.getByLabelText("入场费率"), "0.001");
+    await user.click(save);
+    await waitFor(() =>
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "成本假设必须填写来源和有效期",
+      ),
+    );
+    expect(api.profiles).toHaveLength(1);
+
+    for (const [label, value] of [
+      ["止损退出费率", "0.001"],
+      ["目标退出费率", "0.001"],
+      ["滑点情景", "0.0005"],
+      ["价差情景", "0.0001"],
+      ["持有成本情景", "0"],
+      ["滑点上界", "0.001"],
+      ["价差上界", "0.0005"],
+      ["持有成本上界", "0.0001"],
+      ["成本资料来源", "合成成本资料"],
+    ] as const) {
+      await user.type(screen.getByLabelText(label), value);
+    }
+    await user.type(
+      screen.getByLabelText("成本资料有效至"),
+      "2030-01-02T03:04:05",
+    );
+    await user.click(save);
+
+    expect(await screen.findByText("规划资料已保存。")).toBeVisible();
+    expect(api.profiles).toHaveLength(2);
+    expect(api.profiles.at(-1)?.costs).not.toBeNull();
   });
 
   it("exposes candidate-bound margin evidence fields inside the local form", async () => {

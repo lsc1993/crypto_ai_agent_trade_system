@@ -35,6 +35,7 @@ import type {
   ManualPlanView,
   PlanningCommitmentReceipt,
   PlanningFeedbackReceipt,
+  PlanningPool,
   PlanningProfileInput,
   PlanningProfileSnapshot,
   PlanningRiskPolicy,
@@ -60,11 +61,13 @@ export interface AgentCatalogApi {
   listKnowledge(query: PageQuery): Promise<Page<KnowledgeVersion>>;
   importKnowledge(input: KnowledgeImportInput): Promise<KnowledgeVersion>;
   publishKnowledge(
+    documentId: string,
     ref: VersionRef,
     meta: CommandMeta,
   ): Promise<KnowledgeVersion>;
   archiveKnowledge(id: string, meta: CommandMeta): Promise<void>;
   searchKnowledge(input: KnowledgeQuery): Promise<KnowledgeHit[]>;
+  getPlanningPool(): Promise<PlanningPool>;
   getPlanningProfile(): Promise<PlanningProfileSnapshot | null>;
   getPlanningRiskPolicy(): Promise<PlanningRiskPolicy | null>;
   createPlanningProfile(

@@ -310,7 +310,23 @@ function toLocalDateTime(value: string | null): string {
     return "";
   }
   const pad = (part: number) => String(part).padStart(2, "0");
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
+// 未编辑的时间直接复用原始 UTC 字符串，避免 datetime-local 只能到秒/浏览器精度时
+// 把冷却截止或保证金有效期提前；只有用户实际改动才重新解析。
+function resolveUtcDateTime(
+  value: string,
+  original: string | null,
+  label: string,
+): string | null {
+  if (value === "") {
+    return null;
+  }
+  if (original !== null && value === toLocalDateTime(original)) {
+    return original;
+  }
+  return toUtcDateTime(value, label);
 }
 
 function productForSymbol(
@@ -336,6 +352,7 @@ const costFieldKeys = costFields.map((field) => field.key);
 function buildMarginEvidence(
   values: ProfileFormValues,
   products: readonly ProductKey[],
+  originalValidUntil: string | null,
 ) {
   const marginKeys: Array<keyof ProfileFormValues> = [
     "applicableNotional",
@@ -359,7 +376,11 @@ function buildMarginEvidence(
     "所需保证金（USDT）",
   );
   const source = values.marginSource.trim();
-  const validUntil = toUtcDateTime(values.marginValidUntil, "保证金资料有效期");
+  const validUntil = resolveUtcDateTime(
+    values.marginValidUntil,
+    originalValidUntil,
+    "保证金资料有效期",
+  );
   if (source === "" || validUntil === null) {
     throw new Error("保证金证据必须填写来源和有效期。");
   }
@@ -439,13 +460,18 @@ function buildProfileInput(
   values: ProfileFormValues,
   products: readonly ProductKey[],
   symbol: string,
+  initial: PlanningProfileSnapshot | null,
 ): PlanningProfileInput {
   if (values.cooldownStatus !== "active" && values.cooldownUntil !== "") {
     throw new Error("只有存在冷却时才能填写冷却截止时间。");
   }
   const cooldownUntil =
     values.cooldownStatus === "active"
-      ? toUtcDateTime(values.cooldownUntil, "冷却截止时间")
+      ? resolveUtcDateTime(
+          values.cooldownUntil,
+          initial?.cooldownUntil ?? null,
+          "冷却截止时间",
+        )
       : null;
   if (values.cooldownStatus === "active" && cooldownUntil === null) {
     throw new Error("存在冷却时必须填写冷却截止时间。");
@@ -513,7 +539,11 @@ function buildProfileInput(
     leverage: parseOptionalDecimal(values.leverage, "声明杠杆", true),
     marginMode: values.marginMode === "" ? null : values.marginMode,
     positionMode: values.positionMode === "" ? null : values.positionMode,
-    marginEvidence: buildMarginEvidence(values, products),
+    marginEvidence: buildMarginEvidence(
+      values,
+      products,
+      initial?.marginEvidence?.validUntil ?? null,
+    ),
     costs: buildCosts(values),
   });
 }
@@ -555,14 +585,21 @@ function displayValue(value: string | null): string {
   return value ?? "未知";
 }
 
-function safeErrorMessage(error: Error | null, fallback: string): string {
+function safeErrorMessage(error: unknown, fallback: string): string {
   if (error instanceof WorkbenchHttpError && error.message.trim()) {
     return error.message;
   }
-  if (error !== null && !(error instanceof WorkbenchHttpError)) {
+  if (error instanceof Error && error.message.trim()) {
     return error.message;
   }
   return fallback;
+}
+
+function isPlanningGenerationConflict(error: unknown): boolean {
+  return (
+    error instanceof WorkbenchHttpError &&
+    error.code === "planning_generation_conflict"
+  );
 }
 
 export function PlanningProfilePage() {
@@ -580,27 +617,45 @@ export function PlanningProfilePage() {
     queryKey: ["agent-planning-policy"],
     queryFn: () => api.getPlanningRiskPolicy(),
   });
+  const poolQuery = useQuery({
+    queryKey: ["agent-planning-pool"],
+    queryFn: () => api.getPlanningPool(),
+  });
   const products = capabilitiesQuery.data?.planningProducts ?? [];
   const profile = profileQuery.data ?? null;
   const policy = policyQuery.data ?? null;
-  // 空工作台从 0 建首版；已有资料/政策取当前已知最新代次。服务端仍会在锁内复核，
-  // 若期间另有写入则返回 409，页面提示刷新而不是假装成功。
-  const generation = Math.max(
-    profile?.poolGeneration ?? 0,
-    policy?.poolGeneration ?? 0,
-  );
+  // 写入代次必须取 T14 的权威资金池视图；资料/政策快照代次是创建时基线，
+  // 场所规则刷新等操作会单独推进资金池，不能用快照最大值替代。
+  const generation = poolQuery.data?.generation ?? 0;
   const productKey = products.map((product) => product.symbol).join(",");
   const profileFormKey = `${profile?.ref.versionId ?? "new"}:${productKey}`;
   const policyFormKey = policy?.ref.versionId ?? "new";
   const mockDemo =
     capabilitiesQuery.data?.unavailableReasons.includes("mock_demo_only") ??
     false;
-  // 读取失败或仍在读取时禁止写入，避免用猜测代次覆盖未知的当前资料/政策。
+  // 读取失败或仍在读取时禁止写入，避免用猜测代次覆盖未知的当前资料/政策/资金池。
   const readBlocked =
     profileQuery.isPending ||
     policyQuery.isPending ||
+    poolQuery.isPending ||
     profileQuery.isError ||
-    policyQuery.isError;
+    policyQuery.isError ||
+    poolQuery.isError;
+
+  const invalidatePlanning = () => {
+    void queryClient.invalidateQueries({
+      queryKey: ["agent-planning-profile"],
+    });
+    void queryClient.invalidateQueries({ queryKey: ["agent-planning-policy"] });
+    void queryClient.invalidateQueries({ queryKey: ["agent-planning-pool"] });
+  };
+  const handleSaveError = (error: unknown) => {
+    // 409 表示权威代次或当前快照已变化；重新读取后再由用户确认保存。
+    // 页面不会用旧代次自动重放已经到达业务层的写入。
+    if (isPlanningGenerationConflict(error)) {
+      invalidatePlanning();
+    }
+  };
 
   const saveProfile = useMutation({
     mutationFn: (input: PlanningProfileInput) =>
@@ -609,12 +664,8 @@ export function PlanningProfilePage() {
         requestId: crypto.randomUUID(),
         expectedVersion: generation,
       }),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({
-        queryKey: ["agent-planning-profile"],
-      });
-      void queryClient.invalidateQueries({ queryKey: ["agent-planning-policy"] });
-    },
+    onSuccess: invalidatePlanning,
+    onError: handleSaveError,
   });
   const savePolicy = useMutation({
     mutationFn: (input: PlanningRiskPolicyInput) =>
@@ -623,12 +674,8 @@ export function PlanningProfilePage() {
         requestId: crypto.randomUUID(),
         expectedVersion: generation,
       }),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({
-        queryKey: ["agent-planning-profile"],
-      });
-      void queryClient.invalidateQueries({ queryKey: ["agent-planning-policy"] });
-    },
+    onSuccess: invalidatePlanning,
+    onError: handleSaveError,
   });
 
   return (
@@ -648,6 +695,11 @@ export function PlanningProfilePage() {
           Mock 演示数据：表单写入仅保存在前端内存，未连接真实后端或数据库。
         </p>
       ) : null}
+      {poolQuery.isSuccess ? (
+        <p className="agent-card__meta">
+          当前资金池代次：{poolQuery.data.generation}
+        </p>
+      ) : null}
 
       {capabilitiesQuery.isPending ? <PageState state="loading" /> : null}
       {capabilitiesQuery.isError ? (
@@ -655,6 +707,11 @@ export function PlanningProfilePage() {
           state="error"
           message="无法读取 Agent 能力，请确认本地会话与后端装配可用。"
         />
+      ) : null}
+      {poolQuery.isError ? (
+        <p className="inline-error" role="alert">
+          无法读取权威资金池代次；为防止用旧代次覆盖，资料与政策保存已禁用。
+        </p>
       ) : null}
       {capabilitiesQuery.isSuccess && products.length === 0 ? (
         <PageState
@@ -821,7 +878,7 @@ function ProfileForm({
         event.preventDefault();
         try {
           setError(null);
-          const input = buildProfileInput(values, products, symbol);
+          const input = buildProfileInput(values, products, symbol, initial);
           if (initial?.costsRef != null && input.costs === null) {
             throw new Error(
               "当前资料已有成本版本；本接口不返回成本正文，保存新资料前请重新填写成本假设。",
@@ -885,7 +942,7 @@ function ProfileForm({
         <label>
           冷却截止时间
           <input
-            type="datetime-local"
+            type="datetime-local" step="1"
             value={values.cooldownUntil}
             onChange={(event) => update("cooldownUntil", event.target.value)}
           />
@@ -951,7 +1008,7 @@ function ProfileForm({
           <label>
             成本资料有效至
             <input
-              type="datetime-local"
+              type="datetime-local" step="1"
               value={values.costsValidUntil}
               onChange={(event) => update("costsValidUntil", event.target.value)}
             />
@@ -1083,7 +1140,7 @@ function ProfileForm({
           <label>
             保证金资料有效至
             <input
-              type="datetime-local"
+              type="datetime-local" step="1"
               value={values.marginValidUntil}
               onChange={(event) =>
                 update("marginValidUntil", event.target.value)

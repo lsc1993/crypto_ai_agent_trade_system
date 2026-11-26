@@ -1508,6 +1508,16 @@
   font-size: 0.95rem;
 }
 
+.agent-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
 @media (max-width: 1100px) {
   .agent-two-column,
   .agent-form-grid,

@@ -26,10 +26,12 @@ import {
   type KnowledgeVersion,
 } from "../../domain/knowledge";
 import {
+  planningPoolSchema,
   planningProfileInputSchema,
   planningProfileSnapshotSchema,
   planningRiskPolicyInputSchema,
   planningRiskPolicySchema,
+  type PlanningPool,
   type PlanningProfileInput,
   type PlanningProfileSnapshot,
   type PlanningRiskPolicy,
@@ -189,13 +191,15 @@ export class AgentHttpApi implements AgentCatalogApi {
     });
   }
 
+  // 服务端路径参数是文档 ID，正文 ref 才是精确版本；两者不能混用。
   async publishKnowledge(
+    documentId: string,
     ref: VersionRef,
     meta: CommandMeta,
   ): Promise<KnowledgeVersion> {
     await this.ensureSession();
     return this.requestJson(
-      `/research-knowledge/${encodePathId(ref.versionId)}/versions`,
+      `/research-knowledge/${encodePathId(documentId)}/versions`,
       knowledgeVersionSchema,
       { method: "POST", body: { ...meta, ref }, write: true },
     );
@@ -216,6 +220,13 @@ export class AgentHttpApi implements AgentCatalogApi {
       z.array(knowledgeHitSchema),
       { method: "POST", body: knowledgeQuerySchema.parse(input) },
     );
+  }
+
+  async getPlanningPool(): Promise<PlanningPool> {
+    await this.ensureSession();
+    return this.requestJson("/planning-pool", planningPoolSchema, {
+      method: "GET",
+    });
   }
 
   async getPlanningProfile(): Promise<PlanningProfileSnapshot | null> {
@@ -305,7 +316,10 @@ export class AgentHttpApi implements AgentCatalogApi {
     schema: z.ZodType<T>,
     options: JsonRequestOptions,
   ): Promise<T> {
-    const response = await this.send(path, options);
+    const response =
+      options.write === true
+        ? await this.sendWriteWithCsrfRecovery(path, options)
+        : await this.send(path, options);
     if (response.status === 204) {
       throw new WorkbenchResponseError(
         `Agent endpoint ${path} returned no content for a JSON response`,
@@ -328,7 +342,7 @@ export class AgentHttpApi implements AgentCatalogApi {
     path: string,
     body: CommandMeta,
   ): Promise<void> {
-    const response = await this.send(path, {
+    const response = await this.sendWriteWithCsrfRecovery(path, {
       method: "POST",
       body,
       write: true,
@@ -338,6 +352,28 @@ export class AgentHttpApi implements AgentCatalogApi {
     }
     const payload = await parseJsonResponse(response, path);
     throw toHttpError(response.status, payload, path);
+  }
+
+  // 两个同源标签页会共享 HttpOnly Cookie：后建立的会话会替换 Cookie，先打开的页面
+  // 仍持有旧 CSRF。403 csrf_invalid 由会话依赖在业务处理器之前拒绝，因此可以用同一
+  // requestId 安全重试一次。401/网络错误/其他 403 不重放，保留未知副作用保守语义。
+  private async sendWriteWithCsrfRecovery(
+    path: string,
+    options: JsonRequestOptions,
+  ): Promise<Response> {
+    let response = await this.send(path, options);
+    if (response.status !== 403) {
+      return response;
+    }
+    const rejectedBody = await parseJsonResponse(response.clone(), path);
+    if (!isCsrfRejection(rejectedBody)) {
+      return response;
+    }
+    this.session = null;
+    this.sessionPromise = null;
+    await this.bootstrap();
+    response = await this.send(path, options);
+    return response;
   }
 
   private send(path: string, options: JsonRequestOptions): Promise<Response> {
@@ -407,4 +443,9 @@ function toHttpError(
     envelope.data.message,
     envelope.data.details,
   );
+}
+
+function isCsrfRejection(body: unknown): boolean {
+  const envelope = errorEnvelopeSchema.safeParse(body);
+  return envelope.success && envelope.data.code === "csrf_invalid";
 }

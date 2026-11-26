@@ -4,6 +4,11 @@ import { describe, expect, it, vi } from "vitest";
 
 import type { CommandMeta, Page } from "../../domain/agent-common";
 import {
+  agentDecimalStringSchema,
+  agentNonNegativeDecimalStringSchema,
+  agentPositiveDecimalStringSchema,
+} from "../../domain/agent-common";
+import {
   ManualPlanViewSchema,
   type ManualPlanView,
 } from "../../domain/manual-plan";
@@ -334,8 +339,10 @@ function manualPlanViewFixture(): ManualPlanView {
   };
 }
 
-function sessionResponse() {
-  return { csrfToken: "csrf-token-for-synthetic-test", expiresAt: LATER };
+function sessionResponse(
+  csrfToken = "csrf-token-for-synthetic-test",
+) {
+  return { csrfToken, expiresAt: LATER };
 }
 
 function urlOf(input: RequestInfo | URL): string {
@@ -363,6 +370,35 @@ function jsonRequestDetails(init: RequestInit | undefined): {
 }
 
 describe("manual agent front-end contracts", () => {
+  it("matches the backend decimal integer, fraction and absolute-value bounds", () => {
+    expect(
+      agentDecimalStringSchema.safeParse(
+        "123456789012345678901.123456789012345678",
+      ).success,
+    ).toBe(true);
+    expect(
+      agentDecimalStringSchema.safeParse("1".repeat(30)).success,
+    ).toBe(true);
+    expect(
+      agentDecimalStringSchema.safeParse("1".repeat(31)).success,
+    ).toBe(false);
+    expect(
+      agentDecimalStringSchema.safeParse("9".repeat(30)).success,
+    ).toBe(false);
+    expect(
+      agentDecimalStringSchema.safeParse(`1.${"0".repeat(19)}`).success,
+    ).toBe(false);
+    expect(agentPositiveDecimalStringSchema.safeParse("0").success).toBe(
+      false,
+    );
+    expect(agentPositiveDecimalStringSchema.safeParse("-1").success).toBe(
+      false,
+    );
+    expect(
+      agentNonNegativeDecimalStringSchema.safeParse("0").success,
+    ).toBe(true);
+  });
+
   it("keeps plan financial values as decimal strings in the restricted view", () => {
     const view = manualPlanViewFixture();
 
@@ -455,6 +491,51 @@ describe("manual agent front-end contracts", () => {
     expect(profileRequest.body.requestId).toBe(REQUEST_ID);
   });
 
+  it("recovers once from a cross-tab CSRF rejection without replaying unknown results", async () => {
+    const calls: Array<{ url: string; init: RequestInit }> = [];
+    const responses: Array<() => Response> = [
+      () => Response.json(sessionResponse("first-tab-csrf-token")),
+      () =>
+        Response.json(
+          { code: "csrf_invalid", message: "CSRF 凭据与当前会话不匹配" },
+          { status: 403 },
+        ),
+      () => Response.json(sessionResponse("second-tab-csrf-token")),
+      () => Response.json(strategyDraft),
+    ];
+    const fetchImpl = vi.fn(
+      (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+        calls.push({ url: urlOf(input), init: init ?? {} });
+        const next = responses.shift();
+        if (next === undefined) {
+          return Promise.reject(new Error("unexpected extra HTTP request"));
+        }
+        return Promise.resolve(next());
+      },
+    );
+    const api = new AgentHttpApi({ fetchImpl });
+
+    await expect(
+      api.createStrategyDraft(strategyDraftInput),
+    ).resolves.toMatchObject({ draftId: DRAFT_ID });
+
+    expect(calls.map((call) => call.url)).toEqual([
+      "/api/v1/agent-session",
+      "/api/v1/research-strategies",
+      "/api/v1/agent-session",
+      "/api/v1/research-strategies",
+    ]);
+    const firstWrite = jsonRequestDetails(calls[1]?.init);
+    const retriedWrite = jsonRequestDetails(calls[3]?.init);
+    expect(firstWrite.body).toEqual(retriedWrite.body);
+    expect(firstWrite.headers.get("x-csrf-token")).toBe(
+      "first-tab-csrf-token",
+    );
+    expect(retriedWrite.headers.get("x-csrf-token")).toBe(
+      "second-tab-csrf-token",
+    );
+  });
+
   it("covers knowledge and risk-policy catalog writes without Mock fallback", async () => {
     const calls: Array<{ url: string; init: RequestInit }> = [];
     const responses: Array<() => Response> = [
@@ -499,7 +580,11 @@ describe("manual agent front-end contracts", () => {
       text: knowledgeDraft.text,
       requestId: REQUEST_ID,
     });
-    await api.publishKnowledge(knowledgeDraft.ref, commandMeta);
+    await api.publishKnowledge(
+      knowledgeDraft.documentId,
+      knowledgeDraft.ref,
+      commandMeta,
+    );
     await api.archiveKnowledge(knowledgeDraft.documentId, commandMeta);
     await expect(
       api.searchKnowledge({ text: "合成方法" }),
@@ -523,7 +608,7 @@ describe("manual agent front-end contracts", () => {
     expect(calls.map((call) => call.url)).toEqual([
       "/api/v1/agent-session",
       "/api/v1/research-knowledge",
-      `/api/v1/research-knowledge/${KNOWLEDGE_VERSION_ID}/versions`,
+      `/api/v1/research-knowledge/${knowledgeDraft.documentId}/versions`,
       `/api/v1/research-knowledge/${knowledgeDraft.documentId}/archive`,
       "/api/v1/research-knowledge/search",
       "/api/v1/planning-risk-policies",
@@ -533,6 +618,11 @@ describe("manual agent front-end contracts", () => {
     expect(importRequest.body.requestId).toBe(REQUEST_ID);
     expect(importRequest.body.title).toBe(knowledgeDraft.title);
     const publishRequest = jsonRequestDetails(calls[2]?.init);
+    expect(knowledgeDraft.documentId).not.toBe(
+      knowledgeDraft.ref.versionId,
+    );
+    expect(calls[2]?.url).toContain(knowledgeDraft.documentId);
+    expect(calls[2]?.url).not.toContain(knowledgeDraft.ref.versionId);
     expect(publishRequest.body.ref).toEqual(knowledgeDraft.ref);
     expect(publishRequest.body.expectedVersion).toBe(1);
     expect(
@@ -617,6 +707,129 @@ describe("manual agent front-end contracts", () => {
     expect(profile.planningCapital).toBe("10000");
     expect(profile.availableMargin).toBeNull();
     expect(profile.remainingDailyLoss).toBeNull();
+  });
+
+  it("rejects stale Mock archive generations and keeps the old state unchanged", async () => {
+    const api = new AgentMockApi();
+    const strategyPage = await api.listStrategies({ page: 1, pageSize: 100 });
+    const breakout = strategyPage.items.find(
+      (item) => item.name === "突破规则适配（演示）",
+    );
+    if (breakout === undefined) {
+      throw new Error("missing breakout strategy fixture");
+    }
+    const oldStrategyVersion = breakout.stateVersion;
+    const newDraft = await api.createStrategyDraft({
+      ...strategyDraftInput,
+      draftId: crypto.randomUUID(),
+      strategyId: breakout.strategyId,
+    });
+    await api.publishStrategy(newDraft.draftId, {
+      requestId: REQUEST_ID,
+      expectedVersion: newDraft.stateVersion,
+    });
+
+    await expect(
+      api.archiveStrategy(breakout.strategyId, {
+        requestId: REQUEST_ID,
+        expectedVersion: oldStrategyVersion,
+      }),
+    ).rejects.toMatchObject({ status: 409, code: "strategy_conflict" });
+    const afterReject = await api.listStrategies({ page: 1, pageSize: 100 });
+    expect(
+      afterReject.items.find(
+        (item) => item.strategyId === breakout.strategyId,
+      )?.archived,
+    ).toBe(false);
+
+    await expect(
+      api.archiveStrategy(breakout.strategyId, {
+        requestId: REQUEST_ID,
+        expectedVersion: oldStrategyVersion + 1,
+      }),
+    ).resolves.toBeUndefined();
+    const afterArchive = await api.listStrategies({ page: 1, pageSize: 100 });
+    expect(
+      afterArchive.items
+        .filter((item) => item.strategyId === breakout.strategyId)
+        .every((item) => item.archived),
+    ).toBe(true);
+
+    const knowledgePage = await api.listKnowledge({ page: 1, pageSize: 100 });
+    const published = knowledgePage.items.find(
+      (item) => item.title === "突破方法说明（演示）",
+    );
+    if (published === undefined) {
+      throw new Error("missing knowledge fixture");
+    }
+    const oldKnowledgeVersion = published.stateVersion;
+    const newKnowledge = await api.importKnowledge({
+      documentId: published.documentId,
+      title: "同文档新版本（演示）",
+      source: "合成测试资料",
+      scope: "strategy",
+      text: "同文档新版本正文。",
+      requestId: REQUEST_ID,
+    });
+    await api.publishKnowledge(
+      newKnowledge.documentId,
+      newKnowledge.ref,
+      { requestId: REQUEST_ID, expectedVersion: newKnowledge.stateVersion },
+    );
+
+    await expect(
+      api.archiveKnowledge(published.documentId, {
+        requestId: REQUEST_ID,
+        expectedVersion: oldKnowledgeVersion,
+      }),
+    ).rejects.toMatchObject({ status: 409, code: "knowledge_conflict" });
+    const knowledgeAfterReject = await api.listKnowledge({
+      page: 1,
+      pageSize: 100,
+    });
+    expect(
+      knowledgeAfterReject.items.find(
+        (item) => item.ref.versionId === published.ref.versionId,
+      )?.archived,
+    ).toBe(false);
+
+    await expect(
+      api.archiveKnowledge(published.documentId, {
+        requestId: REQUEST_ID,
+        expectedVersion: oldKnowledgeVersion + 1,
+      }),
+    ).resolves.toBeUndefined();
+  });
+
+  it("reads the authoritative planning pool generation", async () => {
+    const calls: Array<{ url: string; init: RequestInit }> = [];
+    const responses: Array<() => Response> = [
+      () => Response.json(sessionResponse()),
+      () =>
+        Response.json({
+          poolId: POOL_ID,
+          generation: 4,
+          refs: null,
+        }),
+    ];
+    const fetchImpl = vi.fn(
+      (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+        calls.push({ url: urlOf(input), init: init ?? {} });
+        const next = responses.shift();
+        if (next === undefined) {
+          return Promise.reject(new Error("unexpected extra HTTP request"));
+        }
+        return Promise.resolve(next());
+      },
+    );
+    const api = new AgentHttpApi({ fetchImpl });
+
+    await expect(api.getPlanningPool()).resolves.toMatchObject({
+      poolId: POOL_ID,
+      generation: 4,
+      refs: null,
+    });
+    expect(calls[1]?.url).toBe("/api/v1/planning-pool");
   });
 
   it("propagates a failing HTTP catalog read through Hybrid without Mock fallback", async () => {

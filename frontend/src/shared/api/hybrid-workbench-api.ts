@@ -148,10 +148,11 @@ export class HybridWorkbenchApi implements WorkbenchApi {
   }
 
   publishKnowledge(
-    ref: Parameters<AgentCatalogApi["publishKnowledge"]>[0],
-    meta: Parameters<AgentCatalogApi["publishKnowledge"]>[1],
+    documentId: string,
+    ref: Parameters<AgentCatalogApi["publishKnowledge"]>[1],
+    meta: Parameters<AgentCatalogApi["publishKnowledge"]>[2],
   ) {
-    return this.remoteApi.publishKnowledge(ref, meta);
+    return this.remoteApi.publishKnowledge(documentId, ref, meta);
   }
 
   archiveKnowledge(
@@ -165,6 +166,10 @@ export class HybridWorkbenchApi implements WorkbenchApi {
     input: Parameters<AgentCatalogApi["searchKnowledge"]>[0],
   ) {
     return this.remoteApi.searchKnowledge(input);
+  }
+
+  getPlanningPool() {
+    return this.remoteApi.getPlanningPool();
   }
 
   getPlanningProfile() {

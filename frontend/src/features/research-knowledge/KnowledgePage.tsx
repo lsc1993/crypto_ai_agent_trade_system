@@ -10,6 +10,7 @@ import type {
   KnowledgeVersion,
 } from "../../domain/knowledge";
 import { WorkbenchHttpError } from "../../shared/api/http-transport";
+import { readAllPages } from "../../shared/api/page-fetch";
 
 function statusLabel(version: KnowledgeVersion): string {
   if (version.archived) {
@@ -28,10 +29,15 @@ function safeErrorMessage(error: Error | null, fallback: string): string {
 export function KnowledgePage() {
   const api = useWorkbenchApi();
   const queryClient = useQueryClient();
+  const [page, setPage] = useState(1);
   const knowledgeQuery = useQuery({
-    queryKey: ["agent-knowledge"],
-    queryFn: () => api.listKnowledge({ page: 1, pageSize: 100 }),
+    queryKey: ["agent-knowledge", page],
+    queryFn: () => api.listKnowledge({ page, pageSize: 100 }),
   });
+  const totalPages = Math.max(
+    1,
+    Math.ceil((knowledgeQuery.data?.total ?? 0) / 100),
+  );
   const capabilitiesQuery = useQuery({
     queryKey: ["agent-capabilities"],
     queryFn: () => api.getAgentCapabilities(),
@@ -43,6 +49,9 @@ export function KnowledgePage() {
   const [scope, setScope] = useState("strategy");
   const [text, setText] = useState("");
   const [hits, setHits] = useState<KnowledgeHit[] | null>(null);
+  // 生产公开目录只返回已发布版本，导入响应是当前页面唯一能拿到草稿版本的来源。
+  // 保留到发布成功或页面刷新；刷新后需重新导入（当前 C8.1 无草稿列表端点）。
+  const [localDrafts, setLocalDrafts] = useState<KnowledgeVersion[]>([]);
 
   const searchMutation = useMutation({
     mutationFn: (input: { text: string; scope: string }) =>
@@ -63,7 +72,13 @@ export function KnowledgePage() {
         text,
         requestId: crypto.randomUUID(),
       }),
-    onSuccess: () => {
+    onSuccess: (draft) => {
+      setLocalDrafts((current) => [
+        draft,
+        ...current.filter(
+          (version) => version.ref.versionId !== draft.ref.versionId,
+        ),
+      ]);
       setTitle("");
       setSource("");
       setText("");
@@ -72,21 +87,28 @@ export function KnowledgePage() {
   });
   const publishMutation = useMutation({
     mutationFn: (version: KnowledgeVersion) =>
-      api.publishKnowledge(version.ref, {
+      api.publishKnowledge(version.documentId, version.ref, {
         requestId: crypto.randomUUID(),
         expectedVersion: version.stateVersion,
       }),
-    onSuccess: () => {
+    onSuccess: (published) => {
+      setLocalDrafts((current) =>
+        current.filter(
+          (version) => version.ref.versionId !== published.ref.versionId,
+        ),
+      );
       void queryClient.invalidateQueries({ queryKey: ["agent-knowledge"] });
     },
   });
   const archiveMutation = useMutation({
-    mutationFn: (version: KnowledgeVersion) => {
-      // 归档按文档级代次 CAS；列表只暴露版本代次，取同文档最大已知值。
-      const knownVersions =
-        knowledgeQuery.data?.items.filter(
-          (item) => item.documentId === version.documentId,
-        ) ?? [];
+    mutationFn: async (version: KnowledgeVersion) => {
+      // 归档按文档级代次 CAS；单页可能缺少同文档其他版本，归档前读取全部页。
+      const allVersions = await readAllPages((query) =>
+        api.listKnowledge(query),
+      );
+      const knownVersions = allVersions.filter(
+        (item) => item.documentId === version.documentId,
+      );
       const expectedVersion = Math.max(
         ...knownVersions.map((item) => item.stateVersion),
         version.stateVersion,
@@ -248,8 +270,34 @@ export function KnowledgePage() {
         </section>
       </div>
 
+      {localDrafts.length > 0 ? (
+        <section className="agent-panel" aria-label="待发布草稿">
+          <h2>待发布草稿（本页导入）</h2>
+          <p className="agent-card__meta">
+            公开目录只返回已发布版本；本次导入的草稿仅保留在当前页面会话，
+            刷新后需重新导入或使用后续后端草稿入口。发布后才会进入公开目录和检索。
+          </p>
+          <div className="agent-card-grid">
+            {localDrafts.map((version) => (
+              <KnowledgeCard
+                key={`${version.documentId}:${version.ref.versionId}`}
+                version={version}
+                canPublish
+                canArchive={false}
+                publishPending={publishMutation.isPending}
+                onPublish={() => publishMutation.mutate(version)}
+                onArchive={() => undefined}
+              />
+            ))}
+          </div>
+        </section>
+      ) : null}
+
       <section className="agent-panel" aria-label="知识版本目录">
-        <h2>版本目录</h2>
+        <h2>公开版本目录</h2>
+        <p className="agent-card__meta">
+          只显示已发布版本；草稿不会出现在公开目录或检索结果中。
+        </p>
         {knowledgeQuery.isPending ? <PageState state="loading" /> : null}
         {knowledgeQuery.isError ? (
           <PageState
@@ -263,68 +311,122 @@ export function KnowledgePage() {
           </p>
         ) : null}
         {knowledgeQuery.isSuccess && knowledgeQuery.data.items.length === 0 ? (
-          <PageState state="empty" message="尚未导入知识文档。" />
+          <PageState
+            state="empty"
+            message="尚未发布任何知识版本；本页导入的草稿可在上方发布。"
+          />
         ) : null}
         {knowledgeQuery.isSuccess && knowledgeQuery.data.items.length > 0 ? (
           <div className="agent-card-grid">
             {knowledgeQuery.data.items.map((version) => (
-              <article
-                aria-label={version.title}
-                className="agent-card"
+              <KnowledgeCard
                 key={`${version.documentId}:${version.ref.versionId}`}
-              >
-                <header className="agent-card__header">
-                  <div>
-                    <h3>{version.title}</h3>
-                    <p className="agent-card__meta">
-                      来源：{version.source} · 范围：{version.scope}
-                    </p>
-                  </div>
-                  <span
-                    className={
-                      version.archived
-                        ? "agent-badge agent-badge--muted"
-                        : "agent-badge"
-                    }
-                  >
-                    {statusLabel(version)}
-                  </span>
-                </header>
-                <p className="agent-card__meta">
-                  版本 {version.ref.versionId.slice(0, 8)}… · 首次可得{" "}
-                  {version.firstAvailableAt}
-                </p>
-                <p className="agent-card__meta">
-                  发布时间：{version.publishedAt ?? "未发布"} · 分块{" "}
-                  {version.chunkCount}
-                </p>
-                <div className="agent-card__actions">
-                  {!version.archived && version.status === "draft" ? (
-                    <button
-                      className="secondary-action"
-                      disabled={publishMutation.isPending}
-                      type="button"
-                      onClick={() => publishMutation.mutate(version)}
-                    >
-                      发布
-                    </button>
-                  ) : null}
-                  {!version.archived ? (
-                    <button
-                      className="secondary-action"
-                      disabled={archiveMutation.isPending}
-                      type="button"
-                      onClick={() => archiveMutation.mutate(version)}
-                    >
-                      停用
-                    </button>
-                  ) : null}
-                </div>
-              </article>
+                version={version}
+                canPublish={false}
+                canArchive={!version.archived}
+                publishPending={publishMutation.isPending}
+                onPublish={() => undefined}
+                onArchive={() => archiveMutation.mutate(version)}
+              />
             ))}
           </div>
         ) : null}
+        {knowledgeQuery.isSuccess && knowledgeQuery.data.total > 100 ? (
+          <nav aria-label="知识目录分页" className="agent-pagination">
+            <button
+              className="secondary-action"
+              disabled={page <= 1}
+              type="button"
+              onClick={() => setPage((current) => Math.max(1, current - 1))}
+            >
+              上一页
+            </button>
+            <span>
+              第 {page} / {totalPages} 页 · 共 {knowledgeQuery.data.total}{" "}
+              个已发布版本
+            </span>
+            <button
+              className="secondary-action"
+              disabled={page >= totalPages}
+              type="button"
+              onClick={() =>
+                setPage((current) => Math.min(totalPages, current + 1))
+              }
+            >
+              下一页
+            </button>
+          </nav>
+        ) : null}
       </section>
     </section>
+  );
+}
+
+interface KnowledgeCardProps {
+  version: KnowledgeVersion;
+  canPublish: boolean;
+  canArchive: boolean;
+  publishPending: boolean;
+  onPublish: () => void;
+  onArchive: () => void;
+}
+
+function KnowledgeCard({
+  version,
+  canPublish,
+  canArchive,
+  publishPending,
+  onPublish,
+  onArchive,
+}: KnowledgeCardProps) {
+  return (
+    <article aria-label={version.title} className="agent-card">
+      <header className="agent-card__header">
+        <div>
+          <h3>{version.title}</h3>
+          <p className="agent-card__meta">
+            来源：{version.source} · 范围：{version.scope}
+          </p>
+        </div>
+        <span
+          className={
+            version.archived
+              ? "agent-badge agent-badge--muted"
+              : "agent-badge"
+          }
+        >
+          {statusLabel(version)}
+        </span>
+      </header>
+      <p className="agent-card__meta">
+        版本 {version.ref.versionId.slice(0, 8)}… · 首次可得{" "}
+        {version.firstAvailableAt}
+      </p>
+      <p className="agent-card__meta">
+        发布时间：{version.publishedAt ?? "未发布"} · 分块{" "}
+        {version.chunkCount}
+      </p>
+      <div className="agent-card__actions">
+        {canPublish && !version.archived && version.status === "draft" ? (
+          <button
+            className="secondary-action"
+            disabled={publishPending}
+            type="button"
+            onClick={onPublish}
+          >
+            发布
+          </button>
+        ) : null}
+        {canArchive && !version.archived ? (
+          <button
+            className="secondary-action"
+            type="button"
+            onClick={onArchive}
+          >
+            停用
+          </button>
+        ) : null}
+      </div>
+    </article>
   );
 }
