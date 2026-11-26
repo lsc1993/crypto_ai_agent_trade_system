@@ -3,9 +3,9 @@
 # 不读取私有账户、订单、费率和保证金；报价引用是本次公开观测的确定性引用，不是成交保证。
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
-from typing import cast
+from typing import Protocol, cast
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from app.agent_runs.attempts import (
@@ -18,8 +18,10 @@ from app.agent_runs.budget import BudgetLedger
 from app.agent_runs.contracts import AgentRunError
 from app.agent_runs.ports import AgentRunReader
 from app.agent_runs.segments import ExecutionContext
-from app.market.contracts import MarketTimeframe, PublicPriceQuote
-from app.market.gateway import PublicMarketGateway
+from app.market.contracts import (
+    MarketDataUnavailableError,
+    PublicPriceQuote,
+)
 from app.market.symbols import ResearchSymbol
 from app.research.evidence import EvidenceUnavailableError
 from app.research.strategies.contracts import PriceCandidate
@@ -34,9 +36,16 @@ from app.shared.agent_types import (
 from app.trade_planning.contracts import PlanningQuote
 from app.trade_planning.service import PlanningServiceError
 
-# 用于观察当前价格的最小周期；规划不依赖 K 线结构，只使用摘要最新价。
-QUOTE_TIMEFRAME = MarketTimeframe.H1
+# 规划报价的短有效期；只使用单端点最新价，不读取 K 线结构。
 QUOTE_VALIDITY = timedelta(seconds=60)
+# 传输超时/连接失败无法确定上游是否已处理请求；账本只能记为 unknown。
+# 其余公开行情错误（3xx/4xx/5xx、响应内容无效）表示已收到上游响应，应记为 failed。
+_AMBIGUOUS_QUOTE_ERROR_CODES = frozenset({"market_data_timeout", "market_data_unavailable"})
+
+
+# 规划报价网关的窄协议：只允许单端点 get_quote，不能用聚合 get_market 替代。
+class SingleEndpointQuoteGateway(Protocol):
+    async def get_quote(self, symbol: ResearchSymbol) -> PublicPriceQuote: ...
 
 
 # 候选读取：重新执行当前策略的确定性评估，从候选集合中按稳定 ID 取出精确候选。
@@ -85,10 +94,14 @@ class PublicMarketPlanningQuoteSource:
     def __init__(
         self,
         *,
-        market: PublicMarketGateway,
+        market: SingleEndpointQuoteGateway,
         budget: BudgetLedger | None = None,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
+        # 构造时 fail-closed：旧网关没有 get_quote 时不能退化为聚合读取，
+        # 否则一次预算调用可能对应多次 HTTP，破坏逐请求结算口径。
+        if not callable(getattr(market, "get_quote", None)):
+            raise ValueError("规划报价网关必须提供单端点 get_quote")
         self._market = market
         self._budget = budget
         self._clock = clock or (lambda: datetime.now(UTC))
@@ -125,24 +138,30 @@ class PublicMarketPlanningQuoteSource:
                 )
                 raise
         try:
-            quote_loader: Callable[[ResearchSymbol], Awaitable[PublicPriceQuote]] | None = getattr(
-                self._market,
-                "get_quote",
-                None,
-            )
-            if callable(quote_loader):
-                # 生产网关的单端点报价恰好一次 HTTP；预算只预留一次，冷缓存也不会
-                # 像摘要+K线那样放大成多个请求。
-                quote = await quote_loader(product.symbol)
-                price = quote.price
-                observed_at = require_utc(quote.observed_at)
-                source = quote.source
-            else:
-                # 兼容未实现单端点报价的测试/旧网关；生产装配始终走上面的单端点分支。
-                detail = await self._market.get_market(product.symbol, (QUOTE_TIMEFRAME,))
-                price = detail.summary.price
-                observed_at = require_utc(detail.summary.freshness.observed_at)
-                source = detail.summary.freshness.source
+            # 生产网关的单端点报价恰好一次 HTTP；预算只预留一次，冷缓存也不会
+            # 像摘要+K线那样放大成多个请求。端口在构造时已拒绝缺少 get_quote 的网关。
+            quote = await self._market.get_quote(product.symbol)
+            price = quote.price
+            observed_at = require_utc(quote.observed_at)
+            source = quote.source
+        except MarketDataUnavailableError as error:
+            if attempt is not None:
+                if error.response_received or error.code not in _AMBIGUOUS_QUOTE_ERROR_CODES:
+                    # 已收到明确 3xx/4xx/5xx 或响应内容无效：属于已知失败，不记为未知。
+                    await self._settle_quote(
+                        context,
+                        attempt.attempt_id,
+                        AttemptStatus.FAILED,
+                        "planning_quote_failed",
+                    )
+                else:
+                    await self._settle_quote(
+                        context,
+                        attempt.attempt_id,
+                        AttemptStatus.UNKNOWN,
+                        "planning_quote_outcome_unknown",
+                    )
+            raise
         except AgentRunError:
             raise
         except Exception:
@@ -214,5 +233,6 @@ class PublicMarketPlanningQuoteSource:
 __all__ = [
     "QUOTE_VALIDITY",
     "PublicMarketPlanningQuoteSource",
+    "SingleEndpointQuoteGateway",
     "StrategyPlanningCandidateSource",
 ]

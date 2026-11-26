@@ -221,7 +221,11 @@ class BinanceUsdmPublicMarketGateway:
         fetched_at = self._now()
         observed_at = _timestamp(row, "closeTime")
         if observed_at > fetched_at:
-            raise MarketDataUnavailableError("market_data_invalid_response", "公开报价时间来自未来")
+            raise MarketDataUnavailableError(
+                "market_data_invalid_response",
+                "公开报价时间来自未来",
+                response_received=True,
+            )
         return PublicPriceQuote(
             price=_decimal(row, "lastPrice"),
             observed_at=observed_at,
@@ -525,6 +529,7 @@ class BinanceUsdmPublicMarketGateway:
                     raise MarketDataUnavailableError(
                         "market_data_rate_limited",
                         "公开行情请求受到限流",
+                        response_received=True,
                     )
                 await self._sleep(retry_after)
                 continue
@@ -533,6 +538,7 @@ class BinanceUsdmPublicMarketGateway:
                     raise MarketDataUnavailableError(
                         "market_data_unavailable",
                         "公开行情服务不可用",
+                        response_received=True,
                     )
                 await self._sleep(0)
                 continue
@@ -540,11 +546,13 @@ class BinanceUsdmPublicMarketGateway:
                 raise MarketDataUnavailableError(
                     "market_data_upstream_rejected",
                     "公开行情请求被上游拒绝",
+                    response_received=True,
                 )
             if status_code >= 300:
                 raise MarketDataUnavailableError(
                     "market_data_upstream_rejected",
                     "公开行情请求被上游重定向",
+                    response_received=True,
                 )
             try:
                 return cast(object, json.loads(response_body))
@@ -552,6 +560,7 @@ class BinanceUsdmPublicMarketGateway:
                 raise MarketDataUnavailableError(
                     "market_data_invalid_response",
                     "公开行情响应不是有效 JSON",
+                    response_received=True,
                 ) from error
 
         raise AssertionError("公开市场数据重试流程未返回结果")
@@ -824,6 +833,7 @@ async def _read_bounded_body(response: httpx.Response) -> bytes:
             raise MarketDataUnavailableError(
                 "market_data_response_too_large",
                 "公开行情响应超过大小上限",
+                response_received=True,
             )
         chunks.append(chunk)
     return b"".join(chunks)
@@ -840,4 +850,5 @@ def _validate_public_response_boundary(response: httpx.Response, path: str) -> N
         raise MarketDataUnavailableError(
             "market_data_invalid_response",
             "公开行情响应来自意外地址",
+            response_received=True,
         )

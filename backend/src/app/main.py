@@ -463,6 +463,64 @@ async def _mcp_endpoint_ready(port: int, *, timeout: float = 1.0) -> bool:
                 pass
 
 
+# lifespan 启动时 uvicorn 尚未监听宿主端口；一次失败不能固化为 mcp_unreachable。
+# 后台探测在开始接受连接后刷新状态，并在临时不可达恢复后重新报告可用。
+# 启动窗口内使用短间隔快速确认监听；之后回落到常规周期，避免长期高频轮询。
+_MCP_PROBE_INTERVAL_SECONDS = 0.5
+_MCP_PROBE_FAST_INTERVAL_SECONDS = 0.05
+_MCP_PROBE_FAST_ATTEMPTS = 20
+
+
+# 返回带 MCP 可用性标记的新组件；只增删固定原因，不改写其他可用性事实。
+def _with_mcp_availability(
+    components: InteractiveComponents,
+    *,
+    available: bool,
+) -> InteractiveComponents:
+    reasons = tuple(
+        reason for reason in components.unavailable_reasons if reason != "mcp_unreachable"
+    )
+    if available:
+        return replace(components, mcp_available=True, unavailable_reasons=reasons)
+    return replace(
+        components,
+        mcp_available=False,
+        unavailable_reasons=(*reasons, "mcp_unreachable"),
+    )
+
+
+# 原子替换 app.state 中的组件引用；能力路由每次请求都会重新读取该 state。
+def _set_mcp_availability(app: FastAPI, *, available: bool) -> None:
+    current = getattr(app.state, "interactive_components", None)
+    if not isinstance(current, InteractiveComponents):
+        return
+    updated = _with_mcp_availability(current, available=available)
+    if updated != current:
+        app.state.interactive_components = updated
+
+
+# 后台探测循环；stop 由 lifespan 关闭时触发，避免任务泄漏或关闭后继续连接。
+async def _watch_mcp_availability(
+    app: FastAPI,
+    port: int,
+    stop: asyncio.Event,
+) -> None:
+    attempts = 0
+    while not stop.is_set():
+        ready = await _mcp_endpoint_ready(port)
+        _set_mcp_availability(app, available=ready)
+        attempts += 1
+        interval = (
+            _MCP_PROBE_FAST_INTERVAL_SECONDS
+            if not ready and attempts <= _MCP_PROBE_FAST_ATTEMPTS
+            else _MCP_PROBE_INTERVAL_SECONDS
+        )
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=interval)
+        except TimeoutError:
+            continue
+
+
 def create_app(
     market_gateway: PublicMarketGateway | None = None,
     market_research_reader: PersistedMarketReader | None = None,
@@ -810,6 +868,7 @@ def create_app(
         stop_sync = asyncio.Event()
         stop_plan = asyncio.Event()
         stop_interactive = asyncio.Event()
+        stop_mcp_probe = asyncio.Event()
         plan_task = (
             None
             if technical_plan_worker is None
@@ -821,6 +880,7 @@ def create_app(
             else asyncio.create_task(symbol_sync_worker.run_forever(stop_sync))
         )
         interactive_task: asyncio.Task[None] | None = None
+        mcp_probe_task: asyncio.Task[None] | None = None
         interactive_lifespan = None
         built_components = interactive_components
         try:
@@ -847,18 +907,21 @@ def create_app(
                 built_components is not None
                 and interactive_mcp_runtime is not None
                 and built_components.mcp_available
-                and not await _mcp_endpoint_ready(settings.agent_internal_api_port)
             ):
-                # 登记端口与宿主监听端口不一致/不可达时 fail-closed，不报告 MCP 可用。
-                built_components = replace(
+                # 此时 uvicorn 尚未开始监听宿主端口，不能把一次连接失败固化为
+                # mcp_unreachable。先 fail-closed 标记不可用，再由后台探测在监听后刷新。
+                built_components = _with_mcp_availability(
                     built_components,
-                    mcp_available=False,
-                    unavailable_reasons=(
-                        *built_components.unavailable_reasons,
-                        "mcp_unreachable",
-                    ),
+                    available=False,
                 )
                 app.state.interactive_components = built_components
+                mcp_probe_task = asyncio.create_task(
+                    _watch_mcp_availability(
+                        app,
+                        settings.agent_internal_api_port,
+                        stop_mcp_probe,
+                    )
+                )
             if built_components is not None and built_components.worker is not None:
                 interactive_task = asyncio.create_task(
                     built_components.worker.run_forever(stop_interactive)
@@ -875,6 +938,11 @@ def create_app(
             else:
                 yield
         finally:
+            # 先停止 MCP 后台探测，避免关闭过程中继续连接宿主端口。
+            stop_mcp_probe.set()
+            if mcp_probe_task is not None:
+                mcp_probe_task.cancel()
+                await asyncio.gather(mcp_probe_task, return_exceptions=True)
             # 交互式 worker 先协作停止；超时后取消并等待，随后关闭 MCP lifespan 与客户端。
             stop_interactive.set()
             if interactive_task is not None:

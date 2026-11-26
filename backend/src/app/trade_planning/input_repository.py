@@ -37,6 +37,14 @@ class CurrentPlanningInputs:
     costs: CostAssumptions | None
 
 
+# 单次事务的池/资料投影；pool=None 表示尚无池，current=None 表示有池但尚无资料。
+# 服务层用同一对象同时生成顶层代次和 refs，避免两次读取之间补齐资料造成混合快照。
+@dataclass(frozen=True)
+class CurrentPlanningView:
+    pool: PlanningPool | None
+    current: CurrentPlanningInputs | None
+
+
 # 公开规则读取端口：输入固定产品键，输出带来源、观测时刻和有效期的规则快照。
 class PublicRuleReader(Protocol):
     async def load(self, product: ProductKey) -> VenueRuleSnapshot: ...
@@ -95,6 +103,11 @@ class PlanningInputRepository(Protocol):
         workspace_id: UUID,
     ) -> CurrentPlanningInputs | None: ...
 
+    async def resolve_current_view(
+        self,
+        workspace_id: UUID,
+    ) -> CurrentPlanningView: ...
+
     async def get_profile(
         self,
         workspace_id: UUID,
@@ -122,6 +135,7 @@ class PlanningInputRepository(Protocol):
 
 __all__ = [
     "CurrentPlanningInputs",
+    "CurrentPlanningView",
     "PlanningInputRepository",
     "PlanningPool",
     "PublicRuleReader",

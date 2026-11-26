@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.agent.interactive.adapters.planning_ports import (
     PublicMarketPlanningQuoteSource,
+    SingleEndpointQuoteGateway,
     StrategyPlanningCandidateSource,
 )
 from app.agent.interactive.adapters.research_evidence import (
@@ -204,7 +205,7 @@ async def build_interactive_components(
             strategies=strategy_service,
         ),
         quote_source=PublicMarketPlanningQuoteSource(
-            market=market,
+            market=cast(SingleEndpointQuoteGateway, market),
             budget=budget,
             clock=clock,
         ),

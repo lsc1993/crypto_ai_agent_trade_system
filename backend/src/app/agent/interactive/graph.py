@@ -452,6 +452,64 @@ def _resume_plan_review(
     return _terminal(scope, SegmentOutcomeKind.COMPLETED, reason, refs=refs)
 
 
+# 是否存在尚未应用的用户留言；协调器在等待/终态提交时因此把片段重排为 messages_pending。
+def _messages_pending(scope: _RunScope) -> bool:
+    snapshot = scope.snapshot
+    return snapshot is not None and snapshot.received_message_seq > snapshot.applied_message_seq
+
+
+# 构建 prepare 阶段的基础上下文：冻结证据，读取到 received 水位，并把新留言作为必含块。
+# 只有上下文构建成功且 manifest 已包含这些留言后，才推进 applied 水位；推进失败必须对
+# 调用方可见，不能把“已记录但仍未应用”的留言伪装成已处理。
+async def _prepare_initial_context(scope: _RunScope) -> dict[str, object] | None:
+    deps = scope.dependencies
+    snapshot = scope.snapshot
+    assert snapshot is not None
+    status = await deps.budget.status(scope.context.fence)
+    if _activity_exhausted(scope, status):
+        raise AgentRunError("budget_exhausted")
+    evidence = await deps.evidence.freeze(scope.context)
+    scope.evidence = evidence
+    # T14 工具/产物端口通过 ExecutionContext.evidence_epoch 读取同一冻结证据；
+    # 仅把 epoch 放在局部 scope 会让后续工具指纹/产物校验看不到证据。
+    scope.context = scope.context.model_copy(update={"evidence_epoch": evidence})
+    target_seq = snapshot.received_message_seq
+    base = await deps.contexts.build(
+        scope.context,
+        evidence,
+        applied_seq=target_seq,
+    )
+    if target_seq > snapshot.applied_message_seq:
+        messages = deps.messages
+        if messages is None:
+            # 无法推进水位时不能用 DEGRADED 让协调器无限 messages_pending 重排。
+            return _terminal(scope, SegmentOutcomeKind.FAILED, "messages_pending")
+        applied = await messages.mark_applied(scope.context.fence, target_seq)
+        if applied.revision != scope.context.fence.revision:
+            raise AgentRunError("run_state_conflict")
+        scope.snapshot = applied
+        scope.applied_seq = applied.applied_message_seq
+    scope.base_context = base
+    return None
+
+
+# 确定性提前返回分支（显式重验、关闭规划、已回答 AP-01）离开 prepare 前先应用留言。
+# 若存在留言却无法构建/应用上下文，调用方会按“仍有未应用留言”终结任务，避免提交阶段
+# 反复 requeue 同一片段、重复追加检查版本或永久阻塞。
+async def _apply_pending_messages(scope: _RunScope) -> dict[str, object] | None:
+    if not _messages_pending(scope):
+        return None
+    return await _prepare_initial_context(scope)
+
+
+# 需要降级时先应用留言；应用成功才能让协调器看到 applied==received 并真正终结任务。
+async def _degrade_after_pending(scope: _RunScope, reason: str) -> dict[str, object]:
+    stopped = await _apply_pending_messages(scope)
+    if stopped is not None:
+        return stopped
+    return _terminal(scope, SegmentOutcomeKind.DEGRADED, reason)
+
+
 # 根节点 PREPARE：确认当前快照，冻结/复用证据并构建初始上下文，不调用模型或工具。
 async def _prepare(state: InteractiveGraphState) -> dict[str, object]:
     _ = state
@@ -471,79 +529,48 @@ async def _prepare(state: InteractiveGraphState) -> dict[str, object]:
         scope.snapshot = snapshot
         scope.applied_seq = snapshot.applied_message_seq
         # 显式重验是确定性任务：不冻结新证据、不调用模型，只追加计划检查版本。
+        # 等待期间到达的留言必须先应用，否则提交阶段会 messages_pending 重排并再次重验。
         if snapshot.input.revalidate_plan_id is not None:
-            return await _revalidate_plan(scope, snapshot)
-        # 计划旗标关闭时，旧任务即使带 planning refs 也不能继续构建/恢复 AP-01。
+            stopped = await _apply_pending_messages(scope)
+            if stopped is not None:
+                return stopped
+            return await _revalidate_plan(scope, scope.snapshot)
+        # 计划旗标关闭时，旧任务即使带 planning refs 也不能继续构建/恢复 AP-01；
+        # 但留言不能在降级路径被静默跳过，否则协调器会因 messages_pending 无限重排。
         if deps.plan_reviews is None and snapshot.input.planning is not None:
+            stopped = await _apply_pending_messages(scope)
+            if stopped is not None:
+                return stopped
             return _terminal(scope, SegmentOutcomeKind.DEGRADED, "manual_planning_disabled")
         # AP-01 已响应后任务会被重新排队；必须在任何模型调用前恢复并原子提交采纳提案，
         # 不能把用户决定当成新的自由研究目标再次付费推理。
-        answered_resume: AnsweredPlanReview | None = None
         if deps.plan_reviews is not None:
             try:
                 answered = await deps.plan_reviews.answered_for(scope.context)
             except AnalysisStagingError as error:
-                return _terminal(
+                return await _degrade_after_pending(
                     scope,
-                    SegmentOutcomeKind.DEGRADED,
                     _safe_reason(error.code, "plan_review_material_invalid"),
                 )
             except AgentRunError:
                 raise
             except Exception:
-                return _terminal(scope, SegmentOutcomeKind.DEGRADED, "plan_review_unavailable")
+                return await _degrade_after_pending(scope, "plan_review_unavailable")
             if answered is not None:
-                if snapshot.received_message_seq > snapshot.applied_message_seq:
-                    # 等待审核期间的新留言必须先构建进上下文并成功应用，才能恢复 AP-01；
-                    # 这里不调用模型，但审计 manifest 明确包含本次留言，不能静默丢弃。
-                    answered_resume = answered
-                else:
-                    return _resume_plan_review(scope, answered)
-        status = await deps.budget.status(scope.context.fence)
-        if _activity_exhausted(scope, status):
-            return _terminal(scope, SegmentOutcomeKind.DEGRADED, "budget_exhausted")
-        evidence = await deps.evidence.freeze(scope.context)
-        scope.evidence = evidence
-        # T14 工具/产物端口通过 ExecutionContext.evidence_epoch 读取同一冻结证据；
-        # 仅把 epoch 放在局部 scope 会让后续工具指纹/产物校验看不到证据。
-        scope.context = scope.context.model_copy(update={"evidence_epoch": evidence})
-        # 上下文构建读取到 received 水位，并把本次新留言作为必含块；只有构建成功且
-        # manifest 已包含这些留言后，才在同一 prepare 阶段持久化 applied 水位。
-        target_seq = snapshot.received_message_seq
-        base = await deps.contexts.build(
-            scope.context,
-            evidence,
-            applied_seq=target_seq,
-        )
-        if target_seq > snapshot.applied_message_seq:
-            messages = deps.messages
-            if messages is None:
-                # 无法推进水位时不能用 DEGRADED 让协调器无限 messages_pending 重排。
-                return _terminal(scope, SegmentOutcomeKind.FAILED, "messages_pending")
-            try:
-                applied = await messages.mark_applied(scope.context.fence, target_seq)
-            except AgentRunError as error:
-                if error.code == "run_cancelling":
-                    return _terminal(scope, SegmentOutcomeKind.CANCELLED, "user_cancelled")
-                if error.code in {"lease_lost", "run_state_conflict"}:
-                    raise
-                return _terminal(
-                    scope,
-                    SegmentOutcomeKind.DEGRADED,
-                    _safe_reason(error.code, "messages_pending"),
-                )
-            if applied.revision != scope.context.fence.revision:
-                raise AgentRunError("run_state_conflict")
-            scope.snapshot = applied
-            scope.applied_seq = applied.applied_message_seq
-        scope.base_context = base
-        if answered_resume is not None:
-            # 留言已进入本次上下文并完成应用；现在恢复用户已作出的 AP-01 决定。
-            return _resume_plan_review(scope, answered_resume)
+                # 等待审核期间的新留言必须先进入上下文并成功应用，才能恢复 AP-01；
+                # 不调用模型，但审计 manifest 明确包含本次留言，不能静默丢弃。
+                stopped = await _apply_pending_messages(scope)
+                if stopped is not None:
+                    return stopped
+                return _resume_plan_review(scope, answered)
+        stopped = await _prepare_initial_context(scope)
+        if stopped is not None:
+            return stopped
     except EvidenceUnavailableError as error:
+        # 有未应用留言时 DEGRADED 会被协调器重排；只有应用成功后才可能真正终结。
         return _terminal(
             scope,
-            SegmentOutcomeKind.DEGRADED,
+            SegmentOutcomeKind.FAILED if _messages_pending(scope) else SegmentOutcomeKind.DEGRADED,
             _safe_reason(error.code, "evidence_unavailable"),
         )
     except ContextBuildError as error:
@@ -551,15 +578,11 @@ async def _prepare(state: InteractiveGraphState) -> dict[str, object]:
             return _terminal(scope, SegmentOutcomeKind.CANCELLED, "user_cancelled")
         if error.code == "run_state_conflict":
             raise AgentRunError("run_state_conflict") from error
-        if error.code == "context_budget_exceeded":
-            current = scope.snapshot
-            if current is not None and current.received_message_seq > current.applied_message_seq:
-                # 新留言无法作为必含块放入上下文时，不能持久化应用水位；以 FAILED 终结
-                # 避免协调器因 messages_pending 无限重排。
-                return _terminal(scope, SegmentOutcomeKind.FAILED, "context_budget_exceeded")
+        # 新留言无法作为必含块进入上下文时不能推进水位；DEGRADED 会让协调器按
+        # messages_pending 无限重排，因此有未应用留言时以 FAILED 终结。
         return _terminal(
             scope,
-            SegmentOutcomeKind.DEGRADED,
+            SegmentOutcomeKind.FAILED if _messages_pending(scope) else SegmentOutcomeKind.DEGRADED,
             _safe_reason(error.code, "context_unavailable"),
         )
     except AgentRunError as error:
@@ -567,15 +590,15 @@ async def _prepare(state: InteractiveGraphState) -> dict[str, object]:
             return _terminal(scope, SegmentOutcomeKind.CANCELLED, "user_cancelled")
         if error.code in {"lease_lost", "run_state_conflict"}:
             raise
-        if error.code == "budget_exhausted":
-            return _terminal(scope, SegmentOutcomeKind.DEGRADED, "budget_exhausted")
         if error.code in {"storage_unavailable", "integrity_violation", "step_conflict"}:
             raise
-        return _terminal(
-            scope,
-            SegmentOutcomeKind.DEGRADED,
-            _safe_reason(error.code, "evidence_unavailable"),
+        # 同 ContextBuildError：未应用留言存在时 DEGRADED 无法终结，必须显式失败。
+        kind = (
+            SegmentOutcomeKind.FAILED if _messages_pending(scope) else SegmentOutcomeKind.DEGRADED
         )
+        if error.code == "budget_exhausted":
+            return _terminal(scope, kind, "budget_exhausted")
+        return _terminal(scope, kind, _safe_reason(error.code, "evidence_unavailable"))
     return {
         "phase": GraphPhase.DECIDE,
         "applied_seq": scope.applied_seq,

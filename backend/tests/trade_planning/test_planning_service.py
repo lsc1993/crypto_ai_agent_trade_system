@@ -34,6 +34,7 @@ from app.trade_planning.contracts import (
 )
 from app.trade_planning.input_repository import (
     CurrentPlanningInputs,
+    CurrentPlanningView,
     PlanningInputRepository,
     PlanningPool,
 )
@@ -125,6 +126,13 @@ class StaticInputRepository:
             policy=self.policy,
             venue_rules=self.rules,
             costs=self.costs,
+        )
+
+    async def resolve_current_view(self, workspace_id: UUID) -> CurrentPlanningView:
+        current = await self.resolve_current(workspace_id)
+        return CurrentPlanningView(
+            pool=None if current is None else current.pool,
+            current=current,
         )
 
 
@@ -289,6 +297,109 @@ async def test_pool_and_refs_share_one_consistent_current_read() -> None:
     assert inputs.pool_reads == 0
     assert pool is not None and refs is not None
     assert refs.pool_generation == pool.generation
+
+
+# 只提供单次视图读的仓储替身；get_pool 若被调用会暴露第二次读取。
+@dataclass
+class ViewInputRepository:
+    view: CurrentPlanningView
+    view_reads: int = 0
+    pool_reads: int = 0
+
+    async def resolve_current_view(self, workspace_id: UUID) -> CurrentPlanningView:
+        _ = workspace_id
+        self.view_reads += 1
+        return self.view
+
+    async def get_pool(self, workspace_id: UUID) -> PlanningPool | None:
+        _ = workspace_id
+        self.pool_reads += 1
+        return None
+
+
+@pytest.mark.asyncio
+async def test_pool_and_refs_express_no_pool_pool_without_profile_and_complete() -> None:
+    workspace = uuid4()
+    no_pool = ViewInputRepository(CurrentPlanningView(pool=None, current=None))
+    no_pool_service = PlanningInputService(
+        cast(PlanningInputRepository, no_pool),
+        clock=lambda: NOW,
+    )
+    assert await no_pool_service.get_pool_and_refs(workspace) == (None, None)
+    assert no_pool.view_reads == 1
+    assert no_pool.pool_reads == 0
+
+    _, request = _inputs()
+    pool = PlanningPool(
+        pool_id=request.profile.pool_id,
+        workspace_id=workspace,
+        generation=request.refs.pool_generation,
+    )
+    without_profile = ViewInputRepository(CurrentPlanningView(pool=pool, current=None))
+    without_profile_service = PlanningInputService(
+        cast(PlanningInputRepository, without_profile),
+        clock=lambda: NOW,
+    )
+    assert await without_profile_service.get_pool_and_refs(workspace) == (pool, None)
+    assert without_profile.view_reads == 1
+    assert without_profile.pool_reads == 0
+
+    complete = CurrentPlanningInputs(
+        pool=pool,
+        profile=request.profile,
+        policy=request.policy,
+        venue_rules=request.rules,
+        costs=request.costs,
+    )
+    complete_repo = ViewInputRepository(CurrentPlanningView(pool=pool, current=complete))
+    complete_service = PlanningInputService(
+        cast(PlanningInputRepository, complete_repo),
+        clock=lambda: NOW,
+    )
+    complete_pool, refs = await complete_service.get_pool_and_refs(workspace)
+    assert complete_pool is pool
+    assert refs is not None
+    assert refs.profile == request.profile.ref
+    assert refs.pool_generation == pool.generation
+    assert complete_repo.view_reads == 1
+    assert complete_repo.pool_reads == 0
+
+
+@pytest.mark.asyncio
+async def test_pool_and_refs_read_a_profile_completed_during_interleaving_once() -> None:
+    # 模拟“第一次读取尚无 profile，随后资料补齐”的交错：服务只使用一次视图读取，
+    # 已补齐的响应同时携带新代次与完整 refs，不会出现新 gen + 旧空 refs。
+    workspace = uuid4()
+    _, request = _inputs()
+    pool = PlanningPool(
+        pool_id=request.profile.pool_id,
+        workspace_id=workspace,
+        generation=request.refs.pool_generation,
+    )
+    repository = ViewInputRepository(CurrentPlanningView(pool=pool, current=None))
+    service = PlanningInputService(
+        cast(PlanningInputRepository, repository),
+        clock=lambda: NOW,
+    )
+    assert await service.get_pool_and_refs(workspace) == (pool, None)
+
+    repository.view = CurrentPlanningView(
+        pool=pool,
+        current=CurrentPlanningInputs(
+            pool=pool,
+            profile=request.profile,
+            policy=request.policy,
+            venue_rules=request.rules,
+            costs=request.costs,
+        ),
+    )
+    completed_pool, refs = await service.get_pool_and_refs(workspace)
+    assert completed_pool is pool
+    assert refs is not None
+    assert refs.pool_generation == pool.generation
+    assert refs.profile == request.profile.ref
+    assert repository.view_reads == 2
+    assert repository.pool_reads == 0
 
 
 @pytest.mark.asyncio

@@ -56,6 +56,13 @@ def _blocked_revalidation(plan_ref: ArtifactRef) -> Any:
     return revalidate
 
 
+class _QuoteMarketStub:
+    # 装配只要求单端点 get_quote 存在；本测试不触发任何行情读取。
+    async def get_quote(self, symbol: Any) -> Any:
+        _ = symbol
+        raise AssertionError("synthetic assembly must not read quotes")
+
+
 @pytest.mark.asyncio
 async def test_planning_disabled_removes_tool_from_production_catalog(
     migrated_database: MigratedDatabase,
@@ -70,7 +77,7 @@ async def test_planning_disabled_removes_tool_from_production_catalog(
         components = await build_interactive_components(
             settings=settings,
             session_factory=migrated_database.session_factory,
-            market=cast(PublicMarketGateway, object()),
+            market=cast(PublicMarketGateway, _QuoteMarketStub()),
             mcp_runtime=None,
             model_transport=transport,
             allowed_origins=("http://localhost:5173",),
@@ -97,7 +104,7 @@ async def test_interactive_components_assemble_with_real_sql_without_mcp_or_key(
         components = await build_interactive_components(
             settings=settings,
             session_factory=migrated_database.session_factory,
-            market=cast(PublicMarketGateway, object()),
+            market=cast(PublicMarketGateway, _QuoteMarketStub()),
             mcp_runtime=None,
             model_transport=transport,
             allowed_origins=("http://localhost:5173",),

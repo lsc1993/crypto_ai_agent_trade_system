@@ -16,6 +16,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.agent_runs.contracts import RunInput
 from app.agent_runs.interactions import InteractionStatus
 from app.agent_runs.segments import (
     RunFence,
@@ -27,7 +28,7 @@ from app.infrastructure.persistence.models.agent_interactions import (
     AgentInteractionFeedbackRecord,
     AgentInteractionRecord,
 )
-from app.infrastructure.persistence.models.agent_runs import AgentRunRecord
+from app.infrastructure.persistence.models.agent_runs import AgentRunRecord, AgentRunRevisionRecord
 from app.infrastructure.persistence.models.agent_segments import AgentSegmentRecord
 from app.infrastructure.persistence.models.manual_plans import (
     ManualPlanAdoptionRecord,
@@ -1107,6 +1108,17 @@ async def apply_plan_adoption(
         _verify_plan_row(plan_row, workspace_id, plan)
     except ManualPlanConflictError:
         return AdoptionApplication("plan_material_mismatch", plan.plan_id, interaction_id)
+    # 采纳的最终 SQL 防线：计划产品必须与当前运行修订一致。上层恢复/FINALIZE 已检查
+    # 产品，但旧待办、旧材料或并发写入仍可能绕过；这里在写入采纳和占用前再核对一次。
+    run_revision = await session.get(AgentRunRevisionRecord, (run_id, revision))
+    if run_revision is None:
+        return AdoptionApplication("plan_material_mismatch", plan.plan_id, interaction_id)
+    try:
+        run_product = RunInput.model_validate(run_revision.input).product
+    except (ValidationError, TypeError, ValueError):
+        return AdoptionApplication("plan_material_mismatch", plan.plan_id, interaction_id)
+    if plan.product != run_product:
+        return AdoptionApplication("plan_product_mismatch", plan.plan_id, interaction_id)
     pool = await session.scalar(
         select(PlanningPoolRecord)
         .where(

@@ -77,6 +77,7 @@ async def _run(
     tools: fixtures.FakeTools | None = None,
     stager: fixtures.FakeStager | None = None,
     plan_reviews: fixtures.FakePlanReviews | None = None,
+    revalidations: fixtures.FakeRevalidations | None = None,
     disable_plan_reviews: bool = False,
     interactions: fixtures.FakeInteractions | None = None,
     runs: fixtures.FakeRuns | None = None,
@@ -86,14 +87,18 @@ async def _run(
     model: fixtures.FakeModel | None = None,
     clock: Callable[[], datetime] | None = None,
     received_seq: int = 0,
+    snapshot: fixtures.RunSnapshot | None = None,
 ) -> tuple[SegmentOutcome, _Harness]:
     execution_context = fixtures.context()
-    snapshot = fixtures.snapshot(execution_context, received_seq=received_seq)
+    resolved_snapshot = snapshot or fixtures.snapshot(
+        execution_context,
+        received_seq=received_seq,
+    )
     order: list[str] = []
-    message_port = fixtures.FakeMessagePort(snapshot, order=order)
+    message_port = fixtures.FakeMessagePort(resolved_snapshot, order=order)
     harness = _Harness(
         context=execution_context,
-        runs=runs or fixtures.FakeRuns(snapshot),
+        runs=runs or fixtures.FakeRuns(resolved_snapshot),
         budget=budget or fixtures.FakeBudget(),
         evidence=evidence or fixtures.FakeEvidence(),
         contexts=contexts
@@ -119,6 +124,7 @@ async def _run(
             interactions=harness.interactions,
             artifacts=harness.stager,
             plan_reviews=harness.plan_reviews,
+            revalidations=revalidations,
             messages=harness.messages,
             clock=clock or (lambda: fixtures.NOW),
         )
@@ -711,6 +717,169 @@ async def test_old_planning_task_degrades_when_plan_review_port_is_disabled() ->
 
     assert outcome.kind is SegmentOutcomeKind.DEGRADED
     assert outcome.safe_reason == "manual_planning_disabled"
+    assert harness.model.contexts == []
+
+
+@pytest.mark.asyncio
+async def test_old_planning_task_applies_pending_message_before_degrading() -> None:
+    execution_context = fixtures.context()
+    snapshot = fixtures.snapshot(execution_context, received_seq=1)
+    planning = api_fixtures.plan_view().plan.refs
+    snapshot = snapshot.model_copy(
+        update={"input": snapshot.input.model_copy(update={"planning": planning})}
+    )
+    outcome, harness = await _run(
+        decisions=[],
+        snapshot=snapshot,
+        disable_plan_reviews=True,
+    )
+
+    # 关闭规划的旧任务仍有未应用留言：必须先构建并应用，coordinator 才不会按
+    # messages_pending 反复重排同一片段。
+    assert outcome.kind is SegmentOutcomeKind.DEGRADED
+    assert outcome.safe_reason == "manual_planning_disabled"
+    assert outcome.applied_message_seq == 1
+    assert harness.contexts.calls[-1][2] == 1
+    assert harness.messages.calls == [1]
+    assert harness.order == ["context", "mark_applied"]
+    assert harness.model.contexts == []
+
+
+@pytest.mark.asyncio
+async def test_old_planning_task_with_unbuildable_message_terminates_failed() -> None:
+    execution_context = fixtures.context()
+    snapshot = fixtures.snapshot(execution_context, received_seq=1)
+    planning = api_fixtures.plan_view().plan.refs
+    snapshot = snapshot.model_copy(
+        update={"input": snapshot.input.model_copy(update={"planning": planning})}
+    )
+    outcome, harness = await _run(
+        decisions=[],
+        snapshot=snapshot,
+        disable_plan_reviews=True,
+        contexts=fixtures.FakeContexts(error=ContextBuildError("context_budget_exceeded")),
+    )
+
+    # 留言无法进入上下文时不能保持 DEGRADED，否则 coordinator 会无限 messages_pending。
+    assert outcome.kind is SegmentOutcomeKind.FAILED
+    assert outcome.safe_reason == "context_budget_exceeded"
+    assert outcome.applied_message_seq == 0
+    assert harness.messages.calls == []
+
+
+@pytest.mark.asyncio
+async def test_revalidation_applies_pending_message_once_before_revalidating() -> None:
+    execution_context = fixtures.context()
+    plan_id = fixtures.uuid4()
+    snapshot = fixtures.snapshot(execution_context, received_seq=1)
+    snapshot = snapshot.model_copy(
+        update={"input": snapshot.input.model_copy(update={"revalidate_plan_id": plan_id})}
+    )
+    order: list[str] = []
+    message_port = fixtures.FakeMessagePort(snapshot, order=order)
+    revalidations = fixtures.FakeRevalidations(order=order)
+    runner = build_interactive_graph(
+        GraphDependencies(
+            runs=fixtures.FakeRuns(snapshot),
+            budget=fixtures.FakeBudget(),
+            evidence=fixtures.FakeEvidence(),
+            contexts=fixtures.FakeContexts(
+                fixtures.model_context(execution_context),
+                order=order,
+            ),
+            tools=fixtures.FakeTools(),
+            model=fixtures.FakeModel([]),
+            interactions=fixtures.FakeInteractions(),
+            artifacts=fixtures.FakeStager(),
+            plan_reviews=fixtures.FakePlanReviews(),
+            revalidations=revalidations,
+            messages=message_port,
+            clock=lambda: fixtures.NOW,
+        )
+    )
+
+    outcome = await runner.run(execution_context)
+
+    assert outcome.kind is SegmentOutcomeKind.COMPLETED
+    assert outcome.applied_message_seq == 1
+    assert message_port.calls == [1]
+    assert len(revalidations.calls) == 1
+    assert revalidations.calls[0][1] == plan_id
+    # 顺序证明留言已成功应用后才执行一次确定性重验，提交阶段不会再次重排重验。
+    assert order == ["context", "mark_applied", "revalidate"]
+
+
+@pytest.mark.asyncio
+async def test_revalidation_with_unbuildable_pending_message_terminates_failed() -> None:
+    execution_context = fixtures.context()
+    snapshot = fixtures.snapshot(execution_context, received_seq=1)
+    snapshot = snapshot.model_copy(
+        update={"input": snapshot.input.model_copy(update={"revalidate_plan_id": fixtures.uuid4()})}
+    )
+    revalidations = fixtures.FakeRevalidations()
+    outcome, harness = await _run(
+        decisions=[],
+        snapshot=snapshot,
+        revalidations=revalidations,
+        contexts=fixtures.FakeContexts(error=ContextBuildError("context_budget_exceeded")),
+    )
+
+    assert outcome.kind is SegmentOutcomeKind.FAILED
+    assert outcome.safe_reason == "context_budget_exceeded"
+    assert outcome.applied_message_seq == 0
+    assert harness.messages.calls == []
+    # 留言未应用时不得先追加计划检查版本，避免重排后重复写入。
+    assert revalidations.calls == []
+
+
+@pytest.mark.asyncio
+async def test_revalidation_without_message_port_terminates_failed() -> None:
+    execution_context = fixtures.context()
+    snapshot = fixtures.snapshot(execution_context, received_seq=1)
+    snapshot = snapshot.model_copy(
+        update={"input": snapshot.input.model_copy(update={"revalidate_plan_id": fixtures.uuid4()})}
+    )
+    revalidations = fixtures.FakeRevalidations()
+    runner = build_interactive_graph(
+        GraphDependencies(
+            runs=fixtures.FakeRuns(snapshot),
+            budget=fixtures.FakeBudget(),
+            evidence=fixtures.FakeEvidence(),
+            contexts=fixtures.FakeContexts(fixtures.model_context(execution_context)),
+            tools=fixtures.FakeTools(),
+            model=fixtures.FakeModel([]),
+            interactions=fixtures.FakeInteractions(),
+            artifacts=fixtures.FakeStager(),
+            plan_reviews=fixtures.FakePlanReviews(),
+            revalidations=revalidations,
+            messages=None,
+            clock=lambda: fixtures.NOW,
+        )
+    )
+
+    outcome = await runner.run(execution_context)
+
+    assert outcome.kind is SegmentOutcomeKind.FAILED
+    assert outcome.safe_reason == "messages_pending"
+    assert revalidations.calls == []
+
+
+@pytest.mark.asyncio
+async def test_answered_plan_review_cross_product_degrades_without_adoption() -> None:
+    outcome, harness = await _run(
+        decisions=[],
+        plan_reviews=fixtures.FakePlanReviews(
+            answered_error=AnalysisStagingError(
+                "plan_product_mismatch",
+                "计划产品与本次运行不一致",
+            )
+        ),
+    )
+
+    # 恢复旧 AP-01 时产品核对失败只能降级，不能形成采纳提案。
+    assert outcome.kind is SegmentOutcomeKind.DEGRADED
+    assert outcome.safe_reason == "plan_product_mismatch"
+    assert outcome.plan_proposal is None
     assert harness.model.contexts == []
 
 

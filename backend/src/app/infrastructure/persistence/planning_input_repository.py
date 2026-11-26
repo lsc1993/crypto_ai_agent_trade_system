@@ -33,6 +33,7 @@ from app.shared.agent_types import (
 )
 from app.trade_planning.input_repository import (
     CurrentPlanningInputs,
+    CurrentPlanningView,
     PlanningPool,
 )
 from app.trade_planning.inputs import (
@@ -393,8 +394,10 @@ class SqlAlchemyPlanningInputRepository:
         except SQLAlchemyError:
             raise PlanningRepositoryError("当前风险政策读取不可用") from None
 
-    # 一致性读取当前池、最新资料/政策/规则和资料关联成本；读取锁阻止代次在组合期间变化。
-    async def resolve_current(self, workspace_id: UUID) -> CurrentPlanningInputs | None:
+    # 一致性读取当前池与资料视图；池代次和资料组合来自同一事务与同一读取锁。
+    # 三态：无池（pool=None/current=None）、有池但无资料（pool!=None/current=None）、
+    # 有资料（current 可能仍缺政策/规则/成本，由服务层按完整性判定 refs）。
+    async def resolve_current_view(self, workspace_id: UUID) -> CurrentPlanningView:
         try:
             async with self._factory() as session, session.begin():
                 pool_row = await session.scalar(
@@ -403,7 +406,12 @@ class SqlAlchemyPlanningInputRepository:
                     .with_for_update(read=True)
                 )
                 if pool_row is None:
-                    return None
+                    return CurrentPlanningView(pool=None, current=None)
+                pool = PlanningPool(
+                    pool_id=pool_row.id,
+                    workspace_id=pool_row.workspace_id,
+                    generation=pool_row.generation,
+                )
                 profile_row = await session.scalar(
                     select(PlanningProfileRecord)
                     .where(PlanningProfileRecord.workspace_id == workspace_id)
@@ -415,7 +423,7 @@ class SqlAlchemyPlanningInputRepository:
                     .limit(1)
                 )
                 if profile_row is None:
-                    return None
+                    return CurrentPlanningView(pool=pool, current=None)
                 profile = _profile_from_row(profile_row)
                 policy_row = await session.scalar(
                     select(PlanningRiskPolicyRecord)
@@ -451,19 +459,22 @@ class SqlAlchemyPlanningInputRepository:
                     costs = _cost_from_row(cost_row)
                     if costs.ref != profile.costs_ref:
                         raise PlanningIntegrityError("成本版本指纹与资料引用不一致")
-                return CurrentPlanningInputs(
-                    pool=PlanningPool(
-                        pool_id=pool_row.id,
-                        workspace_id=pool_row.workspace_id,
-                        generation=pool_row.generation,
+                return CurrentPlanningView(
+                    pool=pool,
+                    current=CurrentPlanningInputs(
+                        pool=pool,
+                        profile=profile,
+                        policy=policy,
+                        venue_rules=rules,
+                        costs=costs,
                     ),
-                    profile=profile,
-                    policy=policy,
-                    venue_rules=rules,
-                    costs=costs,
                 )
         except SQLAlchemyError:
             raise PlanningRepositoryError("规划资料读取不可用") from None
+
+    # 保留原组合读取接口；没有池或资料时返回 None，调用方不能据此区分三态。
+    async def resolve_current(self, workspace_id: UUID) -> CurrentPlanningInputs | None:
+        return (await self.resolve_current_view(workspace_id)).current
 
     # 按精确 ref 读取历史资料版本；工作台不匹配按不存在处理。
     async def get_profile(

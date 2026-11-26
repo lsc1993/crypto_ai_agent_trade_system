@@ -22,6 +22,7 @@ from app.agent.interactive.model_port import (
     ClaimBlock,
     FinalAnalysis,
     ModelControlDecision,
+    PlanRevalidationResult,
     PlanReviewMaterial,
     ToolBatch,
 )
@@ -568,11 +569,13 @@ class FakePlanReviews:
         material_hash: str = "a" * 64,
         expires_at: datetime | None = None,
         error: Exception | None = None,
+        answered_error: Exception | None = None,
     ) -> None:
         self.answered = answered
         self.material_hash = material_hash
         self.expires_at = expires_at or (NOW + timedelta(hours=1))
         self.error = error
+        self.answered_error = answered_error
         self.material_calls: list[tuple[ExecutionContext, ArtifactRef]] = []
 
     async def material_for(
@@ -593,7 +596,34 @@ class FakePlanReviews:
 
     async def answered_for(self, context: ExecutionContext) -> AnsweredPlanReview | None:
         _ = context
+        if self.answered_error is not None:
+            raise self.answered_error
         return self.answered
+
+
+# 确定性重验替身：记录调用次数与顺序，返回固定新计划引用。
+class FakeRevalidations:
+    def __init__(
+        self,
+        value: PlanRevalidationResult | None = None,
+        *,
+        order: list[str] | None = None,
+    ) -> None:
+        self.value = value or PlanRevalidationResult(
+            refs=(ArtifactRef(artifact_id=uuid4(), sha256="8" * 64),)
+        )
+        self.order = order
+        self.calls: list[tuple[ExecutionContext, UUID]] = []
+
+    async def revalidate(
+        self,
+        context: ExecutionContext,
+        plan_id: UUID,
+    ) -> PlanRevalidationResult:
+        self.calls.append((context, plan_id))
+        if self.order is not None:
+            self.order.append("revalidate")
+        return self.value
 
 
 # 组装模型调用批次；只允许最多四项，调用标识唯一。

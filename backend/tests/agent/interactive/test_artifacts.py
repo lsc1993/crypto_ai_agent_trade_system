@@ -355,7 +355,11 @@ async def test_answered_plan_review_uses_plan_semantic_material() -> None:
         published_at=graph_fixtures.NOW,
         responded_at=graph_fixtures.NOW,
     )
-    service, _ = _service(view, answer=(interaction, InteractionDecision.APPROVE))
+    service, _ = _service(
+        view,
+        answer=(interaction, InteractionDecision.APPROVE),
+        runs=FakeRuns(agent_fixtures.snapshot()),
+    )
     answered = await service.answered_for(_context(view))
 
     assert answered is not None
@@ -363,3 +367,75 @@ async def test_answered_plan_review_uses_plan_semantic_material() -> None:
     assert answered.material.material_hash == view.plan.material_hash
     assert answered.material.pool_id == view.plan.pool_id
     assert answered.material_refs == (view.plan_ref,)
+
+
+@pytest.mark.asyncio
+async def test_answered_plan_review_restore_rejects_cross_product_material() -> None:
+    # 旧版本可能已持久化同策略、跨产品 AP-01；恢复路径必须重做产品比较，
+    # 在形成采纳提案前拒绝，而不是信任旧待办材料。
+    view = agent_fixtures.plan_view()
+    interaction = HumanInteraction(
+        interaction_id=uuid4(),
+        workspace_id=graph_fixtures.SYNTHETIC_WORKSPACE_ID,
+        run_id=graph_fixtures.SYNTHETIC_RUN_ID,
+        revision=1,
+        action=ControlAction.ADOPT_MANUAL_PLAN,
+        status=InteractionStatus.ANSWERED,
+        material_hash=view.plan.material_hash,
+        state_version=1,
+        expires_at=graph_fixtures.NOW + timedelta(hours=1),
+        material_refs=(view.plan_ref,),
+        safe_reason="plan_requires_review",
+        created_at=graph_fixtures.NOW,
+        published_at=graph_fixtures.NOW,
+        responded_at=graph_fixtures.NOW,
+    )
+    base = agent_fixtures.snapshot()
+    eth = ProductKey(
+        venue="binance_usdm",
+        symbol="ETHUSDT",
+        settlement="USDT",
+        kind="linear_perpetual",
+    )
+    cross_product = base.model_copy(
+        update={"input": base.input.model_copy(update={"product": eth})}
+    )
+    service, _ = _service(
+        view,
+        answer=(interaction, InteractionDecision.APPROVE),
+        runs=FakeRuns(cross_product),
+    )
+
+    with pytest.raises(AnalysisStagingError) as error:
+        await service.answered_for(_context(view))
+    assert error.value.code == "plan_product_mismatch"
+
+
+@pytest.mark.asyncio
+async def test_answered_plan_review_restore_fails_closed_without_run_snapshot() -> None:
+    # 没有运行仓储时无法证明产品归属，恢复必须 fail-closed，不能跳过产品比较。
+    view = agent_fixtures.plan_view()
+    interaction = HumanInteraction(
+        interaction_id=uuid4(),
+        workspace_id=graph_fixtures.SYNTHETIC_WORKSPACE_ID,
+        run_id=graph_fixtures.SYNTHETIC_RUN_ID,
+        revision=1,
+        action=ControlAction.ADOPT_MANUAL_PLAN,
+        status=InteractionStatus.ANSWERED,
+        material_hash=view.plan.material_hash,
+        state_version=1,
+        expires_at=graph_fixtures.NOW + timedelta(hours=1),
+        material_refs=(view.plan_ref,),
+        safe_reason="plan_requires_review",
+        created_at=graph_fixtures.NOW,
+        published_at=graph_fixtures.NOW,
+        responded_at=graph_fixtures.NOW,
+    )
+    service, _ = _service(
+        view,
+        answer=(interaction, InteractionDecision.APPROVE),
+    )
+
+    with pytest.raises(AnalysisStagingError) as error:
+        await service.answered_for(_context(view))
+    assert error.value.code == "plan_product_unverified"

@@ -45,7 +45,7 @@ from app.infrastructure.persistence.models.manual_plans import (
 from app.infrastructure.persistence.planning_input_repository import (
     SqlAlchemyPlanningInputRepository,
 )
-from app.shared.agent_types import ArtifactRef
+from app.shared.agent_types import ArtifactRef, ProductKey
 from app.trade_planning.checklist import build_manual_checklist
 from app.trade_planning.commitments import (
     CommitmentResolution,
@@ -65,6 +65,7 @@ from tests.persistence.manual_plan_support import (
     PlanFixture,
     build_fixture,
     enqueue_and_claim,
+    run_input,
     seed_planning_rows,
     write_audit_prefix,
 )
@@ -403,6 +404,64 @@ async def test_stale_policy_with_current_generation_cannot_adopt(
     view = await _plans(migrated_database).read(workspace, stale_fixture.plan.plan_id)
     assert view is not None and view.adoption is None
     assert view.readiness is PlanReadiness.NEEDS_REVALIDATION
+
+
+@pytest.mark.asyncio
+async def test_adoption_sql_rejects_cross_product_run_revision(
+    migrated_database: MigratedDatabase,
+) -> None:
+    # 模拟旧版本已持久化的同策略、跨产品 AP-01：任务运行 ETH，但待办材料指向 BTC
+    # 计划。即使上层恢复检查缺失，最终采纳 SQL 也必须拒绝，不得写入采纳或占用。
+    factory = migrated_database.session_factory
+    workspace = uuid4()
+    fixture = build_fixture()
+    async with factory() as session, session.begin():
+        await seed_planning_rows(session, workspace_id=workspace, fixture=fixture)
+    runs = SqlAlchemyAgentRunRepository(factory)
+    coordinator = _coordinator(migrated_database)
+    eth = ProductKey(
+        venue="binance_usdm",
+        symbol="ETHUSDT",
+        settlement="USDT",
+        kind="linear_perpetual",
+    )
+    created = await runs.enqueue(
+        workspace,
+        run_input(fixture).model_copy(update={"product": eth}),
+    )
+    context = await coordinator.claim(uuid4())
+    assert context is not None and context.fence.run_id == created.run_id
+    plan_ref = await _stage(migrated_database, context, fixture)
+    interaction_id = await _prepare_pending(
+        migrated_database,
+        coordinator,
+        created.run_id,
+        context,
+        fixture,
+        plan_ref,
+    )
+    await _approve(migrated_database, workspace, created.run_id, interaction_id)
+    resumed = await coordinator.claim(uuid4())
+    assert resumed is not None
+    await write_audit_prefix(coordinator, resumed, fixture)
+
+    decision = await coordinator.commit(
+        resumed.fence,
+        SegmentOutcome(
+            kind=SegmentOutcomeKind.COMPLETED,
+            artifact_refs=(plan_ref,),
+            plan_proposal=_proposal(fixture, plan_ref, interaction_id),
+        ),
+    )
+
+    assert decision.kind is CompletionDecisionKind.COMMITTED
+    saved = await runs.get(workspace, created.run_id)
+    assert await _error_code(migrated_database, created.run_id) == "plan_product_mismatch"
+    assert saved is not None and saved.status is RunStatus.DEGRADED
+    view = await _plans(migrated_database).read(workspace, fixture.plan.plan_id)
+    assert view is not None
+    assert view.adoption is None and view.commitment is None
+    assert view.readiness is not PlanReadiness.READY_FOR_MANUAL_EXECUTION
 
 
 @pytest.mark.asyncio

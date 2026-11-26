@@ -56,10 +56,19 @@ UtcDateTime = Annotated[
 
 # 公开行情安全错误，携带稳定错误码和可显示提示。
 class MarketDataUnavailableError(RuntimeError):
-    # 初始化本实例依赖和配置；输入 code、message。
-    def __init__(self, code: str, message: str) -> None:
+    # 初始化本实例依赖和配置；response_received 标明是否已收到上游 HTTP 响应。
+    # 传输超时/连接失败无法确定请求是否被处理，账本应记为 unknown；明确的 3xx/4xx/5xx
+    # 或响应内容校验失败则属于已知拒绝/失败，应记为 failed。
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        response_received: bool = False,
+    ) -> None:
         super().__init__(message)
         self.code = code
+        self.response_received = response_received
 
 
 # 行情契约公共基类：冻结值、拒绝额外字段并以驼峰字段名序列化。

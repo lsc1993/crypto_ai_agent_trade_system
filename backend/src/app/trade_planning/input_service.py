@@ -134,16 +134,16 @@ class PlanningInputService:
             request_id=request_id,
         )
 
-    # 一次读取同时投影顶层池代次与 refs；避免两次独立读取之间推进代次导致混合快照。
+    # 一次读取同时投影顶层池代次与 refs；三态来自同一事务，避免两次独立读取之间
+    # 补齐资料造成“新代次 + 旧空 refs”的混合快照。
     async def get_pool_and_refs(
         self,
         workspace_id: UUID,
     ) -> tuple[PlanningPool | None, PlanningRefs | None]:
-        current = await self._repository.resolve_current(workspace_id)
-        if current is None:
-            pool = await self._repository.get_pool(workspace_id)
-            return pool, None
-        return current.pool, self._refs_from_current(current)
+        view = await self._repository.resolve_current_view(workspace_id)
+        if view.current is None:
+            return view.pool, None
+        return view.current.pool, self._refs_from_current(view.current)
 
     # 组合当前合法引用；任何关键资料缺失、过期、跨日或模式不一致都返回 None。
     # 这里不回填零值、不选择旧版本，也不把“不完整”误报成可规划状态。

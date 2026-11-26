@@ -29,7 +29,7 @@ from app.reports.interactive import (
     MarketReportArtifact,
     StoredInteractiveArtifact,
 )
-from app.shared.agent_types import ArtifactRef, JsonObject, require_utc
+from app.shared.agent_types import ArtifactRef, JsonObject, ProductKey, require_utc
 from app.trade_planning.contracts import PlanReadiness
 from app.trade_planning.ports import ManualPlanRepository
 
@@ -187,7 +187,11 @@ class InteractiveArtifactService:
             safe_summary=analysis.safe_summary,
         )
         if analysis.plan_ref is not None:
-            material = await self._checked_plan_material(context, analysis.plan_ref)
+            material = await self._checked_plan_material(
+                context,
+                analysis.plan_ref,
+                expected_product=None if snapshot is None else snapshot.input.product,
+            )
             view = await self._plans.read_version(
                 context.fence.workspace_id,
                 analysis.plan_ref,
@@ -243,15 +247,23 @@ class InteractiveArtifactService:
         )
 
     # 读取并复核计划语义材料；只返回引用、指纹和池代次，不复制完整财务计划。
+    # 调用方可能处于 FINALIZE 或恢复路径，因此这里也绑定当前运行产品；无法读取运行
+    # 快照时由 _run_product 明确失败，不能仅凭工作台内计划放行。
     async def material_for(
         self,
         context: ExecutionContext,
         plan_ref: ArtifactRef,
     ) -> PlanReviewMaterial:
-        return await self._checked_plan_material(context, plan_ref)
+        product = await self._run_product(context)
+        return await self._checked_plan_material(
+            context,
+            plan_ref,
+            expected_product=product,
+        )
 
     # 恢复已响应 AP-01：只在当前修订存在 ANSWERED 审核时返回；拒绝/修改意见也返回材料，
     # 由图决定是否终结任务；APPLIED/EXPIRED 或已进入下一修订的旧审核不会被复用。
+    # 恢复路径同样重做产品核对，拒绝旧版本可能已持久化的同策略、跨产品 AP-01。
     async def answered_for(
         self,
         context: ExecutionContext,
@@ -273,7 +285,15 @@ class InteractiveArtifactService:
         plan_ref = await self._plan_ref_from_interaction(context, interaction)
         if plan_ref is None:
             raise AnalysisStagingError("plan_review_material_missing", "审核材料缺少计划引用")
-        material = await self._checked_plan_material(context, plan_ref)
+        product = await self._run_product(context)
+        if product is None:
+            # 生产装配必须注入运行仓储；无法核对产品时 fail-closed，避免沿用旧待办材料。
+            raise AnalysisStagingError("plan_product_unverified", "无法核对运行产品")
+        material = await self._checked_plan_material(
+            context,
+            plan_ref,
+            expected_product=product,
+        )
         return AnsweredPlanReview(
             interaction_id=interaction.interaction_id,
             revision=interaction.revision,
@@ -281,6 +301,18 @@ class InteractiveArtifactService:
             material_refs=interaction.material_refs,
             material=material,
         )
+
+    # 读取当前运行修订的产品；没有运行仓储或快照/修订不一致时不能静默跳过产品核对。
+    async def _run_product(self, context: ExecutionContext) -> ProductKey | None:
+        if self._runs is None:
+            return None
+        snapshot = await self._runs.get(
+            context.fence.workspace_id,
+            context.fence.run_id,
+        )
+        if snapshot is None or snapshot.revision != context.fence.revision:
+            raise AnalysisStagingError("run_state_conflict", "任务快照与当前片段不一致")
+        return snapshot.input.product
 
     # 从材料引用中反向查找可读取的计划版本；报告/决策引用先跳过，避免误把报告当计划。
     async def _plan_ref_from_interaction(
@@ -299,17 +331,23 @@ class InteractiveArtifactService:
                 return ref
         return None
 
-    # 计划版本必须属于当前工作台、当前策略版本，并重新计算语义指纹后才能用于 AP-01。
+    # 计划版本必须属于当前工作台、当前策略版本与当前运行产品，并重新计算语义指纹后
+    # 才能用于 AP-01；expected_product 为空只用于无法读取运行快照的测试路径。
     async def _checked_plan_material(
         self,
         context: ExecutionContext,
         plan_ref: ArtifactRef,
+        *,
+        expected_product: ProductKey | None = None,
     ) -> PlanReviewMaterial:
         view = await self._plans.read_version(context.fence.workspace_id, plan_ref)
         if view is None:
             raise AnalysisStagingError("plan_ref_not_found", "计划引用不存在或不属于当前工作台")
         if view.plan.strategy_ref != context.strategy_ref:
             raise AnalysisStagingError("plan_strategy_mismatch", "计划策略版本与当前运行不一致")
+        if expected_product is not None and view.plan.product != expected_product:
+            # 直接引用和旧 AP-01 恢复共用同一绑定：同策略的另一产品计划不能进入采纳。
+            raise AnalysisStagingError("plan_product_mismatch", "计划产品与本次运行不一致")
         if view.plan.compute_material_hash() != view.plan.material_hash:
             raise AnalysisStagingError("plan_material_mismatch", "计划语义材料指纹不一致")
         if view.pool_generation != view.plan.pool_generation:

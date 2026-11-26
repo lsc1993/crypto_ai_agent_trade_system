@@ -380,6 +380,41 @@ async def _prepare_complete_refs(
 
 
 @pytest.mark.asyncio
+async def test_pool_and_refs_view_distinguishes_three_states_in_one_read(
+    migrated_database: Database,
+) -> None:
+    clock = MutableClock()
+    service, _ = _service(migrated_database, clock)
+    workspace_id = uuid4()
+
+    assert await service.get_pool_and_refs(workspace_id) == (None, None)
+
+    # 只有资料/池、尚未补齐政策与规则时，仍要返回真实池代次和空 refs。
+    profile = await service.create_profile(
+        workspace_id,
+        _profile_draft(clock),
+        request_id=uuid4(),
+        expected_generation=0,
+    )
+    pool, refs = await service.get_pool_and_refs(workspace_id)
+    assert pool is not None and pool.generation == 1
+    assert refs is None
+
+    # 政策与规则补齐后，同一读取返回同代次的池与完整 refs。
+    await service.create_policy(
+        workspace_id,
+        _policy_draft(),
+        request_id=uuid4(),
+        expected_generation=1,
+    )
+    await service.refresh_venue_rules(workspace_id, _product(), request_id=uuid4())
+    completed_pool, completed_refs = await service.get_pool_and_refs(workspace_id)
+    assert completed_pool is not None and completed_refs is not None
+    assert completed_refs.profile == profile.ref
+    assert completed_refs.pool_generation == completed_pool.generation
+
+
+@pytest.mark.asyncio
 async def test_profile_and_policy_versions_are_idempotent_and_advance_generation(
     migrated_database: Database,
 ) -> None:
