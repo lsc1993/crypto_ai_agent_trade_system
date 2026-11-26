@@ -72,6 +72,28 @@ class CapturingMockApi extends MockWorkbenchApi {
   }
 }
 
+class DeferredProfileRefreshApi extends CapturingMockApi {
+  private profileFetches = 0;
+  private releaseRefresh: (() => void) | null = null;
+
+  override getPlanningProfile(): Promise<PlanningProfileSnapshot | null> {
+    this.profileFetches += 1;
+    if (this.profileFetches === 2) {
+      return new Promise((resolve) => {
+        this.releaseRefresh = () => {
+          void super.getPlanningProfile().then(resolve);
+        };
+      });
+    }
+    return super.getPlanningProfile();
+  }
+
+  releaseProfileRefresh(): void {
+    this.releaseRefresh?.();
+    this.releaseRefresh = null;
+  }
+}
+
 function renderPlanning(api: MockWorkbenchApi = new MockWorkbenchApi()) {
   window.history.replaceState({}, "", "/planning");
   render(<App api={api} dataMode="mock" />);
@@ -110,6 +132,82 @@ describe("planning profile page", () => {
       name: "当前规划资料",
     });
     expect(within(current).getAllByText("未知").length).toBeGreaterThan(0);
+  });
+
+  it("round-trips a legal 21+18 digit amount from an existing profile", async () => {
+    const user = userEvent.setup();
+    const api = new CapturingMockApi();
+    const largeAmount = "123456789012345678901.123456789012345678";
+    await api.createPlanningProfile({
+      ...profileInput(),
+      planningCapital: largeAmount,
+      availableMargin: "50",
+      requestId: crypto.randomUUID(),
+      expectedVersion: 0,
+    });
+
+    renderPlanning(api);
+    await screen.findByRole("region", { name: "当前规划资料" });
+    expect(screen.getByLabelText("规划资金（USDT）")).toHaveValue(
+      largeAmount,
+    );
+    const margin = screen.getByLabelText("可用保证金（USDT）");
+    await user.clear(margin);
+    await user.type(margin, "60");
+    const save = screen.getByRole("button", { name: "保存规划资料" });
+    await waitFor(() => expect(save).toBeEnabled());
+    await user.click(save);
+
+    expect(await screen.findByText("规划资料已保存。")).toBeVisible();
+    expect(api.profiles.at(-1)?.planningCapital).toBe(largeAmount);
+    expect(api.profiles.at(-1)?.availableMargin).toBe("60");
+  });
+
+  it("blocks an old form from overwriting a concurrent update while profile refresh is pending", async () => {
+    const user = userEvent.setup();
+    const api = new DeferredProfileRefreshApi();
+    renderPlanning(api);
+
+    expect(
+      await screen.findByText(/尚未录入本地规划资料/),
+    ).toBeVisible();
+    await user.type(screen.getByLabelText("规划资金（USDT）"), "10000");
+    const save = screen.getByRole("button", { name: "保存规划资料" });
+    await waitFor(() => expect(save).toBeEnabled());
+
+    // 另一写入先创建资料并把可用保证金设为 50；页面缓存仍是空资料/代次 0。
+    await api.createPlanningProfile({
+      ...profileInput(),
+      availableMargin: "50",
+      requestId: crypto.randomUUID(),
+      expectedVersion: 0,
+    });
+    await user.click(save);
+
+    await waitFor(() =>
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "资金池代次已变化",
+      ),
+    );
+    expect(await screen.findByText("当前资金池代次：1")).toBeVisible();
+    expect(api.profiles).toHaveLength(2);
+    // 池代次已先返回，但 profile 重读仍挂起：旧表单不能被再次提交。
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "保存规划资料" }),
+      ).toBeDisabled(),
+    );
+    expect(api.profiles).toHaveLength(2);
+
+    api.releaseProfileRefresh();
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "保存规划资料" }),
+      ).toBeEnabled(),
+    );
+    expect(screen.getByLabelText("可用保证金（USDT）")).toHaveValue("50");
+    expect(screen.getByLabelText("规划资金（USDT）")).toHaveValue("");
+    expect(api.profiles).toHaveLength(2);
   });
 
   it("shows an explicit before/after diff when editing the risk policy", async () => {

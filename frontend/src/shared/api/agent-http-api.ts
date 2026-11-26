@@ -73,6 +73,8 @@ export class AgentHttpApi implements AgentCatalogApi {
   private readonly fetchImpl: typeof fetch;
   private session: AgentSession | null = null;
   private sessionPromise: Promise<AgentSession> | null = null;
+  private sessionRecovery: Promise<void> | null = null;
+  private bootstrapEpoch = 0;
 
   constructor(options: AgentHttpApiOptions = {}) {
     this.fetchImpl =
@@ -91,7 +93,7 @@ export class AgentHttpApi implements AgentCatalogApi {
   // 显式 bootstrap 总是创建新会话；若已有并发 bootstrap 在途，先等待其结束，
   // 避免旧会话的迟到响应覆盖新会话 CSRF。失败的在途请求被忽略后重新创建。
   async createAgentSession(): Promise<AgentSession> {
-    const pending = this.sessionPromise;
+    const pending = this.sessionPromise ?? this.sessionRecovery;
     if (pending !== null) {
       try {
         await pending;
@@ -293,6 +295,16 @@ export class AgentHttpApi implements AgentCatalogApi {
     if (this.session !== null) {
       return Promise.resolve(this.session);
     }
+    if (this.sessionRecovery !== null) {
+      return this.sessionRecovery.then(() => {
+        if (this.session === null) {
+          throw new WorkbenchResponseError(
+            "Agent session recovery did not establish a session",
+          );
+        }
+        return this.session;
+      });
+    }
     if (this.sessionPromise === null) {
       this.sessionPromise = this.bootstrap().finally(() => {
         this.sessionPromise = null;
@@ -302,12 +314,17 @@ export class AgentHttpApi implements AgentCatalogApi {
   }
 
   private async bootstrap(): Promise<AgentSession> {
+    // 迟到的 bootstrap 不能覆盖较新的会话令牌；调用方仍需使用当前 this.session
+    // 发送请求，而不是把返回的旧会话直接写回。
+    const epoch = ++this.bootstrapEpoch;
     const session = await this.requestJson(
       "/agent-session",
       agentSessionSchema,
       { method: "POST" },
     );
-    this.session = session;
+    if (epoch === this.bootstrapEpoch) {
+      this.session = session;
+    }
     return session;
   }
 
@@ -361,6 +378,7 @@ export class AgentHttpApi implements AgentCatalogApi {
     path: string,
     options: JsonRequestOptions,
   ): Promise<Response> {
+    const sentToken = this.session?.csrfToken ?? null;
     let response = await this.send(path, options);
     if (response.status !== 403) {
       return response;
@@ -369,11 +387,30 @@ export class AgentHttpApi implements AgentCatalogApi {
     if (!isCsrfRejection(rejectedBody)) {
       return response;
     }
-    this.session = null;
-    this.sessionPromise = null;
-    await this.bootstrap();
+    // 同一标签页的多个写请求可能同时收到 403：若已有更新会话（例如另一个请求先完成
+    // 恢复），直接使用当前会话重试；否则共享同一次 bootstrap，避免各自改 Cookie。
+    if (this.session === null || this.session.csrfToken === sentToken) {
+      await this.recoverSession();
+    }
     response = await this.send(path, options);
     return response;
+  }
+
+  // 同一实例在途恢复只建一次会话；迟到 bootstrap 由 bootstrapEpoch 防止覆盖新令牌。
+  private recoverSession(): Promise<void> {
+    if (this.sessionRecovery !== null) {
+      return this.sessionRecovery;
+    }
+    this.session = null;
+    this.sessionPromise = null;
+    const bootstrap = this.bootstrap().then(() => undefined);
+    const recovery = bootstrap.finally(() => {
+      if (this.sessionRecovery === recovery) {
+        this.sessionRecovery = null;
+      }
+    });
+    this.sessionRecovery = recovery;
+    return recovery;
   }
 
   private send(path: string, options: JsonRequestOptions): Promise<Response> {

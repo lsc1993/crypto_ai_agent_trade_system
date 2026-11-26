@@ -8,6 +8,10 @@ import { useWorkbenchApi } from "../../app/providers";
 import { PageState } from "../../components/common/PageState";
 import type { ProductKey } from "../../domain/agent-common";
 import {
+  agentNonNegativeDecimalStringSchema,
+  agentPositiveDecimalStringSchema,
+} from "../../domain/agent-common";
+import {
   costAssumptionsDraftSchema,
   marginEvidenceDraftSchema,
   planningProfileInputSchema,
@@ -17,10 +21,6 @@ import {
   type PlanningRiskPolicy,
   type PlanningRiskPolicyInput,
 } from "../../domain/manual-plan";
-import {
-  nonNegativeDecimalStringSchema,
-  positiveDecimalStringSchema,
-} from "../../domain/primitives";
 import { WorkbenchHttpError } from "../../shared/api/http-transport";
 
 interface ProfileFormValues {
@@ -253,8 +253,8 @@ function parseOptionalDecimal(
     return null;
   }
   const parsed = (positive
-    ? positiveDecimalStringSchema
-    : nonNegativeDecimalStringSchema
+    ? agentPositiveDecimalStringSchema
+    : agentNonNegativeDecimalStringSchema
   ).safeParse(trimmed);
   if (!parsed.success) {
     throw new Error(`${label} 必须是规范的${positive ? "正" : "非负"}十进制字符串。`);
@@ -633,11 +633,15 @@ export function PlanningProfilePage() {
   const mockDemo =
     capabilitiesQuery.data?.unavailableReasons.includes("mock_demo_only") ??
     false;
-  // 读取失败或仍在读取时禁止写入，避免用猜测代次覆盖未知的当前资料/政策/资金池。
+  // 读取失败或仍在读取/重读时禁止写入：409 后的 pool/profile/policy 失效重读
+  // 可能乱序返回，必须等全部基线更新完成，避免旧表单用新代次覆盖并发更新。
   const readBlocked =
     profileQuery.isPending ||
+    profileQuery.isFetching ||
     policyQuery.isPending ||
+    policyQuery.isFetching ||
     poolQuery.isPending ||
+    poolQuery.isFetching ||
     profileQuery.isError ||
     policyQuery.isError ||
     poolQuery.isError;

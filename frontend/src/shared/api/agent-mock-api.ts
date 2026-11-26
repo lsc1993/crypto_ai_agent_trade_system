@@ -292,6 +292,33 @@ export class AgentMockApi implements AgentCatalogApi {
         ),
       );
     }
+    if (current.ref.sha256 !== ref.sha256) {
+      return Promise.reject(
+        new WorkbenchHttpError(
+          409,
+          "knowledge_conflict",
+          "知识版本引用指纹不一致",
+        ),
+      );
+    }
+    if (current.status !== "draft") {
+      return Promise.reject(
+        new WorkbenchHttpError(
+          409,
+          "knowledge_conflict",
+          "只有草稿可以发布",
+        ),
+      );
+    }
+    if (current.archived) {
+      return Promise.reject(
+        new WorkbenchHttpError(
+          409,
+          "knowledge_not_available",
+          "知识文档已停用，不能发布",
+        ),
+      );
+    }
     if (current.stateVersion !== meta.expectedVersion) {
       return Promise.reject(
         new WorkbenchHttpError(

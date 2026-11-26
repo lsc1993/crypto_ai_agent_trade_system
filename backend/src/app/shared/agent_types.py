@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 import re
 from datetime import datetime, timedelta
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, localcontext
 from hashlib import sha256
 from typing import Annotated, Literal, TypeVar
 from uuid import UUID
@@ -95,8 +95,12 @@ def parse_decimal_text(value: object) -> Decimal:
         raise ValueError("金融数值必须是字符串或 Decimal")
     if not parsed.is_finite():
         raise ValueError("金融数值必须有限")
-    if abs(parsed) > _MAX_ABS_DECIMAL:
-        raise ValueError("金融数值整数部分最多 30 位")
+    # Decimal 的默认上下文精度为 28；abs/比较在低精度上下文中可能把 30 个 1 加 0.1
+    # 舍入成边界值。显式使用高精度上下文，保证文档化的绝对上限按真实数值执行。
+    with localcontext() as context:
+        context.prec = 80
+        if abs(parsed) > _MAX_ABS_DECIMAL:
+            raise ValueError("金融数值整数部分最多 30 位")
     exponent = parsed.as_tuple().exponent
     if isinstance(exponent, int) and exponent < -18:
         raise ValueError("金融数值小数部分最多 18 位")
@@ -104,9 +108,12 @@ def parse_decimal_text(value: object) -> Decimal:
 
 
 # 序列化为无指数、无多余尾零的十进制文本；内部计算精度不因展示被改写。
+# 负零统一输出 "0"，避免 -0/-0.0 作为非规范金额进入 API 或前端 Schema。
 def serialize_decimal_text(value: Decimal) -> str:
     if not value.is_finite():
         raise ValueError("金融数值必须有限")
+    if value.is_zero():
+        return "0"
     rendered = format(value, "f")
     if "." in rendered:
         rendered = rendered.rstrip("0").rstrip(".")

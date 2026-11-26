@@ -394,6 +394,8 @@ describe("manual agent front-end contracts", () => {
     expect(agentPositiveDecimalStringSchema.safeParse("-1").success).toBe(
       false,
     );
+    expect(agentDecimalStringSchema.safeParse("-0").success).toBe(false);
+    expect(agentDecimalStringSchema.safeParse("-0.0").success).toBe(false);
     expect(
       agentNonNegativeDecimalStringSchema.safeParse("0").success,
     ).toBe(true);
@@ -534,6 +536,69 @@ describe("manual agent front-end contracts", () => {
     expect(retriedWrite.headers.get("x-csrf-token")).toBe(
       "second-tab-csrf-token",
     );
+  });
+
+  it("shares one CSRF recovery across concurrent writes and never writes back a stale token", async () => {
+    let sessionCalls = 0;
+    let writeCalls = 0;
+    const writes: Array<{ body: Record<string, unknown>; token: string | null }> =
+      [];
+    const fetchImpl = vi.fn(
+      (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+        const url = urlOf(input);
+        if (url === "/api/v1/agent-session") {
+          sessionCalls += 1;
+          if (sessionCalls === 1) {
+            return Promise.resolve(
+              Response.json(sessionResponse("initial-csrf-token")),
+            );
+          }
+          if (sessionCalls === 2) {
+            return Promise.resolve(
+              Response.json(sessionResponse("recovered-csrf-token")),
+            );
+          }
+          return Promise.reject(
+            new Error("duplicate concurrent session recovery"),
+          );
+        }
+        if (url === "/api/v1/research-strategies") {
+          writeCalls += 1;
+          writes.push({
+            body: jsonRequestDetails(init).body,
+            token: new Headers(init?.headers).get("x-csrf-token"),
+          });
+          if (writeCalls <= 2) {
+            return Promise.resolve(
+              Response.json(
+                {
+                  code: "csrf_invalid",
+                  message: "CSRF 凭据与当前会话不匹配",
+                },
+                { status: 403 },
+              ),
+            );
+          }
+          return Promise.resolve(Response.json(strategyDraft));
+        }
+        return Promise.reject(new Error(`unexpected URL ${url}`));
+      },
+    );
+    const api = new AgentHttpApi({ fetchImpl });
+
+    await Promise.all([
+      api.createStrategyDraft(strategyDraftInput),
+      api.createStrategyDraft(strategyDraftInput),
+    ]);
+
+    expect(sessionCalls).toBe(2);
+    expect(writeCalls).toBe(4);
+    expect(writes[0]?.token).toBe("initial-csrf-token");
+    expect(writes[1]?.token).toBe("initial-csrf-token");
+    expect(writes[2]?.token).toBe("recovered-csrf-token");
+    expect(writes[3]?.token).toBe("recovered-csrf-token");
+    expect(writes[2]?.body).toEqual(writes[0]?.body);
+    expect(writes[3]?.body).toEqual(writes[1]?.body);
   });
 
   it("covers knowledge and risk-policy catalog writes without Mock fallback", async () => {
@@ -799,6 +864,51 @@ describe("manual agent front-end contracts", () => {
         expectedVersion: oldKnowledgeVersion + 1,
       }),
     ).resolves.toBeUndefined();
+  });
+
+  it("rejects wrong knowledge fingerprints and republishing a published version", async () => {
+    const api = new AgentMockApi();
+    const page = await api.listKnowledge({ page: 1, pageSize: 100 });
+    const target = page.items.find(
+      (item) => item.title === "突破方法说明（演示）",
+    );
+    if (target === undefined) {
+      throw new Error("missing knowledge fixture");
+    }
+    const before = target.stateVersion;
+
+    await expect(
+      api.publishKnowledge(
+        target.documentId,
+        { ...target.ref, sha256: "f".repeat(64) },
+        { requestId: REQUEST_ID, expectedVersion: target.stateVersion },
+      ),
+    ).rejects.toMatchObject({ status: 409, code: "knowledge_conflict" });
+    const afterWrongSha = await api.listKnowledge({
+      page: 1,
+      pageSize: 100,
+    });
+    expect(
+      afterWrongSha.items.find(
+        (item) => item.ref.versionId === target.ref.versionId,
+      )?.stateVersion,
+    ).toBe(before);
+
+    await expect(
+      api.publishKnowledge(target.documentId, target.ref, {
+        requestId: REQUEST_ID,
+        expectedVersion: target.stateVersion,
+      }),
+    ).rejects.toMatchObject({ status: 409, code: "knowledge_conflict" });
+    const afterRepublish = await api.listKnowledge({
+      page: 1,
+      pageSize: 100,
+    });
+    const unchanged = afterRepublish.items.find(
+      (item) => item.ref.versionId === target.ref.versionId,
+    );
+    expect(unchanged?.stateVersion).toBe(before);
+    expect(unchanged?.status).toBe("published");
   });
 
   it("reads the authoritative planning pool generation", async () => {
