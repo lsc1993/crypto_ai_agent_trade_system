@@ -1322,6 +1322,18 @@ R2 最终 tip：`100639f09a590d5b0e8db86f3fd0417029725930`（tree `46cb2308946e8
 
 R3 验证：聚焦集合 `329 passed`（`.tmp/pytest/t14-r3-focused-final`）；定向真实 PostgreSQL 回归 `8 passed`（`.tmp/pytest/t14-r3-sql-final`）；统一后端 full `verification=passed`、`1727 collected / 1727 passed / 0 failed / 0 skipped / 0 collection errors`（`.tmp/quality/t14-r3-full-backend.json`）。Ruff/格式/Pyright/架构/迁移链通过。审查请求见 `docs/superpowers/reviews/manual-agent/T14-rereview-r3-request.md`；本轮仍不自行标记正式通过。
 
+### T14 R3 正式复审 R4 修复
+
+2026-11-26 复审对 `85364b7`/tree `12c8de2` 判 `changes_requested`（1 P1 + 2 P2，报告 `docs/superpowers/reviews/manual-agent/T14-rereview-85364b7.md`），T15 继续暂缓。R4 修复：
+
+- R3-1（P1）：新增 `ManualPlanRepository.stage_revalidation`，在检查版本同一事务内写入 `revalidation_result` 内部标记（run/revision，仅含 planRef），标记与版本原子提交；`ManualPlanRevalidationAdapter` 在取价前查询标记，命中时读取已持久化版本并重新派生 readiness，不再次调用报价或追加第二个版本。回归用真实图、重验服务、SQL 仓储、消息仓储和 coordinator 复现“版本已写、终态未提交时追加留言 → `messages_pending` → 重领”，断言报价一次、仅一个新增检查版本、留言应用一次并完成任务；独立 run 仍可重新取价。
+- R3-2（P2）：`BinanceUsdmPublicMarketGateway.get_quote` 把 200 响应中的零价/负价等 Pydantic 校验失败转换为 `MarketDataUnavailableError(response_received=True)`；报价端口据此结算 `FAILED / planning_quote_failed`，连接错误仍为 `UNKNOWN`。
+- R3-3（P2）：`build_interactive_components` 先读取规划旗标；仅开启手动规划时要求单端点 `get_quote`，缺少时在 worker 创建前 `ValueError` 拒绝；规划关闭时仅实现研究行情的网关可完成装配。`PublicMarketPlanningQuoteSource.load_quote` 在缺少 `get_quote` 时于预算预留前返回 `planning_quote_unavailable`，不恢复聚合回退。
+
+R4 最终 tip：`7c0a130dd5a2b7c2789f2295c71c1a85fb47f0b1`（tree `83483df47395629cb4c5e4f85cea76fc2dfb710b`；10 个文件 +542/-34）。R4 复审包为本文件后续文档提交，不改变实现 tip。
+
+R4 验证：聚焦集合 `332 passed`（`.tmp/pytest/t14-r4-focused-final`）；定向真实 PostgreSQL 回归 `107 passed`（`.tmp/pytest/t14-r4-sql2`，含新增迟到留言交错、标记复用和装配回归）；统一后端 full `verification=passed`、`1734 collected / 1734 passed / 0 failed / 0 skipped / 0 collection errors`（`.tmp/quality/t14-r4-full-backend-2.json`）。首次 full 曾有 `tests/api/test_manual_plans.py::test_manual_plan_view_revalidation_feedback_and_commitment` 单次失败，隔离、API 目录、agent+API 组合及复跑 full 均通过，未复现或定位到与本次修改相关的确定性原因。Ruff/格式/Pyright/架构/迁移链通过。审查请求见 `docs/superpowers/reviews/manual-agent/T14-rereview-r4-request.md`；本轮仍不自行标记正式通过。
+
 ## 后续接续规则
 
 1. T00 已由原审查助手正式通过，`reviewed_tip` 为 `f870de1`，并以 fast-forward 方式合并到 `main`。

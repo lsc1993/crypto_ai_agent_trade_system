@@ -383,6 +383,7 @@
   R1（2026-11-25）：首轮审查对 `5c2dad1` 判定 `changes_requested`（F1–F12，6 P1 + 6 P2）；修复 tip `75cffef186464a6e78fc327eefaffacbd879a2d7`（tree `02fde44121404270153cc94ec8464c267709a3ec`，40 个文件 +1378/-191），覆盖规划旗标/产品绑定、消息应用、MCP 单前缀挂载与逐请求传输预算、事实/数值校验与原子产物、CONTROL 采纳拒绝/TTL、重验降级、SSE Last-Event-ID、规划池/规则入口和知识路径绑定。R1 聚焦 305、T14 SQL 6、统一后端 full 1701 passed；复审请求 `docs/superpowers/reviews/manual-agent/T14-rereview-request.md`，T15 仍暂缓。
   R2（2026-11-26）：复审对 `75cffef` 仍判 `changes_requested`（3 P1 + 4 P2）；修复消息上下文先构建后应用、规划报价单端点单次传输、FINALIZE 产品绑定、MCP 端口探测、事实证据/内联标记、SSE 上界、pool/refs 单快照及关闭规划门禁。R2 聚焦 313、T14 SQL 6、统一后端 full 通过；复审请求 `docs/superpowers/reviews/manual-agent/T14-rereview-r2-request.md`，T15 仍暂缓。
   R3（2026-11-26）：复审对 `100639f` 仍判 `changes_requested`（2 P1 + 3 P2）；修复确定性分支/重验/旧 AP-01 恢复前的留言应用与失败终结、恢复和采纳 SQL 的运行产品绑定、宿主监听后的 MCP 可用性刷新、单端点报价与已知失败/未知结算区分、三态池读取。R3 聚焦 329、定向 SQL 8、统一后端 full 1727 passed；复审请求 `docs/superpowers/reviews/manual-agent/T14-rereview-r3-request.md`，T15 仍暂缓。
+  R4（2026-11-26）：复审对 `85364b7` 仍判 `changes_requested`（1 P1 + 2 P2）；修复重验 run/revision 幂等标记（版本与标记同事务、重领不二次取价/追加版本）、200 响应非法报价结算 FAILED、研究模式装配不再强制 `get_quote`。R4 聚焦 332、定向 SQL 107、统一后端 full 1734 passed；复审请求 `docs/superpowers/reviews/manual-agent/T14-rereview-r4-request.md`，T15 仍暂缓。
 
 ### T15：前端契约、适配器与策略/知识/规划资料页面（D4-U）
 

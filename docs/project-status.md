@@ -56,6 +56,8 @@
 
 ## 本次整理的行为
 
+2026-11-26 T14 R3 正式复审仍判 `changes_requested`（1 P1 + 2 P2；报告 `T14-rereview-85364b7.md`）后，R4 修复落地：重验使用与检查版本同事务的 run/revision 内部标记，迟到留言重排或重领复用已持久化版本，不再次取价或追加第二个版本；200 响应中的零价/负价报价按已知失败结算 FAILED；研究模式装配不再强制要求单端点 `get_quote`，开启手动规划时才在 worker 创建前明确拒绝。新的实现/验证 tip 与复审范围见 `docs/superpowers/reviews/manual-agent/T14-rereview-r4-request.md`；在用户传回原审查助手正式通过结论前，T14 仍为 `awaiting_review`，T15 不得开始。首轮至第三轮审查记录保留在进度、契约 C8.3–C8.6 和对应复审请求中。
+
 2026-11-26 T14 R2 独立复审仍判 `changes_requested`（2 P1 + 3 P2；报告 `T14-rereview-100639f.md`）后，R3 修复落地：图在确定性重验、关闭规划旧任务和已回答 AP-01 恢复前先构建并应用待处理留言，重验只执行一次；未应用留言存在时准备阶段不可恢复失败以 FAILED 终结，避免 coordinator 无限 `messages_pending` 重排；恢复路径与采纳 SQL 都重做运行产品核对；MCP 可用性改为宿主监听后的后台探测并支持临时不可达恢复；规划报价只接受单端点 `get_quote`，已知 HTTP/响应失败结算 FAILED、网络结果未知结算 UNKNOWN；规划池/refs 改为单事务三态读取。新的实现/验证 tip 与复审范围见 `docs/superpowers/reviews/manual-agent/T14-rereview-r3-request.md`；在用户传回原审查助手正式通过结论前，T14 仍为 `awaiting_review`，T15 不得开始。首轮/第二轮审查记录保留在进度、契约 C8.3/C8.4 和对应复审请求中。
 
 2026-11-26 T14 第二轮复审仍判 `changes_requested`（3 P1 + 4 P2；报告 `T14-rereview-75cffef.md`）。R2 修复已落地：消息先构建上下文后应用水位、规划报价单端点单次传输、FINALIZE 计划产品绑定、MCP 端口探测、事实证据/内联标记校验、SSE 游标上界、pool/refs 单快照、关闭规划时的公开决策与旧 AP-01 响应门禁。新的实现/验证 tip 与复审范围见 `docs/superpowers/reviews/manual-agent/T14-rereview-r2-request.md`；在用户传回原审查助手正式通过结论前，T14 仍为 `awaiting_review`，T15 不得开始。首轮审查（6 P1 + 6 P2）与 R1 修复记录保留在进度、契约 C8.3 和 `T14-rereview-request.md`。

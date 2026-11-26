@@ -347,6 +347,12 @@ AgentCapabilities 只含 enabled、modelAvailable、mcpAvailable、planningProdu
 - **F4 单端点报价与失败结算**：`PublicMarketPlanningQuoteSource` 只接受 `SingleEndpointQuoteGateway`；缺少 `get_quote` 的旧网关在构造时拒绝，删除聚合 `get_market` 回退，一次报价仍只预留/发送一个 `TRANSPORT`。`MarketDataUnavailableError.response_received` 区分已收到 3xx/4xx/5xx/无效响应（账本 `FAILED`、`planning_quote_failed`）与超时/连接失败（`UNKNOWN`）。真实 Binance 网关 + `httpx.MockTransport` 回归覆盖 200/400/503/连接错误各一次 GET、一次预留和不同结算。
 - **F11 三态一致读取**：`PlanningInputRepository.resolve_current_view` 在单事务返回 `CurrentPlanningView(pool, current)`；`get_pool_and_refs` 只调用一次，无池、有池但无资料、资料完整三态均来自同一快照，不再回退 `get_pool`。单元与真实 PostgreSQL 回归覆盖三态及“首次补齐后同一响应携带新代次和完整 refs”。
 
+### C8.6 T14 R3 正式复审（R4）修复
+
+- **R3-1 P1 重验幂等**：`ManualPlanRepository.stage_revalidation` 在写入检查版本的同一事务内写入 `revalidation_result` 内部标记（键为 run/revision，仅含 planRef），标记与版本原子提交；`ManualPlanRevalidationAdapter` 在读取计划/取价前先查询该标记，命中时直接读取已持久化版本并重新派生 readiness，不再调用报价或追加第二个版本。`ManualPlanRevalidationAdapter` 仍按计划身份与策略核对复用版本；独立 run 使用不同标记，保留后续重新取价能力。回归覆盖“版本已写、终态未提交”时追加留言、coordinator 返回 `messages_pending`、重领后复用同一引用、报价一次、版本仅一个新增、留言应用一次并完成提交。
+- **R3-2 P2 非法报价结算**：`BinanceUsdmPublicMarketGateway.get_quote` 把 `PublicPriceQuote` 的 Pydantic 校验失败（包括 200 响应中的零价/负价）转换为 `MarketDataUnavailableError("market_data_invalid_response", response_received=True)`；报价端口据此结算 `FAILED / planning_quote_failed`，不再落入通用 `UNKNOWN`。连接错误仍为 `UNKNOWN`。
+- **R3-3 P2 研究模式装配**：`build_interactive_components` 先读取 `manual_planning_enabled`；仅当手动规划开启时才要求注入行情网关实现单端点 `get_quote`，缺少时在创建 worker 前 `ValueError` 拒绝；规划关闭时允许仅实现 `get_summaries`/`get_market` 的研究网关完成装配。`PublicMarketPlanningQuoteSource.load_quote` 在缺少 `get_quote` 时于预算预留前返回 `planning_quote_unavailable`，不恢复聚合 `get_market` 回退。
+
 ## C9. 前向迁移与配置契约
 
 | 任务 | 新迁移文件（`backend/alembic/versions/`） | 主表及约束 |
