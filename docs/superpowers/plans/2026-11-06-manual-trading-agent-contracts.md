@@ -353,6 +353,11 @@ AgentCapabilities 只含 enabled、modelAvailable、mcpAvailable、planningProdu
 - **R3-2 P2 非法报价结算**：`BinanceUsdmPublicMarketGateway.get_quote` 把 `PublicPriceQuote` 的 Pydantic 校验失败（包括 200 响应中的零价/负价）转换为 `MarketDataUnavailableError("market_data_invalid_response", response_received=True)`；报价端口据此结算 `FAILED / planning_quote_failed`，不再落入通用 `UNKNOWN`。连接错误仍为 `UNKNOWN`。
 - **R3-3 P2 研究模式装配**：`build_interactive_components` 先读取 `manual_planning_enabled`；仅当手动规划开启时才要求注入行情网关实现单端点 `get_quote`，缺少时在创建 worker 前 `ValueError` 拒绝；规划关闭时允许仅实现 `get_summaries`/`get_market` 的研究网关完成装配。`PublicMarketPlanningQuoteSource.load_quote` 在缺少 `get_quote` 时于预算预留前返回 `planning_quote_unavailable`，不恢复聚合 `get_market` 回退。
 
+### C8.7 T14 R4 正式复审（R5）修复
+
+- **R4-1 P2 幂等键计划绑定**：`_load_revalidation_marker` 在返回标记引用前读取 `ManualPlanVersionRecord`，核对版本属于当前工作台、指纹与标记一致，并在传入目标计划时比较 `version.plan_id`。同一 run/revision 的幂等键绑定另一计划时返回稳定 `ManualPlanConflictError(code="manual_plan_revalidation_conflict")`，不返回首个计划的结果，也不写入新检查版本。适配器读取标记时传入当前目标计划，仓储 `stage_revalidation` 命中分支同样校验；同计划重领复用与独立 run 重新取价正例保留。
+- **非阻塞测试稳定性**：`AgentSessionManager.cookie_max_age` 使用会话管理器自身时钟计算 Cookie `Max-Age`，路由不再使用宿主系统时间；固定时钟夹具下 Cookie 不再降为 1 秒，回归断言 `Max-Age=28800`。该修复不改变生产会话 TTL，只消除测试时钟基准不一致。
+
 ## C9. 前向迁移与配置契约
 
 | 任务 | 新迁移文件（`backend/alembic/versions/`） | 主表及约束 |

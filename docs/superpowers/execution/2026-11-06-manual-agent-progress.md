@@ -1334,6 +1334,15 @@ R4 最终 tip：`7c0a130dd5a2b7c2789f2295c71c1a85fb47f0b1`（tree `83483df473956
 
 R4 验证：聚焦集合 `332 passed`（`.tmp/pytest/t14-r4-focused-final`）；定向真实 PostgreSQL 回归 `107 passed`（`.tmp/pytest/t14-r4-sql2`，含新增迟到留言交错、标记复用和装配回归）；统一后端 full `verification=passed`、`1734 collected / 1734 passed / 0 failed / 0 skipped / 0 collection errors`（`.tmp/quality/t14-r4-full-backend-2.json`）。首次 full 曾有 `tests/api/test_manual_plans.py::test_manual_plan_view_revalidation_feedback_and_commitment` 单次失败，隔离、API 目录、agent+API 组合及复跑 full 均通过，未复现或定位到与本次修改相关的确定性原因。Ruff/格式/Pyright/架构/迁移链通过。审查请求见 `docs/superpowers/reviews/manual-agent/T14-rereview-r4-request.md`；本轮仍不自行标记正式通过。
 
+### T14 R4 正式复审 R5 修复
+
+2026-11-26 复审对 `7c0a130`/tree `83483df` 判 `changes_requested`（1 P2，报告 `docs/superpowers/reviews/manual-agent/T14-rereview-7c0a130.md`），T15 继续暂缓。R5 修复：
+
+- R4-1（P2）：`_load_revalidation_marker` 在返回引用前读取 `ManualPlanVersionRecord`，核对版本属于当前工作台、指纹与标记一致，并在传入目标计划时比较 `version.plan_id`；同一 run/revision 的幂等键绑定另一计划时返回稳定 `manual_plan_revalidation_conflict`，不返回首个计划结果、不追加版本。适配器取标记时传入目标计划，`stage_revalidation` 命中分支同样校验；同计划重领复用与独立 run 重新取价正例保留。
+- 非阻塞测试稳定性：`AgentSessionManager.cookie_max_age` 改用会话管理器自身时钟，路由不再用宿主系统时间计算 Max-Age；固定时钟夹具下 Cookie 不再降为 1 秒，回归断言 `Max-Age=28800`。
+
+R5 验证：聚焦集合 `332 passed`（`.tmp/pytest/t14-r5-focused-final`）；定向真实 PostgreSQL 回归 `108 passed`（`.tmp/pytest/t14-r5-sql`，含新增跨计划冲突用例）；统一后端 full `verification=passed`、`1735 collected / 1735 passed / 0 failed / 0 skipped / 0 collection errors`（`.tmp/quality/t14-r5-full-backend.json`）。Ruff/格式/Pyright/架构/迁移链通过。审查请求见 `docs/superpowers/reviews/manual-agent/T14-rereview-r5-request.md`；本轮仍不自行标记正式通过。
+
 ## 后续接续规则
 
 1. T00 已由原审查助手正式通过，`reviewed_tip` 为 `f870de1`，并以 fast-forward 方式合并到 `main`。

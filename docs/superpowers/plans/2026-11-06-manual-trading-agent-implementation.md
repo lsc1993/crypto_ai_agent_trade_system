@@ -384,6 +384,7 @@
   R2（2026-11-26）：复审对 `75cffef` 仍判 `changes_requested`（3 P1 + 4 P2）；修复消息上下文先构建后应用、规划报价单端点单次传输、FINALIZE 产品绑定、MCP 端口探测、事实证据/内联标记、SSE 上界、pool/refs 单快照及关闭规划门禁。R2 聚焦 313、T14 SQL 6、统一后端 full 通过；复审请求 `docs/superpowers/reviews/manual-agent/T14-rereview-r2-request.md`，T15 仍暂缓。
   R3（2026-11-26）：复审对 `100639f` 仍判 `changes_requested`（2 P1 + 3 P2）；修复确定性分支/重验/旧 AP-01 恢复前的留言应用与失败终结、恢复和采纳 SQL 的运行产品绑定、宿主监听后的 MCP 可用性刷新、单端点报价与已知失败/未知结算区分、三态池读取。R3 聚焦 329、定向 SQL 8、统一后端 full 1727 passed；复审请求 `docs/superpowers/reviews/manual-agent/T14-rereview-r3-request.md`，T15 仍暂缓。
   R4（2026-11-26）：复审对 `85364b7` 仍判 `changes_requested`（1 P1 + 2 P2）；修复重验 run/revision 幂等标记（版本与标记同事务、重领不二次取价/追加版本）、200 响应非法报价结算 FAILED、研究模式装配不再强制 `get_quote`。R4 聚焦 332、定向 SQL 107、统一后端 full 1734 passed；复审请求 `docs/superpowers/reviews/manual-agent/T14-rereview-r4-request.md`，T15 仍暂缓。
+  R5（2026-11-26）：复审对 `7c0a130` 判 1 P2（同一幂等键换计划返回首个计划结果）；修复标记返回前核对引用版本工作台/指纹/目标计划，跨计划稳定冲突且不追加版本；另修正 Cookie Max-Age 的测试时钟基准。R5 聚焦 332、定向 SQL 108、统一后端 full 1735 passed；复审请求 `docs/superpowers/reviews/manual-agent/T14-rereview-r5-request.md`，T15 仍暂缓。
 
 ### T15：前端契约、适配器与策略/知识/规划资料页面（D4-U）
 
