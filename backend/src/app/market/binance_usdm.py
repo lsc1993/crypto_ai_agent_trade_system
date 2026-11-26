@@ -19,6 +19,7 @@ from types import MappingProxyType
 from typing import cast
 
 import httpx
+from pydantic import ValidationError
 
 from app.market.cache import AsyncTtlCache
 from app.market.contracts import (
@@ -226,12 +227,21 @@ class BinanceUsdmPublicMarketGateway:
                 "公开报价时间来自未来",
                 response_received=True,
             )
-        return PublicPriceQuote(
-            price=_decimal(row, "lastPrice"),
-            observed_at=observed_at,
-            fetched_at=fetched_at,
-            source=SOURCE_NAME,
-        )
+        try:
+            return PublicPriceQuote(
+                price=_decimal(row, "lastPrice"),
+                observed_at=observed_at,
+                fetched_at=fetched_at,
+                source=SOURCE_NAME,
+            )
+        except ValidationError as error:
+            # 已收到完整 200 响应但价格为零/负或字段结构无效，属于已知失败；
+            # 不能落入传输未知分支，否则审计会把已判定拒绝误记为 outcome unknown。
+            raise MarketDataUnavailableError(
+                "market_data_invalid_response",
+                "公开报价字段无效",
+                response_received=True,
+            ) from error
 
     # 获取一个标的的摘要与指定周期 K 线，并由各缓存独立控制新鲜度。
     async def get_market(

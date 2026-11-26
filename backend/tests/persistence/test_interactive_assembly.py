@@ -26,7 +26,10 @@ from tests.conftest import MigratedDatabase
 async def test_revalidation_blocked_readiness_degrades_task_and_keeps_version() -> None:
     reference = ArtifactRef(artifact_id=uuid4(), sha256="a" * 64)
     view = SimpleNamespace(plan_ref=reference)
-    plans = SimpleNamespace(read=_read_view(view))
+    plans = SimpleNamespace(
+        read=_read_view(view),
+        load_revalidation_result=_no_revalidation_marker,
+    )
     planning = SimpleNamespace(revalidate=_blocked_revalidation(reference))
     adapter = ManualPlanRevalidationAdapter(
         plans=cast(Any, plans),
@@ -38,6 +41,11 @@ async def test_revalidation_blocked_readiness_degrades_task_and_keeps_version() 
     )
     assert result.refs == (reference,)
     assert result.reason_code == "plan_revalidation_blocked"
+
+
+async def _no_revalidation_marker(fence: Any) -> None:
+    _ = fence
+    return None
 
 
 def _read_view(view: Any) -> Any:
@@ -56,11 +64,70 @@ def _blocked_revalidation(plan_ref: ArtifactRef) -> Any:
     return revalidate
 
 
+@pytest.mark.asyncio
+async def test_revalidation_adapter_reuses_persisted_result_without_quote() -> None:
+    context = graph_fixtures.context()
+    plan_id = uuid4()
+    reference = ArtifactRef(artifact_id=uuid4(), sha256="b" * 64)
+    view = SimpleNamespace(
+        plan_ref=reference,
+        plan=SimpleNamespace(
+            plan_id=plan_id,
+            strategy_ref=context.strategy_ref,
+        ),
+        readiness=PlanReadiness.READY_FOR_REVIEW,
+    )
+    calls: list[str] = []
+
+    async def load_marker(fence: Any) -> ArtifactRef:
+        _ = fence
+        calls.append("load")
+        return reference
+
+    async def read_version(workspace_id: Any, plan_ref: Any) -> Any:
+        _ = workspace_id
+        assert plan_ref == reference
+        calls.append("read_version")
+        return view
+
+    async def revalidate(context_arg: Any, ref: Any) -> Any:
+        _ = context_arg, ref
+        calls.append("revalidate")
+        raise AssertionError("marker 命中时不得再次取价或重验")
+
+    adapter = ManualPlanRevalidationAdapter(
+        plans=cast(
+            Any,
+            SimpleNamespace(
+                load_revalidation_result=load_marker,
+                read_version=read_version,
+            ),
+        ),
+        planning=cast(ManualPlanningService, SimpleNamespace(revalidate=revalidate)),
+    )
+    result = await adapter.revalidate(context, plan_id)
+
+    assert result.refs == (reference,)
+    assert result.reason_code is None
+    assert calls == ["load", "read_version"]
+
+
 class _QuoteMarketStub:
     # 装配只要求单端点 get_quote 存在；本测试不触发任何行情读取。
     async def get_quote(self, symbol: Any) -> Any:
         _ = symbol
         raise AssertionError("synthetic assembly must not read quotes")
+
+
+class _ResearchMarketStub:
+    # 仅实现研究行情接口的注入网关；规划关闭时必须能完成装配。
+    async def get_summaries(self, symbols: Any) -> Any:
+        _ = symbols
+        raise AssertionError("synthetic assembly must not read summaries")
+
+    async def get_market(self, symbol: Any, timeframes: Any) -> Any:
+        _ = symbol, timeframes
+        raise AssertionError("synthetic assembly must not read market detail")
 
 
 @pytest.mark.asyncio
@@ -77,7 +144,7 @@ async def test_planning_disabled_removes_tool_from_production_catalog(
         components = await build_interactive_components(
             settings=settings,
             session_factory=migrated_database.session_factory,
-            market=cast(PublicMarketGateway, _QuoteMarketStub()),
+            market=cast(PublicMarketGateway, _ResearchMarketStub()),
             mcp_runtime=None,
             model_transport=transport,
             allowed_origins=("http://localhost:5173",),
@@ -88,6 +155,32 @@ async def test_planning_disabled_removes_tool_from_production_catalog(
     assert components.planning_enabled is False
     assert "build_manual_trade_plan" not in components.tool_names
     assert "read_market_evidence" in components.tool_names
+
+
+@pytest.mark.asyncio
+async def test_planning_enabled_rejects_research_only_market_before_worker(
+    migrated_database: MigratedDatabase,
+) -> None:
+    # 开启手动规划时，缺少单端点 get_quote 的注入网关必须在装配阶段明确拒绝，
+    # 不能等到 worker 运行或退化为聚合行情读取。
+    settings = AppSettings(
+        database_url=None,
+        interactive_agent_enabled=True,
+        manual_planning_enabled=True,
+    )
+    transport = httpx.AsyncClient()
+    try:
+        with pytest.raises(ValueError):
+            await build_interactive_components(
+                settings=settings,
+                session_factory=migrated_database.session_factory,
+                market=cast(PublicMarketGateway, _ResearchMarketStub()),
+                mcp_runtime=None,
+                model_transport=transport,
+                allowed_origins=("http://localhost:5173",),
+            )
+    finally:
+        await transport.aclose()
 
 
 @pytest.mark.asyncio

@@ -204,7 +204,7 @@ class ManualPlanningService:
                 material_hash=request.material_sha256(),
                 checks=blocked_checks,
             )
-            new_ref = await self._plans.stage(
+            new_ref = await self._plans.stage_revalidation(
                 context.fence,
                 plan,
                 blocked_checklist,
@@ -229,7 +229,7 @@ class ManualPlanningService:
             raise PlanningMaterialChangedError()
 
         checklist = build_manual_checklist(request, size, checks)
-        new_ref = await self._plans.stage(context.fence, plan, checklist, checks)
+        new_ref = await self._plans.stage_revalidation(context.fence, plan, checklist, checks)
         refreshed = await self._plans.read_version(workspace_id, new_ref)
         if refreshed is None:
             raise ManualPlanStorageError("重验暂存后无法读取")

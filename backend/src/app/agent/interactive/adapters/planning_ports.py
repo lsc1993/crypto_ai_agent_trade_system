@@ -98,10 +98,6 @@ class PublicMarketPlanningQuoteSource:
         budget: BudgetLedger | None = None,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
-        # 构造时 fail-closed：旧网关没有 get_quote 时不能退化为聚合读取，
-        # 否则一次预算调用可能对应多次 HTTP，破坏逐请求结算口径。
-        if not callable(getattr(market, "get_quote", None)):
-            raise ValueError("规划报价网关必须提供单端点 get_quote")
         self._market = market
         self._budget = budget
         self._clock = clock or (lambda: datetime.now(UTC))
@@ -111,6 +107,10 @@ class PublicMarketPlanningQuoteSource:
         context: ExecutionContext,
         product: ProductKey,
     ) -> PlanningQuote:
+        # 仅研究模式可能注入旧研究网关；此端口一旦被调用就必须有单端点方法。
+        # 在预算预留前 fail-closed，不能退化为一次额度调用聚合行情。
+        if not callable(getattr(self._market, "get_quote", None)):
+            raise PlanningServiceError("planning_quote_unavailable")
         attempt = None
         if self._budget is not None:
             status = await self._budget.status(context.fence)

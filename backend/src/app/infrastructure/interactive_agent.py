@@ -76,13 +76,13 @@ from app.infrastructure.persistence.strategy_catalog import SqlAlchemyStrategyCa
 from app.market.gateway import PublicMarketGateway
 from app.research.knowledge.service import KnowledgeService
 from app.research.strategies.service import StrategyEvaluatorRegistry, StrategyService
-from app.shared.agent_types import JsonValue
+from app.shared.agent_types import ArtifactRef, JsonValue
 from app.shared.config import AppSettings
 from app.trade_planning.commitments import CommitmentService
 from app.trade_planning.contracts import PlanReadiness
 from app.trade_planning.feedback import FeedbackService
 from app.trade_planning.input_service import PlanningInputService
-from app.trade_planning.ports import ManualPlanNotFoundError
+from app.trade_planning.ports import ManualPlanConflictError, ManualPlanNotFoundError
 from app.trade_planning.product_support import PlanningProductCatalog
 from app.trade_planning.service import ManualPlanningService
 
@@ -145,16 +145,43 @@ class ManualPlanRevalidationAdapter:
         context: ExecutionContext,
         plan_id: UUID,
     ) -> PlanRevalidationResult:
+        # 迟到留言会让同一 run 在版本已写、终态未提交时被 coordinator 重排。
+        # 优先复用该 run/revision 已持久化的版本，避免再次取价或追加第二个检查版本。
+        marker_ref = await self._plans.load_revalidation_result(context.fence)
+        if marker_ref is not None:
+            return await self._result_for_existing(context, plan_id, marker_ref)
         view = await self._plans.read(context.fence.workspace_id, plan_id)
         if view is None:
             raise ManualPlanNotFoundError("手动计划不存在")
         result = await self._planning.revalidate(context, view.plan_ref)
         # 重验可能已保存 blocked/needs_inputs 检查版本；任务不能显示 completed。
-        allowed = {PlanReadiness.READY_FOR_REVIEW, PlanReadiness.READY_FOR_MANUAL_EXECUTION}
-        reason = (
-            None if result.readiness in allowed else f"plan_revalidation_{result.readiness.value}"
-        )
-        return PlanRevalidationResult(refs=(result.plan_ref,), reason_code=reason)
+        return _revalidation_result(result.plan_ref, result.readiness)
+
+    # 复用标记指向的版本时仍核对计划身份与策略，并按当前权威视图重新派生 readiness。
+    async def _result_for_existing(
+        self,
+        context: ExecutionContext,
+        plan_id: UUID,
+        plan_ref: ArtifactRef,
+    ) -> PlanRevalidationResult:
+        view = await self._plans.read_version(context.fence.workspace_id, plan_ref)
+        if (
+            view is None
+            or view.plan.plan_id != plan_id
+            or view.plan.strategy_ref != context.strategy_ref
+        ):
+            raise ManualPlanConflictError(
+                "重验复用的计划版本与请求不一致",
+                code="manual_plan_integrity_violation",
+            )
+        return _revalidation_result(plan_ref, view.readiness)
+
+
+# 重验 readiness 映射为稳定降级原因；ready_for_review/ready_for_manual_execution 视为成功。
+def _revalidation_result(plan_ref: ArtifactRef, readiness: PlanReadiness) -> PlanRevalidationResult:
+    allowed = {PlanReadiness.READY_FOR_REVIEW, PlanReadiness.READY_FOR_MANUAL_EXECUTION}
+    reason = None if readiness in allowed else f"plan_revalidation_{readiness.value}"
+    return PlanRevalidationResult(refs=(plan_ref,), reason_code=reason)
 
 
 # 生产装配：session_factory 必备；MCP runtime 由 main 先构造/挂载，再在这里查询客户端登记。
@@ -172,6 +199,12 @@ async def build_interactive_components(
 
     def clock() -> datetime:
         return datetime.now(UTC)
+
+    # 规划关闭时仍装配研究图，但不能要求仅研究网关实现单端点报价；开启规划时
+    # 必须在创建服务/worker 前明确拒绝缺少 get_quote 的注入网关，且不恢复聚合回退。
+    planning_enabled = settings.manual_planning_enabled
+    if planning_enabled and not callable(getattr(market, "get_quote", None)):
+        raise ValueError("手动规划需要单端点 get_quote 行情网关")
 
     run_repository = SqlAlchemyAgentRunRepository(session_factory, clock=clock)
     interaction_repository = SqlAlchemyAgentInteractionRepository(session_factory, clock=clock)
@@ -229,7 +262,6 @@ async def build_interactive_components(
         clock=clock,
     )
     planning_tool = PlanningToolHandler(planning_service, clock=clock)
-    planning_enabled = settings.manual_planning_enabled
 
     # MCP 可用时用真实 TCP 只读客户端替换同名本地策略处理器；不可用时保留受控本地实现，
     # 但能力接口明确 mcpAvailable=false，不能把本地调用冒充 MCP 发送。

@@ -89,6 +89,16 @@ class ManualPlanRepository(Protocol):
         checks: tuple[ValidationCheck, ...],
     ) -> ArtifactRef: ...
 
+    # 重验专用写入：在版本同一事务内记录 run/revision 幂等标记；同一重验 run 重排或
+    # 重领时直接复用已持久化版本，不再次取价或追加第二个检查版本。
+    async def stage_revalidation(
+        self,
+        fence: RunFence,
+        plan: ManualTradePlan,
+        checklist: ManualChecklist,
+        checks: tuple[ValidationCheck, ...],
+    ) -> ArtifactRef: ...
+
     async def read(self, workspace_id: UUID, plan_id: UUID) -> ManualPlanView | None: ...
 
     async def read_version(

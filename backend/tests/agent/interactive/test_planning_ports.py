@@ -20,6 +20,7 @@ from app.agent_runs.segments import RunFence
 from app.market.binance_usdm import BINANCE_USDM_BASE_URL, BinanceUsdmPublicMarketGateway
 from app.market.contracts import MarketDataUnavailableError
 from app.shared.agent_types import ProductKey
+from app.trade_planning.service import PlanningServiceError
 from tests.agent.interactive import graph_fixtures
 
 NOW = datetime(2026, 11, 25, 12, 0, tzinfo=UTC)
@@ -127,8 +128,12 @@ def _product() -> ProductKey:
 def _ticker_payload() -> dict[str, object]:
     return {
         "lastPrice": "42000",
-        "closeTime": int(NOW.timestamp() * 1000),
+        "closeTime": _close_time(),
     }
+
+
+def _close_time() -> int:
+    return int(NOW.timestamp() * 1000)
 
 
 @pytest.mark.asyncio
@@ -170,6 +175,8 @@ async def test_planning_quote_uses_one_budgeted_single_endpoint_read() -> None:
     (
         ("upstream_rejected", AttemptStatus.FAILED, "planning_quote_failed"),
         ("upstream_unavailable", AttemptStatus.FAILED, "planning_quote_failed"),
+        ("zero_price", AttemptStatus.FAILED, "planning_quote_failed"),
+        ("negative_price", AttemptStatus.FAILED, "planning_quote_failed"),
         ("network_unknown", AttemptStatus.UNKNOWN, "planning_quote_outcome_unknown"),
     ),
 )
@@ -178,7 +185,7 @@ async def test_quote_settles_known_response_failure_and_unknown_transport_differ
     expected_status: AttemptStatus,
     expected_reason: str,
 ) -> None:
-    # 400/503 是已收到的上游响应，属于已知失败；连接错误无法确定上游是否处理，记为未知。
+    # 400/503/非法价格是已收到的上游响应，属于已知失败；连接错误无法确定上游是否处理，记为未知。
     requests: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -187,6 +194,10 @@ async def test_quote_settles_known_response_failure_and_unknown_transport_differ
             return httpx.Response(400, json={"code": -1})
         if mode == "upstream_unavailable":
             return httpx.Response(503)
+        if mode == "zero_price":
+            return httpx.Response(200, json={"lastPrice": "0", "closeTime": _close_time()})
+        if mode == "negative_price":
+            return httpx.Response(200, json={"lastPrice": "-1", "closeTime": _close_time()})
         raise httpx.ConnectError("synthetic network failure", request=request)
 
     async with httpx.AsyncClient(
@@ -211,11 +222,21 @@ async def test_quote_settles_known_response_failure_and_unknown_transport_differ
     assert budget.results[0].reason_code == expected_reason
 
 
-def test_planning_quote_rejects_gateway_without_single_endpoint_method() -> None:
+@pytest.mark.asyncio
+async def test_quote_source_rejects_aggregating_gateway_before_budget_or_market_call() -> None:
+    # 仅研究模式可构造端口，但真正读取报价时必须在预留预算前 fail-closed；
+    # 不能用一次预算调用 get_market 聚合多个 HTTP 请求。
     market = AggregatingMarket()
-    with pytest.raises(ValueError):
-        PublicMarketPlanningQuoteSource(
-            market=cast(SingleEndpointQuoteGateway, market),
-            clock=lambda: NOW,
-        )
+    budget = RecordingBudget()
+    source = PublicMarketPlanningQuoteSource(
+        market=cast(SingleEndpointQuoteGateway, market),
+        budget=budget,
+        clock=lambda: NOW,
+    )
+
+    with pytest.raises(PlanningServiceError) as error:
+        await source.load_quote(graph_fixtures.context(), _product())
+
+    assert error.value.code == "planning_quote_unavailable"
     assert market.calls == 0
+    assert budget.requests == []

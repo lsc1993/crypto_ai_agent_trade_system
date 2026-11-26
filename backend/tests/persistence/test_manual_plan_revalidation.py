@@ -7,13 +7,16 @@ from datetime import datetime, timedelta
 from uuid import UUID, uuid4
 
 import pytest
+from sqlalchemy import func, select
 
+from app.agent.interactive.graph import GraphDependencies, build_interactive_graph
 from app.agent_runs.decisions import ControlAction
 from app.agent_runs.interactions import (
     InteractionDecision,
     InteractionDraft,
     InteractionResponse,
 )
+from app.agent_runs.messages import MessageKind, MessageService, UserMessage
 from app.agent_runs.segments import (
     CompletionDecisionKind,
     ExecutionContext,
@@ -21,16 +24,19 @@ from app.agent_runs.segments import (
     SegmentOutcome,
     SegmentOutcomeKind,
 )
+from app.infrastructure.interactive_agent import ManualPlanRevalidationAdapter
 from app.infrastructure.persistence.agent_commit_coordinator import (
     SqlAlchemyAgentCommitCoordinator,
 )
 from app.infrastructure.persistence.agent_interaction_repository import (
     SqlAlchemyAgentInteractionRepository,
+    SqlAlchemyAgentMessageRepository,
 )
 from app.infrastructure.persistence.agent_run_repository import SqlAlchemyAgentRunRepository
 from app.infrastructure.persistence.manual_plan_repository import (
     SqlAlchemyManualPlanRepository,
 )
+from app.infrastructure.persistence.models.manual_plans import ManualPlanVersionRecord
 from app.infrastructure.persistence.planning_input_repository import (
     SqlAlchemyPlanningInputRepository,
 )
@@ -45,6 +51,7 @@ from app.trade_planning.contracts import (
 from app.trade_planning.input_service import PlanningInputService
 from app.trade_planning.inputs import PlanningRiskPolicyDraft
 from app.trade_planning.service import ManualPlanningService
+from tests.agent.interactive import graph_fixtures
 from tests.conftest import MigratedDatabase
 from tests.persistence.manual_plan_support import (
     SQL_NOW as NOW,
@@ -82,8 +89,29 @@ class FixedQuoteSource:
         return self.quote
 
 
+@dataclass
+class CountingQuoteSource:
+    quote: PlanningQuote
+    calls: int = 0
+
+    async def load_quote(self, context: ExecutionContext, product: ProductKey) -> PlanningQuote:
+        _ = (context, product)
+        self.calls += 1
+        return self.quote
+
+
 def _plans(database: MigratedDatabase) -> SqlAlchemyManualPlanRepository:
     return SqlAlchemyManualPlanRepository(database.session_factory, clock=lambda: NOW)
+
+
+async def _version_count(database: MigratedDatabase, plan_id: UUID) -> int:
+    async with database.session_factory() as session:
+        value = await session.scalar(
+            select(func.count())
+            .select_from(ManualPlanVersionRecord)
+            .where(ManualPlanVersionRecord.plan_id == plan_id)
+        )
+    return int(value or 0)
 
 
 def _coordinator(database: MigratedDatabase) -> SqlAlchemyAgentCommitCoordinator:
@@ -239,6 +267,159 @@ async def test_revalidation_appends_version_without_extending_plan_or_reopening_
     old_run = await runs.get(workspace, old_run_id)
     assert old_run is not None
     assert old_run.status.value == "completed"
+
+
+@pytest.mark.asyncio
+async def test_revalidation_marker_reuses_same_run_version_on_reclaim(
+    migrated_database: MigratedDatabase,
+) -> None:
+    # 模拟“版本已写、终态未提交”的迟到留言重排：同一 run/revision 重领后必须复用
+    # 已持久化检查版本，不追加第二份；另一个独立 run 仍可正常重新取价。
+    workspace = uuid4()
+    fixture = build_fixture()
+    _, plan_ref = await _adopt(migrated_database, workspace, fixture)
+    repository = _plans(migrated_database)
+    fresh_quote = fixture.request.quote.model_copy(
+        update={
+            "artifact": ArtifactRef(artifact_id=uuid4(), sha256="e" * 64),
+            "observed_at": NOW + timedelta(seconds=1),
+            "expires_at": NOW + timedelta(seconds=61),
+        }
+    )
+    context = await _running_context(migrated_database, workspace, fixture)
+    service = await _revalidating_service(
+        migrated_database,
+        fixture,
+        now=NOW + timedelta(seconds=2),
+        quote=fresh_quote,
+    )
+
+    first = await service.revalidate(context, plan_ref)
+    assert await _version_count(migrated_database, fixture.plan.plan_id) == 2
+    marker = await repository.load_revalidation_result(context.fence)
+    assert marker == first.plan_ref
+
+    # 同一 run/revision 重排：服务或仓储都不会写出第二个版本。
+    second = await service.revalidate(context, plan_ref)
+    assert second.plan_ref == first.plan_ref
+    assert await _version_count(migrated_database, fixture.plan.plan_id) == 2
+
+    # 独立的后续重验请求仍会重新取价并生成新版本，不能被前一个 run 的标记吞掉。
+    other_context = await _running_context(migrated_database, workspace, fixture)
+    other_quote = fixture.request.quote.model_copy(
+        update={
+            "artifact": ArtifactRef(artifact_id=uuid4(), sha256="f" * 64),
+            "observed_at": NOW + timedelta(seconds=3),
+            "expires_at": NOW + timedelta(seconds=63),
+        }
+    )
+    other_service = await _revalidating_service(
+        migrated_database,
+        fixture,
+        now=NOW + timedelta(seconds=4),
+        quote=other_quote,
+    )
+    third = await other_service.revalidate(other_context, plan_ref)
+    assert third.plan_ref != first.plan_ref
+    assert await _version_count(migrated_database, fixture.plan.plan_id) == 3
+
+
+@pytest.mark.asyncio
+async def test_late_message_requeue_reuses_revalidation_result_without_second_quote(
+    migrated_database: MigratedDatabase,
+) -> None:
+    # 精确复现复审时序：版本已写、终态未提交时追加留言，coordinator 返回
+    # messages_pending；重新认领后应用留言并复用已持久化版本，报价只取一次。
+    workspace = uuid4()
+    fixture = build_fixture()
+    await _adopt(migrated_database, workspace, fixture)
+    now = NOW + timedelta(seconds=2)
+    fresh_quote = fixture.request.quote.model_copy(
+        update={
+            "artifact": ArtifactRef(artifact_id=uuid4(), sha256="a" * 64),
+            "observed_at": NOW + timedelta(seconds=1),
+            "expires_at": NOW + timedelta(seconds=61),
+        }
+    )
+    quote_source = CountingQuoteSource(fresh_quote)
+    planning = ManualPlanningService(
+        input_repository=SqlAlchemyPlanningInputRepository(
+            migrated_database.session_factory,
+            clock=lambda: now,
+        ),
+        candidate_source=FixedCandidateSource(fixture),
+        quote_source=quote_source,
+        plan_repository=_plans(migrated_database),
+        clock=lambda: now,
+    )
+    adapter = ManualPlanRevalidationAdapter(
+        plans=_plans(migrated_database),
+        planning=planning,
+    )
+    runs = SqlAlchemyAgentRunRepository(migrated_database.session_factory)
+    coordinator = _coordinator(migrated_database)
+    data = run_input(fixture).model_copy(update={"revalidate_plan_id": fixture.plan.plan_id})
+    created = await runs.enqueue(workspace, data)
+    context = await coordinator.claim(uuid4())
+    assert context is not None and context.fence.run_id == created.run_id
+    await write_audit_prefix(coordinator, context, fixture)
+
+    message_service = MessageService(
+        SqlAlchemyAgentMessageRepository(migrated_database.session_factory)
+    )
+    runner = build_interactive_graph(
+        GraphDependencies(
+            runs=runs,
+            budget=graph_fixtures.FakeBudget(),
+            evidence=graph_fixtures.FakeEvidence(),
+            contexts=graph_fixtures.FakeContexts(graph_fixtures.model_context(context)),
+            tools=graph_fixtures.FakeTools(),
+            model=graph_fixtures.FakeModel([]),
+            interactions=graph_fixtures.FakeInteractions(),
+            artifacts=graph_fixtures.FakeStager(),
+            plan_reviews=None,
+            revalidations=adapter,
+            messages=message_service,
+            clock=lambda: now,
+        )
+    )
+
+    first = await runner.run(context)
+    assert first.kind is SegmentOutcomeKind.COMPLETED
+    assert len(first.artifact_refs) == 1
+    assert quote_source.calls == 1
+
+    # 在图返回之后、终态提交之前写入迟到留言，强制 coordinator 重排同一 run。
+    await message_service.record(
+        workspace,
+        created.run_id,
+        UserMessage(
+            request_id=uuid4(),
+            kind=MessageKind.TEXT,
+            text="迟到的留言",
+        ),
+    )
+    deferred = await coordinator.commit(context.fence, first)
+    assert deferred.kind is CompletionDecisionKind.MESSAGES_PENDING
+
+    resumed = await coordinator.claim(uuid4())
+    assert resumed is not None and resumed.fence.run_id == created.run_id
+    await write_audit_prefix(coordinator, resumed, fixture)
+
+    second = await runner.run(resumed)
+    assert second.kind is SegmentOutcomeKind.COMPLETED
+    assert second.applied_message_seq == 1
+    assert second.artifact_refs == first.artifact_refs
+    # 标记命中后不得再次取价；同一重验 run 只留下一个新增检查版本。
+    assert quote_source.calls == 1
+    assert await _version_count(migrated_database, fixture.plan.plan_id) == 2
+
+    committed = await coordinator.commit(resumed.fence, second)
+    assert committed.kind is CompletionDecisionKind.COMMITTED
+    saved = await runs.get(workspace, created.run_id)
+    assert saved is not None
+    assert saved.status.value == "completed"
+    assert saved.applied_message_seq == 1
 
 
 @pytest.mark.asyncio

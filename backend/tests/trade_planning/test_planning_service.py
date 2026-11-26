@@ -173,6 +173,9 @@ class InMemoryPlanRepository:
     adoption: PlanAdoption | None = None
     commitment: PlanCommitment | None = None
     after_stage: Callable[[], None] | None = None
+    revalidation_markers: dict[tuple[UUID, int], ArtifactRef] = field(
+        default_factory=dict[tuple[UUID, int], ArtifactRef]
+    )
 
     async def stage(
         self,
@@ -217,6 +220,21 @@ class InMemoryPlanRepository:
         self.versions.append(view)
         if self.after_stage is not None:
             self.after_stage()
+        return ref
+
+    async def stage_revalidation(
+        self,
+        fence: RunFence,
+        plan: ManualTradePlan,
+        checklist: ManualChecklist,
+        checks: tuple[ValidationCheck, ...],
+    ) -> ArtifactRef:
+        # 内存替身模拟 SQL 标记：同一 run/revision 重排时复用第一次版本。
+        marker = self.revalidation_markers.get((fence.run_id, fence.revision))
+        if marker is not None:
+            return marker
+        ref = await self.stage(fence, plan, checklist, checks)
+        self.revalidation_markers[(fence.run_id, fence.revision)] = ref
         return ref
 
     async def read(self, workspace_id: UUID, plan_id: UUID) -> ManualPlanView | None:
@@ -519,6 +537,23 @@ async def test_revalidate_appends_new_check_version_without_extending_plan_expir
     assert result.plan.material_hash == built.plan.material_hash
     assert result.plan_ref != built.plan_ref
     assert original_view.plan_ref == built.plan_ref
+    assert len(plans.versions) == 2
+
+
+@pytest.mark.asyncio
+async def test_revalidate_same_run_reuses_persisted_check_version_on_reclaim() -> None:
+    inputs, request = _inputs()
+    service, plans = _service(inputs, request)
+    context = _context()
+    built = await service.build(context, str(request.candidate.candidate_id), request.refs)
+
+    first = await service.revalidate(context, built.plan_ref)
+    assert len(plans.versions) == 2
+
+    # 同一 run/revision 重排时不追加第二个检查版本；即使上层重复调用服务，
+    # 仓储标记也会返回第一次持久化的引用。
+    second = await service.revalidate(context, built.plan_ref)
+    assert second.plan_ref == first.plan_ref
     assert len(plans.versions) == 2
 
 

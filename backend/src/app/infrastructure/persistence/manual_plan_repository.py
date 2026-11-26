@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal, localcontext
 from typing import cast
-from uuid import UUID, uuid4
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from pydantic import JsonValue, ValidationError
 from sqlalchemy import func, select, update
@@ -28,7 +28,11 @@ from app.infrastructure.persistence.models.agent_interactions import (
     AgentInteractionFeedbackRecord,
     AgentInteractionRecord,
 )
-from app.infrastructure.persistence.models.agent_runs import AgentRunRecord, AgentRunRevisionRecord
+from app.infrastructure.persistence.models.agent_runs import (
+    AgentArtifactRecord,
+    AgentRunRecord,
+    AgentRunRevisionRecord,
+)
 from app.infrastructure.persistence.models.agent_segments import AgentSegmentRecord
 from app.infrastructure.persistence.models.manual_plans import (
     ManualPlanAdoptionRecord,
@@ -99,6 +103,8 @@ from app.trade_planning.ports import (
 from app.trade_planning.readiness import derive_readiness
 
 _ADOPTION_ACTIONS = frozenset({"adopt_manual_plan", "adopt_revised_plan"})
+# 内部重验标记类型；与公开业务产物隔离，不出现在 list_business_artifacts 投影中。
+_REVALIDATION_RESULT_TYPE = "revalidation_result"
 _OCCUPYING_STATES = (
     PlanCommitmentState.ACTIVE.value,
     PlanCommitmentState.UNRESOLVED.value,
@@ -138,11 +144,49 @@ class SqlAlchemyManualPlanRepository:
         checklist: ManualChecklist,
         checks: tuple[ValidationCheck, ...],
     ) -> ArtifactRef:
+        return await self._stage(
+            fence,
+            plan,
+            checklist,
+            checks,
+            revalidation=False,
+        )
+
+    # 重验写入与幂等标记在同一事务：标记先于版本结果返回，coordinator 因迟到留言
+    # 重排同一 run 后可复用已持久化版本，不会再次取价或追加第二个检查版本。
+    async def stage_revalidation(
+        self,
+        fence: RunFence,
+        plan: ManualTradePlan,
+        checklist: ManualChecklist,
+        checks: tuple[ValidationCheck, ...],
+    ) -> ArtifactRef:
+        return await self._stage(
+            fence,
+            plan,
+            checklist,
+            checks,
+            revalidation=True,
+        )
+
+    async def _stage(
+        self,
+        fence: RunFence,
+        plan: ManualTradePlan,
+        checklist: ManualChecklist,
+        checks: tuple[ValidationCheck, ...],
+        *,
+        revalidation: bool,
+    ) -> ArtifactRef:
         _validate_content(plan, checklist, checks)
         now = self._now()
         try:
             async with self._factory() as session, session.begin():
                 await _require_live_fence(session, fence)
+                if revalidation:
+                    marker_ref = await _load_revalidation_marker(session, fence)
+                    if marker_ref is not None:
+                        return marker_ref
                 pool = await session.scalar(
                     select(PlanningPoolRecord).where(
                         PlanningPoolRecord.id == plan.pool_id,
@@ -211,7 +255,10 @@ class SqlAlchemyManualPlanRepository:
                     )
                 )
                 if existing is not None:
-                    return ArtifactRef(artifact_id=existing.id, sha256=existing.sha256)
+                    ref = ArtifactRef(artifact_id=existing.id, sha256=existing.sha256)
+                    if revalidation:
+                        await _write_revalidation_marker(session, fence, ref, now)
+                    return ref
                 current_version = await session.scalar(
                     select(func.max(ManualPlanVersionRecord.version)).where(
                         ManualPlanVersionRecord.plan_id == plan.plan_id
@@ -247,7 +294,10 @@ class SqlAlchemyManualPlanRepository:
                             reason_code=check.reason_code,
                         )
                     )
-                return ArtifactRef(artifact_id=version_id, sha256=digest)
+                ref = ArtifactRef(artifact_id=version_id, sha256=digest)
+                if revalidation:
+                    await _write_revalidation_marker(session, fence, ref, now)
+                return ref
         except (ManualPlanFenceError, ManualPlanConflictError):
             raise
         except IntegrityError:
@@ -260,6 +310,17 @@ class SqlAlchemyManualPlanRepository:
                 "手动计划内容校验失败",
                 code="manual_plan_integrity_violation",
             ) from error
+        except SQLAlchemyError:
+            raise ManualPlanStorageError() from None
+
+    # 读取同一重验 run/revision 已持久化的版本引用；无标记返回 None，由调用方执行首次重验。
+    # 标记内容只含计划版本引用，不复制检查正文或财务值。
+    async def load_revalidation_result(self, fence: RunFence) -> ArtifactRef | None:
+        try:
+            async with self._factory() as session:
+                return await _load_revalidation_marker(session, fence)
+        except (ManualPlanConflictError, ManualPlanStorageError):
+            raise
         except SQLAlchemyError:
             raise ManualPlanStorageError() from None
 
@@ -1269,6 +1330,71 @@ def _readiness_reason(readiness: PlanReadiness) -> str | None:
         PlanReadiness.READY_FOR_MANUAL_EXECUTION: "plan_not_ready",
     }
     return mapping[readiness]
+
+
+def _revalidation_marker_id(fence: RunFence) -> UUID:
+    # run/revision 是重验请求的稳定身份；同一请求重排/重领复用同一标记。
+    return uuid5(
+        NAMESPACE_URL,
+        f"revalidation-result:{fence.run_id}:{fence.revision}",
+    )
+
+
+# 读取并校验重验标记；只接受同一工作台/run/revision 的固定类型，文档与指纹必须一致。
+async def _load_revalidation_marker(
+    session: AsyncSession,
+    fence: RunFence,
+) -> ArtifactRef | None:
+    row = await session.get(AgentArtifactRecord, _revalidation_marker_id(fence))
+    if row is None:
+        return None
+    if (
+        row.workspace_id != fence.workspace_id
+        or row.run_id != fence.run_id
+        or row.revision != fence.revision
+        or row.artifact_type != _REVALIDATION_RESULT_TYPE
+        or sha256_json(cast(JsonValue, row.document)) != row.sha256
+    ):
+        raise ManualPlanConflictError(
+            "重验幂等标记不一致",
+            code="manual_plan_integrity_violation",
+        )
+    try:
+        plan_ref = ArtifactRef.model_validate(row.document.get("planRef"))
+    except (ValidationError, TypeError, ValueError) as error:
+        raise ManualPlanConflictError(
+            "重验幂等标记内容无效",
+            code="manual_plan_integrity_violation",
+        ) from error
+    return plan_ref
+
+
+# 在版本事务内写入重验标记；已存在时保留第一次结果，不允许后来请求覆盖。
+async def _write_revalidation_marker(
+    session: AsyncSession,
+    fence: RunFence,
+    plan_ref: ArtifactRef,
+    now: datetime,
+) -> None:
+    marker_id = _revalidation_marker_id(fence)
+    if await session.get(AgentArtifactRecord, marker_id) is not None:
+        return
+    document: JsonObject = {"planRef": plan_ref.model_dump(mode="json")}
+    session.add(
+        AgentArtifactRecord(
+            id=marker_id,
+            workspace_id=fence.workspace_id,
+            run_id=fence.run_id,
+            revision=fence.revision,
+            artifact_type=_REVALIDATION_RESULT_TYPE,
+            quality=None,
+            sha256=sha256_json(cast(JsonValue, document)),
+            document=cast(dict[str, object], document),
+            parent_artifact_id=None,
+            created_at=now,
+        )
+    )
+    await session.flush()
 
 
 def _document(
