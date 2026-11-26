@@ -61,6 +61,8 @@ async def test_session_requires_same_origin_and_returns_http_only_cookie(
         assert "HttpOnly" in set_cookie
         assert "SameSite=strict" in set_cookie
         assert "agent_session=" in set_cookie
+        # 固定时钟夹具下 Max-Age 仍按管理器 TTL 计算，避免 1 秒后测试会话过期。
+        assert "Max-Age=28800" in set_cookie
 
         # 读取只要求会话；能力接口明确 monitoring 不可用且不回显配置值。
         capabilities = await client.get("/api/v1/agent-capabilities")

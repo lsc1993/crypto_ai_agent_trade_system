@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
-from datetime import UTC, datetime
 from typing import Annotated
 from uuid import UUID
 
@@ -99,7 +98,7 @@ async def create_session(
     response.set_cookie(
         key=SESSION_COOKIE_NAME,
         value=session.session_id,
-        max_age=max(1, int((session.expires_at - datetime.now(UTC)).total_seconds())),
+        max_age=sessions.cookie_max_age(session),
         httponly=True,
         samesite="strict",
         secure=secure,

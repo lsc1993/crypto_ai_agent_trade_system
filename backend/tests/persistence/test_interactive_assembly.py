@@ -43,8 +43,8 @@ async def test_revalidation_blocked_readiness_degrades_task_and_keeps_version() 
     assert result.reason_code == "plan_revalidation_blocked"
 
 
-async def _no_revalidation_marker(fence: Any) -> None:
-    _ = fence
+async def _no_revalidation_marker(fence: Any, *, expected_plan_id: Any = None) -> None:
+    _ = fence, expected_plan_id
     return None
 
 
@@ -79,8 +79,9 @@ async def test_revalidation_adapter_reuses_persisted_result_without_quote() -> N
     )
     calls: list[str] = []
 
-    async def load_marker(fence: Any) -> ArtifactRef:
+    async def load_marker(fence: Any, *, expected_plan_id: Any = None) -> ArtifactRef:
         _ = fence
+        assert expected_plan_id == plan_id
         calls.append("load")
         return reference
 

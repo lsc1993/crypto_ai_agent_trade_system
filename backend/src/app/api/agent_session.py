@@ -87,6 +87,11 @@ class AgentSessionManager:
         session = self._session_from_request(request)
         return AgentAccess(session_id=session.session_id, workspace_id=session.workspace_id)
 
+    # Cookie Max-Age 必须使用与本管理器相同的时钟；测试固定时钟不能被宿主系统时间
+    # 缩短成 1 秒，否则会话会在后续请求前过期。
+    def cookie_max_age(self, session: AgentSession) -> int:
+        return max(1, int((session.expires_at - self._now()).total_seconds()))
+
     # 写入：会话 + 精确 Origin + 绑定 CSRF；缺少 Origin 的跨站写入默认拒绝。
     def require_write(self, request: Request) -> AgentAccess:
         session = self._session_from_request(request)

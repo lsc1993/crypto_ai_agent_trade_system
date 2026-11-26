@@ -50,6 +50,7 @@ from app.trade_planning.contracts import (
 )
 from app.trade_planning.input_service import PlanningInputService
 from app.trade_planning.inputs import PlanningRiskPolicyDraft
+from app.trade_planning.ports import ManualPlanConflictError
 from app.trade_planning.service import ManualPlanningService
 from tests.agent.interactive import graph_fixtures
 from tests.conftest import MigratedDatabase
@@ -322,6 +323,55 @@ async def test_revalidation_marker_reuses_same_run_version_on_reclaim(
     third = await other_service.revalidate(other_context, plan_ref)
     assert third.plan_ref != first.plan_ref
     assert await _version_count(migrated_database, fixture.plan.plan_id) == 3
+
+
+@pytest.mark.asyncio
+async def test_revalidation_same_key_with_different_plan_returns_stable_conflict(
+    migrated_database: MigratedDatabase,
+) -> None:
+    # 同一 run/revision 的幂等键只能绑定一个计划；传入另一个计划必须稳定冲突，
+    # 不能把第一个计划的核验/财务视图返回给第二个计划的调用者。
+    workspace = uuid4()
+    fixture_a = build_fixture()
+    _, plan_ref_a = await _adopt(migrated_database, workspace, fixture_a)
+    fixture_b = build_fixture(plan_id=uuid4())
+    repository = _plans(migrated_database)
+    context = await _running_context(migrated_database, workspace, fixture_a)
+    plan_ref_b = await repository.stage(
+        context.fence,
+        fixture_b.plan,
+        fixture_b.checklist,
+        fixture_b.checks,
+    )
+    fresh_quote = fixture_a.request.quote.model_copy(
+        update={
+            "artifact": ArtifactRef(artifact_id=uuid4(), sha256="b" * 64),
+            "observed_at": NOW + timedelta(seconds=1),
+            "expires_at": NOW + timedelta(seconds=61),
+        }
+    )
+    service = await _revalidating_service(
+        migrated_database,
+        fixture_a,
+        now=NOW + timedelta(seconds=2),
+        quote=fresh_quote,
+    )
+
+    first = await service.revalidate(context, plan_ref_a)
+    assert first.plan.plan_id == fixture_a.plan.plan_id
+    assert await _version_count(migrated_database, fixture_a.plan.plan_id) == 2
+
+    with pytest.raises(ManualPlanConflictError) as error:
+        await service.revalidate(context, plan_ref_b)
+
+    assert error.value.code == "manual_plan_revalidation_conflict"
+    # B 的调用者不能收到 A 的结果，也不能在 B 上新增检查版本。
+    assert await _version_count(migrated_database, fixture_a.plan.plan_id) == 2
+    assert await _version_count(migrated_database, fixture_b.plan.plan_id) == 1
+    latest_b = await repository.read(workspace, fixture_b.plan.plan_id)
+    assert latest_b is not None
+    assert latest_b.plan_ref == plan_ref_b
+    assert latest_b.plan.plan_id == fixture_b.plan.plan_id
 
 
 @pytest.mark.asyncio

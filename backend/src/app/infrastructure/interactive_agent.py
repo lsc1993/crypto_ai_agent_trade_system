@@ -147,7 +147,10 @@ class ManualPlanRevalidationAdapter:
     ) -> PlanRevalidationResult:
         # 迟到留言会让同一 run 在版本已写、终态未提交时被 coordinator 重排。
         # 优先复用该 run/revision 已持久化的版本，避免再次取价或追加第二个检查版本。
-        marker_ref = await self._plans.load_revalidation_result(context.fence)
+        marker_ref = await self._plans.load_revalidation_result(
+            context.fence,
+            expected_plan_id=plan_id,
+        )
         if marker_ref is not None:
             return await self._result_for_existing(context, plan_id, marker_ref)
         view = await self._plans.read(context.fence.workspace_id, plan_id)

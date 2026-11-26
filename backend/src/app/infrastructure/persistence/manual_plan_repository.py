@@ -184,7 +184,11 @@ class SqlAlchemyManualPlanRepository:
             async with self._factory() as session, session.begin():
                 await _require_live_fence(session, fence)
                 if revalidation:
-                    marker_ref = await _load_revalidation_marker(session, fence)
+                    marker_ref = await _load_revalidation_marker(
+                        session,
+                        fence,
+                        expected_plan_id=plan.plan_id,
+                    )
                     if marker_ref is not None:
                         return marker_ref
                 pool = await session.scalar(
@@ -315,10 +319,19 @@ class SqlAlchemyManualPlanRepository:
 
     # 读取同一重验 run/revision 已持久化的版本引用；无标记返回 None，由调用方执行首次重验。
     # 标记内容只含计划版本引用，不复制检查正文或财务值。
-    async def load_revalidation_result(self, fence: RunFence) -> ArtifactRef | None:
+    async def load_revalidation_result(
+        self,
+        fence: RunFence,
+        *,
+        expected_plan_id: UUID | None = None,
+    ) -> ArtifactRef | None:
         try:
             async with self._factory() as session:
-                return await _load_revalidation_marker(session, fence)
+                return await _load_revalidation_marker(
+                    session,
+                    fence,
+                    expected_plan_id=expected_plan_id,
+                )
         except (ManualPlanConflictError, ManualPlanStorageError):
             raise
         except SQLAlchemyError:
@@ -1341,9 +1354,13 @@ def _revalidation_marker_id(fence: RunFence) -> UUID:
 
 
 # 读取并校验重验标记；只接受同一工作台/run/revision 的固定类型，文档与指纹必须一致。
+# expected_plan_id 非空时必须与标记所指版本的 plan_id 相同；同一幂等键换计划要稳定冲突，
+# 不能把首个计划的结果返回给另一个计划。
 async def _load_revalidation_marker(
     session: AsyncSession,
     fence: RunFence,
+    *,
+    expected_plan_id: UUID | None = None,
 ) -> ArtifactRef | None:
     row = await session.get(AgentArtifactRecord, _revalidation_marker_id(fence))
     if row is None:
@@ -1366,6 +1383,21 @@ async def _load_revalidation_marker(
             "重验幂等标记内容无效",
             code="manual_plan_integrity_violation",
         ) from error
+    version = await session.get(ManualPlanVersionRecord, plan_ref.artifact_id)
+    if (
+        version is None
+        or version.workspace_id != fence.workspace_id
+        or version.sha256 != plan_ref.sha256
+    ):
+        raise ManualPlanConflictError(
+            "重验幂等标记引用的版本不一致",
+            code="manual_plan_integrity_violation",
+        )
+    if expected_plan_id is not None and version.plan_id != expected_plan_id:
+        raise ManualPlanConflictError(
+            "重验幂等键已绑定其他计划",
+            code="manual_plan_revalidation_conflict",
+        )
     return plan_ref
 
 
