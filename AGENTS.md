@@ -33,16 +33,16 @@
 | `market/`、`news/`、`symbols/` | 受治理公开源、研究币种准入与初始同步；动态 `ResearchSymbol` 不扩展交易契约的 `ContractSymbol` |
 | `research/backtests/`、`strategy/` | 确定性回测与策略；策略生成 `TradeIntent`，不得包含实盘密钥或真实下单实现 |
 | `risk/`、`execution/`、`paper_trading/` | 确定性风控、模拟成交与模拟账户；当前 `execution/` 是模拟器，不代表已接入真实交易所执行 |
-| `trade_planning/` | 本地规划资料、确定性数量/成本/保证金/风险检查/人工清单/readiness/采纳占用/手工反馈服务与 SQL 仓储；T14 已提供受限 HTTP/SSE 路由和生产组件装配，但功能旗标默认关闭、前端未接入，且不调用 LLM/订单/私有账户 |
+| `trade_planning/` | 本地规划资料、确定性数量/成本/保证金/风险检查/人工清单/readiness/采纳占用/手工反馈服务与 SQL 仓储；T14 已提供受限 HTTP/SSE 路由和生产组件装配，T15 已提供目录/资料前端（待审）；功能旗标默认关闭，不调用 LLM/订单/私有账户 |
 | `infrastructure/persistence/` | 数据库模型、仓储及不可变报告和审计记录；迁移位于 `backend/alembic/` |
 | `infrastructure/mcp/` | 固定 loopback 只读 MCP 端点、服务凭据、有界传输与 `read_strategy_definition` 服务；不接受任意 URL/stdio/外部发现，不持有交易或账户能力 |
 | `api/`、`shared/`、`dashboard/`、`trades/` | HTTP 契约、配置、日志、看板与交易日志/复盘 |
 
-`governance/` 是系统级 Harness 的准入与审计内核，不等于全部 Harness 能力。`HarnessAudit*` 存储类型以及既有 `harness_*` 表、审计事件值和日志名保留，以兼容历史记录；代码导入不得再使用 `app.harness`。当前生产仍是固定研究图；`agent/interactive/tools/` 已提供模块级工具契约、目录和逐次守卫，`agent/interactive/` 已提供模型驱动 LangGraph 模块（原生 Tool Calling、预算包装、工具观察回路与准备态人工等待），`infrastructure/mcp/` 已提供固定 loopback 的真实 TCP 只读 MCP 适配，T14 已提供可注入的生产组件装配、受限 HTTP/SSE 与规划工具；`trade_planning/` 已提供 T12 纯计算与 T13 规划服务、readiness、采纳/资金池占用、手工反馈和 SQL 仓储。交互式 Agent 与手动规划旗标默认关闭，HTTP/前端尚未做真实模型/浏览器验收，不能据此宣称生产模型已可调用工具或手动规划闭环已上线。
+`governance/` 是系统级 Harness 的准入与审计内核，不等于全部 Harness 能力。`HarnessAudit*` 存储类型以及既有 `harness_*` 表、审计事件值和日志名保留，以兼容历史记录；代码导入不得再使用 `app.harness`。当前生产仍是固定研究图；`agent/interactive/tools/` 已提供模块级工具契约、目录和逐次守卫，`agent/interactive/` 已提供模型驱动 LangGraph 模块（原生 Tool Calling、预算包装、工具观察回路与准备态人工等待），`infrastructure/mcp/` 已提供固定 loopback 的真实 TCP 只读 MCP 适配，T14 已提供可注入的生产组件装配、受限 HTTP/SSE 与规划工具；`trade_planning/` 已提供 T12 纯计算与 T13 规划服务、readiness、采纳/资金池占用、手工反馈和 SQL 仓储。T15 已提供策略/知识/规划资料目录前端及适配器，但任务交互/计划审核前端仍待 T16；交互式 Agent 与手动规划旗标默认关闭，真实模型/浏览器/HTTP 联验未完成，不能据此宣称生产模型已可调用工具或手动规划闭环已上线。
 
 MCP 客户端/服务只用于已登记的本地只读 `read_strategy_definition` 端点，协议、工具输入/输出 Schema 指纹、目标主机/端口/路径和进程内凭据均由服务端登记；不得接受模型或用户文本指定的 URL、命令、stdio、sampling、roots、动态 elicitation 或外部服务发现。MCP 工具调用仍必须经 `agent/interactive/tools/` 的预算/目录/fence 守卫，不能形成绕过网关的第二条路径。`mcp`/`httpx2` 是当前仅用于该适配器的生产依赖；现有 `httpx` 继续服务公开源和模型。
 
-前端位于 `frontend/src/`，页面通过 `WorkbenchApi` 使用 Mock/HTTP/Hybrid 适配器。部署入口是根目录 `compose.yaml`，前后端构建入口分别位于 `backend/Dockerfile` 与 `frontend/Dockerfile`。
+前端位于 `frontend/src/`，页面通过 `WorkbenchApi` 使用 Mock/HTTP/Hybrid 适配器。T15 的 Agent 目录/资料客户端固定同源 `/api/v1`，先建立本地会话并只注入内存 CSRF；开发/preview 由 Vite `/api` proxy 转发，`market-api` 不对目录请求回落 Mock。`AgentRunApi` 仅声明，T16 三个适配器补齐后才并入 `WorkbenchApi`。部署入口是根目录 `compose.yaml`，前后端构建入口分别位于 `backend/Dockerfile` 与 `frontend/Dockerfile`。
 
 交易所访问统一经由适配器接口；禁止业务代码直接调用 CCXT。当前公开行情适配器使用 HTTP，不应因历史计划提及 CCXT 而新增该依赖。
 

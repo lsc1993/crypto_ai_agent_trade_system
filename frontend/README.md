@@ -71,6 +71,18 @@ npm run dev -- --host 127.0.0.1 --port 4173
 
 `api` 与 `market-api` 均通过 HTTP 调用技术报告接口，当前 v2 要求后端与已应用 `0018_technical_report_runs` 的 PostgreSQL；`mock` 提供带演示标识的模拟报告。页面展示方法来源、量价事实、条件计划、成本假设、无计划原因与降级状态。计划到期根据当前时间提示，历史触发状态保持冻结，不提供自动执行入口。完整口径见[技术报告说明](../docs/technical-reports.md)与[v2 交易计划书](../docs/technical-trading-plan.md)。
 
+## Agent 目录与本地规划资料
+
+T15 提供三个目录/资料页面：`/agent-strategies` 策略池、`/research-knowledge` 研究知识、`/planning` 本地规划资料。它们只通过 `WorkbenchApi` 读取和写入安全 DTO，`AgentRunApi` 任务交互页面仍待 T16。
+
+- `api` 与 `market-api` 模式的目录/资料请求固定同源 `/api/v1`，由 Vite 开发/preview `/api` proxy 转发到默认 `127.0.0.1:8000`（可用非 `VITE_` 的 `AGENT_PROXY_TARGET` 覆盖）。客户端先建立本地会话并只在内存保存 CSRF；写请求携带 `X-CSRF-Token`，未知副作用的 401 不自动重放。`market-api` 不把目录请求回落到 Mock。
+- `mock` 模式使用 `AgentMockApi` 的内存演示数据，能力原因明确包含 `mock_demo_only`；策略/知识/资料变更不持久化，不代表真实后端、数据库、模型或规划支持。
+- 策略页展示不可变版本、组合组成版本与能力边界；没有 `price_candidate` 的条目明确“尚未接入评估器”，不生成数值计划。知识页只接受显式 UTF-8 文本/Markdown，导入草稿发布后才可检索，无命中与停用状态分开显示。规划资料页的未知金额/风险保持未声明并在提交时为 `null`，不按 0 计算；政策修改显示前后差异，强制止损、冷却与熔断没有关闭开关。
+- 规划资料接口不返回成本正文，只返回 `costsRef`；因此已有成本版本的资料再次保存时，页面要求重新填写成本并拒绝静默丢失成本。页面以当前 profile/policy 的最大已知 `poolGeneration` 作为写入期望代次，并发变化由服务端 409 兜底。
+- 页面不提供自动发单、撤单、私有账户、模型密钥或真实资金操作；财务值不写入聊天、URL、localStorage 或前端日志。
+
+T15 的验证范围是契约/页面 Vitest、lint、typecheck 和生产 build；真实 HTTP/SSE、SQL、浏览器 e2e、真实模型/MCP 与业务库迁移仍待 T17，不能用 Mock 页面测试冒充完整联验。
+
 ## 本地验证
 
 ```powershell

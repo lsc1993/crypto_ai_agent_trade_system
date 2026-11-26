@@ -290,13 +290,15 @@ interface AgentRunApi {
   getManualChecklist(id: string): Promise<ManualChecklist>;
   recordExecutionFeedback(id: string, input: ExecutionFeedbackInput & CommandMeta): Promise<PlanningFeedbackReceipt>;
   listExecutionFeedback(id: string, query: PageQuery): Promise<Page<ExecutionFeedback>>;
-  resolvePlanCommitment(id: string, input: CommitmentResolution & CommandMeta): Promise<PlanningFeedbackReceipt>;
+  resolvePlanCommitment(id: string, input: CommitmentResolutionInput & CommandMeta): Promise<PlanningCommitmentReceipt>;
 }
 
 interface AgentWorkbenchApi extends AgentCatalogApi, AgentRunApi {}
 ```
 
 T15 只将 AgentCatalogApi 并入 WorkbenchApi；T16 三个适配器补齐 AgentRunApi 后再并入 AgentWorkbenchApi。不得为了让 T15 编译而返回假任务、空计划或“尚未实现但成功”的占位结果。
+
+T15 实现说明：`ExecutionFeedbackInput`/`CommitmentResolutionInput` 是去掉 `requestId`/`expectedPoolGeneration` 的提交正文，`CommandMeta.expectedVersion` 在 HTTP 边界映射为服务端 `expectedGeneration`；占用处理回执使用 `PlanningCommitmentReceipt`（对应 T14 `CommitmentResolutionReceipt`），修正本清单早期把两种回执混写的笔误。目录客户端固定同源 `/api/v1`，不读取旧跨源 API 地址；T15 未实现 AgentRunApi 方法，也未用 Mock 填充任务/计划。
 
 AgentCapabilities 只含 enabled、modelAvailable、mcpAvailable、planningProducts、monitoring=false、有限不可用原因；AgentSession 只含 csrfToken/expiresAt。RecordedUserMessage 在 agent-run.ts 定义为 UserMessage 加 seq/createdAt/recorded-applied 状态，受限重读不把原文塞入 SSE；结构化财务表单仍不写聊天。StrategyDraftInput 与 KnowledgeImportInput 自带 requestId；其余 CommandMeta 的 expectedVersion 对应 draft/task/plan 的 stateVersion，规划写入对应当前 pool generation。PlanningFeedbackReceipt 特意区别于人机交互 FeedbackReceipt，防止把“已报告成交”混同“审核反馈已应用”。InteractiveArtifact 仅市场报告/决策安全内容或 plan_ref，绝不携完整财务计划。缺少会话时 Http 实现先同源创建会话；写请求由统一新客户端注入 CSRF，重放 POST 复用原 requestId，不用会话刷新重发未知副作用请求。
 
@@ -358,6 +360,15 @@ AgentCapabilities 只含 enabled、modelAvailable、mcpAvailable、planningProdu
 - **R4-1 P2 幂等键计划绑定**：`_load_revalidation_marker` 在返回标记引用前读取 `ManualPlanVersionRecord`，核对版本属于当前工作台、指纹与标记一致，并在传入目标计划时比较 `version.plan_id`。同一 run/revision 的幂等键绑定另一计划时返回稳定 `ManualPlanConflictError(code="manual_plan_revalidation_conflict")`，不返回首个计划的结果，也不写入新检查版本。适配器读取标记时传入当前目标计划，仓储 `stage_revalidation` 命中分支同样校验；同计划重领复用与独立 run 重新取价正例保留。
 - **非阻塞测试稳定性**：`AgentSessionManager.cookie_max_age` 使用会话管理器自身时钟计算 Cookie `Max-Age`，路由不再使用宿主系统时间；固定时钟夹具下 Cookie 不再降为 1 秒，回归断言 `Max-Age=28800`。该修复不改变生产会话 TTL，只消除测试时钟基准不一致。
 - **批准记录**：2026-11-26 用户传回原审查助手 R5 正式复审 `approved`（`reviewed_tip=153e4f9`、`reviewed_tree=beaf0b0`，报告 `T14-rereview-153e4f9.md`）；T14 审查门槛通过，按用户指令合并到 `main` 并推送。真实模型、业务库迁移/部署、浏览器/SSE 等仍未验收。
+
+### C8.8 T15 前端目录实现细节（开发自测，待独立审查）
+
+- **领域 Schema**：新增 `domain/agent-common.ts`、`agent-run.ts`、`agent-strategy.ts`、`knowledge.ts`、`manual-plan.ts`。金额/数量/价格/费率全部为十进制字符串；未知资料为 null；`ManualPlanViewSchema` 会拒绝 number 形式的 `quantity`。`agent-common.ts` 还持有 `PlanningRefs` 与 camelCase page Schema，供 run/manual-plan 单向复用。
+- **WorkbenchApi 扩展**：`WorkbenchApi extends AgentCatalogApi`；HTTP/Mock/Hybrid 三个适配器同批实现全部目录/知识/资料方法。`AgentRunApi` 仅在 `agent-workbench-contract.ts` 声明，未并入 WorkbenchApi；T15 不返回假任务、空计划或未实现成功。
+- **同源 HTTP**：`AgentHttpApi` 固定请求 `/api/v1`，`credentials: same-origin`；首次读取/写入先 `POST /agent-session`，内存保存 CSRF，写入携带 `X-CSRF-Token`；204 归档按无正文处理；未知副作用的 401 不自动重放。`HttpWorkbenchApi` 组合该客户端并共享注入的 `fetchImpl` 供测试。Vite `server/preview` 仅代理 `/api` 到默认 `127.0.0.1:8000`，可用非 `VITE_` 的 `AGENT_PROXY_TARGET` 覆盖。
+- **Mock 与 Hybrid**：`AgentMockApi` 提供策略/知识/规划资料的内存演示数据，能力原因显式含 `mock_demo_only`；未知资金字段保持 null；检索只做演示词项匹配，不作为质量证据。`HybridWorkbenchApi` 对目录方法直接委托远端，失败不回落 Mock。
+- **页面**：`/agent-strategies` 展示组合组成版本与能力边界（无 price_candidate 明确“尚未接入评估器”）；`/research-knowledge` 支持显式文本导入、状态展示、检索无命中与发布/停用；`/planning` 提供本地资料/政策/成本/保证金表单，未知为空而非 0，政策修改显示前后差异，禁止关闭强制止损/冷却/熔断。
+- **已知限制**：C8.1 无独立 pool 读取端点，页面以当前 profile/policy 的最大已知 `poolGeneration` 作为写入 `expectedVersion`，并发变化由服务端 409 兜底并提示刷新；profile 快照只回传 `costsRef` 而不含成本正文，已有成本版本的资料再次保存时必须重新填写成本，否则页面拒绝提交；前端未复制后端 34 项固定检查名集合，仍以服务端校验为准。T15 未做真实 HTTP/SQL、浏览器 e2e、真实模型/MCP 或业务库迁移验收。
 
 ## C9. 前向迁移与配置契约
 

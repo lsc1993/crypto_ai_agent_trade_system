@@ -64,9 +64,13 @@ T11 的模型图仅通过注入的 `ToolPort` 消费已登记工具，未把 MCP
 
 `agent/interactive/tools/planning_tool.py` 登记 `build_manual_trade_plan`（能力 `manual_plan_draft`），只返回计划引用、readiness、阻断检查名和安全摘要，不把数量/金额/保证金放入模型上下文。`agent/interactive/graph.py` 在冻结证据后把 epoch 写回本片段 `ExecutionContext`，并可由 Answered AP-01 恢复；approve 生成 `PlanAdoptionProposal`，reject/request_changes 安全完成。coordinator 在任务终态把未被采纳的 ANSWERED 待办标记 applied，避免活动槽永久阻塞。
 
-`infrastructure/interactive_agent.py` 是唯一生产装配工厂：SQL 仓储、预算/证据/上下文、工具网关、模型、规划服务、产物服务、worker 与 MCP 客户端显式组合；`main.create_app` 只在旗标与数据库可用时创建，内部 MCP 由同一 lifespan 启停。MCP 不可用时保留受控本地策略读取但能力接口报告 `mcpAvailable=false`；模型密钥缺失报告 `modelNotConfigured`。HTTP/前端、真实模型、真实 MCP 发送、业务库迁移和进程恢复仍需 T15–T18/部署验收。
+`infrastructure/interactive_agent.py` 是唯一生产装配工厂：SQL 仓储、预算/证据/上下文、工具网关、模型、规划服务、产物服务、worker 与 MCP 客户端显式组合；`main.create_app` 只在旗标与数据库可用时创建，内部 MCP 由同一 lifespan 启停。MCP 不可用时保留受控本地策略读取但能力接口报告 `mcpAvailable=false`；模型密钥缺失报告 `modelNotConfigured`。T15 已接入策略/知识/规划资料目录前端；任务交互/计划审核前端、真实模型、真实 MCP 发送、业务库迁移和进程恢复仍需 T16–T18/部署验收。
 
 首轮独立审查后 R1 修复补充：规划关闭时目录/准入/旧任务/AP-01 全部 fail-closed，规划 build 核对运行产品与资料产品；图 prepare 先应用本修订消息水位；MCP 宿主只挂一次前缀并逐实际 HTTP 请求使用 C5 TRANSPORT 账本；公开产物拒绝未绑定数值并核对冻结事实目录，报告/决策单事务批量写入；CONTROL 直接计划采纳被拒绝，审核到期不超过计划到期；重验 blocked 保留版本但任务降级；SSE 支持 Last-Event-ID；新增 planning-pool/venue-rule 刷新和知识路径文档绑定。R2 进一步改为：上下文专用读取包含未 applied 的本次留言，图先构建必含上下文再推进水位；规划报价走单端点一次传输；FINALIZE 比对计划与运行产品；lifespan 探测 MCP 注册端口；事实绑定证据并拒绝内联标记；SSE 游标上界；pool/refs 单快照；关闭规划时禁止公开带 plan_ref 决策与旧 AP-01 采纳响应。R3 又改为：确定性重验/关闭规划/旧 AP-01 恢复都先应用待处理留言，准备阶段不可恢复失败以 FAILED 终结；恢复和采纳 SQL 双重核对运行产品；MCP 可用性在宿主监听后后台刷新并支持恢复；规划报价只接受单端点 `get_quote` 并区分已知失败/未知传输；规划池三态读取单事务化。R4 补上跨片段重验幂等：版本与 run/revision 内部标记同事务写入，迟到留言导致的重排/重领复用已持久化版本，不二次取价或追加版本；200 响应零价/负价按已知失败结算；研究模式装配不再强制 `get_quote`，仅开启手动规划时明确拒绝。R5 在标记返回前核对引用版本的工作台、指纹与目标计划，同一幂等键换计划返回稳定冲突、不返回首个计划结果；Cookie Max-Age 改用会话管理器时钟消除固定时钟测试波动。详见契约 C8.3–C8.7 与 T14 R5 复审请求；用户于 2026-11-26 传回 R5 正式复审 `approved`（`reviewed_tip=153e4f9`、`reviewed_tree=beaf0b0`，报告 `T14-rereview-153e4f9.md`）。
+
+### 前端 Agent 目录与本地资料（T15 模块）
+
+`frontend/src/domain/agent-common.ts`、`agent-run.ts`、`agent-strategy.ts`、`knowledge.ts`、`manual-plan.ts` 定义与 C1–C8 对齐的 Zod 安全 DTO；金融值继续是十进制字符串，未知资料为 null。`shared/api/agent-workbench-contract.ts` 只把 `AgentCatalogApi` 并入 `WorkbenchApi`，`AgentRunApi` 仅声明，T16 才并入。`agent-http-api.ts` 固定同源 `/api/v1`，先 bootstrap HttpOnly 会话并只在内存保存 CSRF；写请求带 `X-CSRF-Token`，204 归档不解析正文，未知副作用的 401 不自动重放。`agent-mock-api.ts` 明确返回 `mock_demo_only`，Hybrid 对目录请求不回落 Mock；Vite 开发/preview 只把 `/api` 代理到本机后端。页面不直接 fetch，财务表单不写入聊天、URL、localStorage 或前端日志。已知限制：无独立 pool 读取端点时使用 profile/policy 最大已知代次，成本正文不随 profile 返回因而已有成本版本需重填；这些均不能代替 T17 的真实 HTTP/SQL/浏览器验收。
 
 ## AI Agent 生成与维护代码的注释要求
 

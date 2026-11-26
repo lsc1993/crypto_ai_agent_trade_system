@@ -1345,6 +1345,36 @@ R5 验证：聚焦集合 `332 passed`（`.tmp/pytest/t14-r5-focused-final`）；
 
 2026-11-26 用户传回原审查助手 R5 正式复审结论 `approved`（`reviewed_tip=153e4f9fc64ec1542991d7220950eac34af8636f`、`reviewed_tree=beaf0b007777e4a003d00b857dc4d1d79b1a085c`，报告 `docs/superpowers/reviews/manual-agent/T14-rereview-153e4f9.md`）：R4-1 关闭，未发现新阻塞项；T14 审查门槛通过。本轮按用户指令将 `t14-interactive-api` fast-forward 合并到 `main`（T14 合并 tip `6398e75`），并在 main 记录本次合并/推送后推送远端；T15 可开始。
 
+## T15：前端契约、适配器与策略/知识/规划资料页面
+
+- 状态：自测 `verified`；开发交接 `review_status=awaiting_review`（尚未取得原审查助手正式结论）；本轮止于 T15，不进入 T16。
+- 日期：2026-11-26；执行模型：DeepSeek Harness / `deepseek-flash`（具体构建版本未知）；文档版本：需求 v2.0、架构 v2.0、实施计划 v1.1、契约 v1.1（新增 C8.8）。
+- 工作区/分支：隔离工作区 `D:/project_git/t15`，分支 `t15-frontend-workbench`；基线 `main` 的 `590453f`（T14 合并后）。
+- 实现 tip：`450bbacaff585af08a070c490ecbc58ddd03edb1`（tree `2441324271d217e67b932f0c9c0d2f5166ea8fd7`；25 个文件，+5350/-2，含测试）。审查包文档提交另行记录，不在本行自引用。
+- FR/AC/HN：FR-04/FR-10/FR-14 的前端目录与本地资料范围；AC-04（知识无命中/版本状态展示）、AC-08（无评估器明确不能数值规划）、AC-18（旧页面/路由保留）、AC-22（未知资料不标 0）、AC-28（组合组成版本可读，不实现未来算法）、AC-29（财务表单不进入聊天/URL/本地存储/前端日志）；HN-12/HN-14 的浏览器投影与财务隔离按前端可控范围验证。真实 HTTP/SQL、SSE、浏览器与真实模型不在本轮证明范围。
+- 改动：
+  - 新增 `frontend/src/domain/agent-common.ts`、`agent-run.ts`、`agent-strategy.ts`、`knowledge.ts`、`manual-plan.ts`：C1–C8 安全 DTO 的 Zod 契约；金额/数量/价格/费率全部 DecimalString，未知为 null；`ManualPlanViewSchema` 拒绝 number 数量。
+  - 新增 `shared/api/agent-workbench-contract.ts`、`agent-http-api.ts`、`agent-mock-api.ts`：`WorkbenchApi` 只并入 `AgentCatalogApi`；HTTP 固定同源 `/api/v1`、首次 bootstrap 会话、内存 CSRF、写请求 `X-CSRF-Token`、204 不解析正文、未知副作用 401 不重放；Mock 显式 `mock_demo_only`。显式 `createAgentSession` 会等待在途 bootstrap，避免旧会话迟到覆盖新 CSRF。
+  - 新增 `/agent-strategies`、`/research-knowledge`、`/planning` 三页面与导航；策略页展示组合组成版本/能力边界；知识页支持显式文本导入、状态、无命中与发布/停用；规划页提供资料/成本/保证金证据与风险政策表单，未知保持 null，政策修改显示前后差异。
+  - 修改 `workbench-api.ts`、`http-workbench-api.ts`、`mock-workbench-api.ts`、`hybrid-workbench-api.ts`、`router.tsx`、`Sidebar.tsx`、`vite.config.ts`、`styles/index.css`；Hybrid 对目录失败不回落 Mock；Vite 开发/preview 增加 `/api` proxy。
+- 关键取舍/已知限制：
+  - C8.1 无独立 pool 读取端点；写入用当前 profile/policy 的最大已知 `poolGeneration` 作为 `expectedVersion`，并发变化由服务端 409 兜底。
+  - profile 快照只返回 `costsRef`、不返回成本正文；已有成本版本的资料再次保存时，页面要求重新填写成本，否则拒绝提交，避免静默丢失成本。
+  - 前端未复制后端 34 项固定检查名集合，计划视图的检查集合完整性仍以服务端为准。
+  - 策略/知识归档使用同策略/同文档的最大已知代次做 CAS；若期间有新发布/草稿变更，服务端 409，页面提示刷新。
+- 测试（执行目录 `D:/project_git/t15/frontend`；测试进程 `NODE_ENV=test`，build 使用默认 production）：
+  | 检查 | 命令 | 退出码 | 实际结果 | 证据 |
+  | --- | --- | --- | --- | --- |
+  | 红阶段 | `npm run test -- --run src/shared/api/agent-api.test.ts src/features/agent-strategies/StrategyPoolPage.test.tsx src/features/research-knowledge/KnowledgePage.test.tsx src/features/planning/PlanningProfilePage.test.tsx` | 1 | 4 文件失败；agent-api 模块缺失为 0 test，3 个页面 7 failed / 0 passed | 本轮会话输出，未单独落盘 |
+  | 聚焦 | 同文件列表，`--reporter=dot` | 0 | 4 files / 15 tests passed | `D:/project_git/t15/.tmp/quality/t15-frontend-focused.txt` |
+  | 前端完整 Vitest | `npm run test -- --run --reporter=dot` | 0 | 48 files / 347 tests passed | `D:/project_git/t15/.tmp/quality/t15-frontend-full.txt` |
+  | Lint | `npm run lint` | 0 | 无错误 | `D:/project_git/t15/.tmp/quality/t15-frontend-lint.txt` |
+  | Typecheck | `npm run typecheck` | 0 | 无错误 | `D:/project_git/t15/.tmp/quality/t15-frontend-typecheck.txt` |
+  | Build | `npm run build` | 0 | 255 modules；`index-*.js` 801.41 kB（gzip 237.08 kB）；仅既有 chunk 大小警告 | `D:/project_git/t15/.tmp/quality/t15-frontend-build.txt` |
+  | 统一前端 full 档 | 根目录：`Remove-Item Env:NODE_ENV; uv run --project backend --locked --no-sync python scripts/verify.py full --component frontend --report .tmp/quality/t15-verify-frontend.json` | 0 | `verification=passed`；python/node/npm/依赖/lint/types/tests/build 8 项 passed | `D:/project_git/t15/.tmp/quality/t15-verify-frontend.json` |
+- 未验证/待审：真实后端 HTTP/SSE、真实 PostgreSQL、浏览器 e2e/响应式视觉、真实模型/MCP、业务库迁移、真实用户资料/费率/保证金与任何实盘可实施性；未做 `http-e2e`/`e2e`，页面测试全部使用 Mock。不能把本轮自测当作正式审查通过或完整手动规划闭环上线。
+- 审查请求：`docs/superpowers/reviews/manual-agent/T15-review-request.md`。原审查助手对当前版本给出正式通过结论前，T16 继续暂停。
+
 ## 后续接续规则
 
 1. T00 已由原审查助手正式通过，`reviewed_tip` 为 `f870de1`，并以 fast-forward 方式合并到 `main`。

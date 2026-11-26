@@ -392,17 +392,22 @@
 
 **Interfaces:** 本任务 `WorkbenchApi` 只扩展 C8.1 的 `AgentCatalogApi`，HTTP/Mock/Hybrid 同批实现全部目录/知识/资料方法。`AgentRunApi` 可声明但尚不并入 WorkbenchApi，不要求为 T16 写空实现。T16 完成后才扩展完整 AgentWorkbenchApi。精确签名见 C8.1、HTTP 映射见 C8；页面不直接 fetch。
 
-- [ ] **Step 1：先补 Zod/HTTP/Mock/Hybrid 和页面测试。**
+- [x] **Step 1：先补 Zod/HTTP/Mock/Hybrid 和页面测试。**
   ```ts
   expect(ManualPlanViewSchema.safeParse({ ...valid, quantity: 1 }).success).toBe(false);
   expect(httpFailureMockFallbackCalls).toBe(0);
   expect(screen.getByText("尚未接入评估器")).toBeVisible();
   ```
   策略组合组成版本可读，未实现算法明确不能规划；知识无命中/停用可见，资料未知不填 0，政策修改有差异。
-- [ ] **Step 2：运行 `npm run test -- --run src/shared/api/agent-api.test.ts src/features/agent-strategies/StrategyPoolPage.test.tsx src/features/research-knowledge/KnowledgePage.test.tsx src/features/planning/PlanningProfilePage.test.tsx`，确认红。**
-- [ ] **Step 3：实现新领域 Zod 与适配器委托，构建策略池/导入检索/本地资金风险表单，包括绑定候选/数量的保证金资料补录。** 新 HTTP 客户端与 Vite 开发/preview proxy 按 C8 同源会话规则实现，新增 pageSize Schema 不改旧 page_size 解码；mock 明确模拟，api/market-api 不静默失败回退。财务表单不转成聊天、URL/本地存储或前端日志；全部十进制字符串，不为金融计算转 number。
-- [ ] **Step 4：同命令全绿，执行 lint/typecheck。** 错误/关闭/空目录/迟到请求及本地会话过期明确处理；不默认 MACD 参数、资金数额或风险百分比。
-- [ ] **Step 5：提交 `feat: add strategy knowledge and planning workbench forms`。** FR-04/FR-10/FR-14，AC-04/AC-08/AC-18/AC-22/AC-28/AC-29；证据为契约/页面测试，不冒充 HTTP+SQL 联验。
+  实际：新增 4 个测试文件、15 个测试；`ManualPlanViewSchema` 拒绝 number 数量；HTTP 覆盖会话/CSRF/204/不重放 401/规划代次映射/知识写入；Hybrid 失败不回落 Mock；页面覆盖组合、无命中、未知与政策差异。
+- [x] **Step 2：运行 `npm run test -- --run src/shared/api/agent-api.test.ts src/features/agent-strategies/StrategyPoolPage.test.tsx src/features/research-knowledge/KnowledgePage.test.tsx src/features/planning/PlanningProfilePage.test.tsx`，确认红。**
+  实际（`NODE_ENV=test`，隔离工作区 `D:/project_git/t15/frontend`）：4 个文件失败；`agent-api.test.ts` 因模块尚未创建为 0 test，3 个页面文件 7 failed / 0 passed（缺路由/实现）。该次输出是红阶段证据，不是通过。
+- [x] **Step 3：实现新领域 Zod 与适配器委托，构建策略池/导入检索/本地资金风险表单，包括绑定候选/数量的保证金资料补录。** 新 HTTP 客户端与 Vite 开发/preview proxy 按 C8 同源会话规则实现，新增 pageSize Schema 不改旧 page_size 解码；mock 明确模拟，api/market-api 不静默失败回退。财务表单不转成聊天、URL/本地存储或前端日志；全部十进制字符串，不为金融计算转 number。
+  实际：新增 5 个 domain Schema、`AgentHttpApi`（同源 `/api/v1`、会话 bootstrap、CSRF、204、401 不重放）、`AgentMockApi`（显式 `mock_demo_only`）与 3 个页面；`WorkbenchApi` 仅扩展 AgentCatalogApi；Vite 增加 `/api` 开发/preview proxy。成本/保证金字段均为十进制字符串，未知提交为 null；已有成本版本因接口不返回正文而要求重填，避免静默丢成本。
+- [x] **Step 4：同命令全绿，执行 lint/typecheck。** 错误/关闭/空目录/迟到请求及本地会话过期明确处理；不默认 MACD 参数、资金数额或风险百分比。
+  实际：聚焦 15 passed；前端完整 Vitest 48 files / 347 tests passed；`npm run lint`、`npm run typecheck`、生产 `npm run build` 通过（build 仅有既有 chunk 大小警告）；统一入口 `verify.py full --component frontend` 的 8 项检查 `verification=passed`。未执行真实 HTTP/SQL、浏览器 e2e、真实模型/MCP 或业务库迁移。
+- [x] **Step 5：提交 `feat: add strategy knowledge and planning workbench forms`。** FR-04/FR-10/FR-14，AC-04/AC-08/AC-18/AC-22/AC-28/AC-29；证据为契约/页面测试，不冒充 HTTP+SQL 联验。
+  实现 tip `450bbacaff585af08a070c490ecbc58ddd03edb1`（tree `2441324271d217e67b932f0c9c0d2f5166ea8fd7`；25 个文件，+5350/-2）。聚焦 15 passed、前端完整 Vitest 48 files/347 tests passed、lint/typecheck/build 通过；未执行真实 HTTP/SQL、浏览器 e2e、真实模型/MCP 或业务库迁移。当前自测 `verified`、审查 `awaiting_review`；原审查通过前不进入 T16。审查请求 `docs/superpowers/reviews/manual-agent/T15-review-request.md`。
 
 ### T16：任务交互、过程轨迹与手动计划审核页面（D4-U）
 
