@@ -85,6 +85,40 @@ function remoteApi(
   overrides: Partial<RemoteWorkbenchApi>,
 ): RemoteWorkbenchApi {
   return {
+    getAgentCapabilities: () =>
+      Promise.reject(new Error("Unexpected remote getAgentCapabilities call")),
+    createAgentSession: () =>
+      Promise.reject(new Error("Unexpected remote createAgentSession call")),
+    listStrategies: () =>
+      Promise.reject(new Error("Unexpected remote listStrategies call")),
+    createStrategyDraft: () =>
+      Promise.reject(new Error("Unexpected remote createStrategyDraft call")),
+    updateStrategyDraft: () =>
+      Promise.reject(new Error("Unexpected remote updateStrategyDraft call")),
+    publishStrategy: () =>
+      Promise.reject(new Error("Unexpected remote publishStrategy call")),
+    archiveStrategy: () =>
+      Promise.reject(new Error("Unexpected remote archiveStrategy call")),
+    listKnowledge: () =>
+      Promise.reject(new Error("Unexpected remote listKnowledge call")),
+    importKnowledge: () =>
+      Promise.reject(new Error("Unexpected remote importKnowledge call")),
+    publishKnowledge: () =>
+      Promise.reject(new Error("Unexpected remote publishKnowledge call")),
+    archiveKnowledge: () =>
+      Promise.reject(new Error("Unexpected remote archiveKnowledge call")),
+    searchKnowledge: () =>
+      Promise.reject(new Error("Unexpected remote searchKnowledge call")),
+    getPlanningProfile: () =>
+      Promise.reject(new Error("Unexpected remote getPlanningProfile call")),
+    getPlanningRiskPolicy: () =>
+      Promise.reject(new Error("Unexpected remote getPlanningRiskPolicy call")),
+    createPlanningProfile: () =>
+      Promise.reject(new Error("Unexpected remote createPlanningProfile call")),
+    createPlanningRiskPolicy: () =>
+      Promise.reject(
+        new Error("Unexpected remote createPlanningRiskPolicy call"),
+      ),
     listMarketSummaries: unexpected<MarketSummary[]>("listMarketSummaries"),
     getMarket: unexpected<MarketDetail>("getMarket"),
     listReports: unexpected<Page<AnalysisReportSummary>>("listReports"),

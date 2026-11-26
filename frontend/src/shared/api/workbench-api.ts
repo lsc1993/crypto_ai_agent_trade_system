@@ -34,13 +34,15 @@ import type {
   TradeDraft,
   TradeFilters,
 } from "../../domain/trade";
+import type { AgentCatalogApi } from "./agent-workbench-contract";
 
 export interface ReportRunCreated {
   analysisId: string;
   reportId?: string;
 }
 
-export interface WorkbenchApi {
+// T15 只扩展策略/知识/规划资料目录；任务交互 API 等 T16 三个适配器完成后才并入。
+export interface WorkbenchApi extends AgentCatalogApi {
   listResearchSymbols(): Promise<ResearchSymbolEntry[]>;
   addResearchSymbol(input: {
     symbol: string;

@@ -37,9 +37,10 @@ import type {
   TradeFilters,
 } from "../../domain/trade";
 import { MockWorkbenchApi } from "./mock-workbench-api";
+import type { AgentCatalogApi } from "./agent-workbench-contract";
 import type { ReportRunCreated, WorkbenchApi } from "./workbench-api";
 
-export interface RemoteWorkbenchApi {
+export interface RemoteWorkbenchApi extends AgentCatalogApi {
   listResearchSymbols?(): Promise<ResearchSymbolEntry[]>;
   addResearchSymbol?(input: {
     symbol: string;
@@ -95,6 +96,96 @@ export class HybridWorkbenchApi implements WorkbenchApi {
     private readonly mockApi: MockWorkbenchApi,
     private readonly remoteApi: RemoteWorkbenchApi,
   ) {}
+
+  // 策略/知识/规划资料没有 Mock 回退：market-api 模式请求失败时直接抛出安全错误。
+  getAgentCapabilities() {
+    return this.remoteApi.getAgentCapabilities();
+  }
+
+  createAgentSession() {
+    return this.remoteApi.createAgentSession();
+  }
+
+  listStrategies(query: Parameters<AgentCatalogApi["listStrategies"]>[0]) {
+    return this.remoteApi.listStrategies(query);
+  }
+
+  createStrategyDraft(
+    input: Parameters<AgentCatalogApi["createStrategyDraft"]>[0],
+  ) {
+    return this.remoteApi.createStrategyDraft(input);
+  }
+
+  updateStrategyDraft(
+    id: string,
+    input: Parameters<AgentCatalogApi["updateStrategyDraft"]>[1],
+  ) {
+    return this.remoteApi.updateStrategyDraft(id, input);
+  }
+
+  publishStrategy(
+    id: string,
+    meta: Parameters<AgentCatalogApi["publishStrategy"]>[1],
+  ) {
+    return this.remoteApi.publishStrategy(id, meta);
+  }
+
+  archiveStrategy(
+    id: string,
+    meta: Parameters<AgentCatalogApi["archiveStrategy"]>[1],
+  ) {
+    return this.remoteApi.archiveStrategy(id, meta);
+  }
+
+  listKnowledge(query: Parameters<AgentCatalogApi["listKnowledge"]>[0]) {
+    return this.remoteApi.listKnowledge(query);
+  }
+
+  importKnowledge(
+    input: Parameters<AgentCatalogApi["importKnowledge"]>[0],
+  ) {
+    return this.remoteApi.importKnowledge(input);
+  }
+
+  publishKnowledge(
+    ref: Parameters<AgentCatalogApi["publishKnowledge"]>[0],
+    meta: Parameters<AgentCatalogApi["publishKnowledge"]>[1],
+  ) {
+    return this.remoteApi.publishKnowledge(ref, meta);
+  }
+
+  archiveKnowledge(
+    id: string,
+    meta: Parameters<AgentCatalogApi["archiveKnowledge"]>[1],
+  ) {
+    return this.remoteApi.archiveKnowledge(id, meta);
+  }
+
+  searchKnowledge(
+    input: Parameters<AgentCatalogApi["searchKnowledge"]>[0],
+  ) {
+    return this.remoteApi.searchKnowledge(input);
+  }
+
+  getPlanningProfile() {
+    return this.remoteApi.getPlanningProfile();
+  }
+
+  getPlanningRiskPolicy() {
+    return this.remoteApi.getPlanningRiskPolicy();
+  }
+
+  createPlanningProfile(
+    input: Parameters<AgentCatalogApi["createPlanningProfile"]>[0],
+  ) {
+    return this.remoteApi.createPlanningProfile(input);
+  }
+
+  createPlanningRiskPolicy(
+    input: Parameters<AgentCatalogApi["createPlanningRiskPolicy"]>[0],
+  ) {
+    return this.remoteApi.createPlanningRiskPolicy(input);
+  }
 
   listResearchSymbols(): Promise<ResearchSymbolEntry[]> {
     return this.remoteApi.listResearchSymbols?.() ?? this.mockApi.listResearchSymbols();

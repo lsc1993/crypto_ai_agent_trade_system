@@ -81,6 +81,33 @@ import {
   type TechnicalReport,
   type TechnicalReportFilters,
 } from "../../domain/technical-report";
+import type {
+  AgentCapabilities,
+  AgentSession,
+} from "../../domain/agent-run";
+import type {
+  CommandMeta,
+  PageQuery,
+  VersionRef,
+} from "../../domain/agent-common";
+import type {
+  KnowledgeHit,
+  KnowledgeImportInput,
+  KnowledgeQuery,
+  KnowledgeVersion,
+} from "../../domain/knowledge";
+import type {
+  PlanningProfileInput,
+  PlanningProfileSnapshot,
+  PlanningRiskPolicy,
+  PlanningRiskPolicyInput,
+} from "../../domain/manual-plan";
+import type {
+  StrategyDraft,
+  StrategyDraftInput,
+  StrategyVersion,
+} from "../../domain/agent-strategy";
+import { AgentMockApi } from "./agent-mock-api";
 
 const marketInputSchema = z.object({
   symbol: symbolSchema,
@@ -281,9 +308,90 @@ function deriveAnalyticsSnapshot(trades: Trade[]): AnalyticsSnapshot {
 
 export class MockWorkbenchApi implements WorkbenchApi {
   private state: MockState;
+  // 目录/资料演示数据与旧 Mock 交易日志状态分离；reset 时一并重建。
+  private agentApi = new AgentMockApi();
   private technicalReports: TechnicalReport[] = this.readTechnicalDemo().reports;
   private technicalRuns: TechnicalRun[] = this.readTechnicalDemo().runs;
   private technicalRequestIds: Record<string, string> = this.readTechnicalDemo().requests;
+
+  getAgentCapabilities(): Promise<AgentCapabilities> {
+    return this.agentApi.getAgentCapabilities();
+  }
+
+  createAgentSession(): Promise<AgentSession> {
+    return this.agentApi.createAgentSession();
+  }
+
+  listStrategies(query: PageQuery): Promise<Page<StrategyVersion>> {
+    return this.agentApi.listStrategies(query);
+  }
+
+  createStrategyDraft(input: StrategyDraftInput): Promise<StrategyDraft> {
+    return this.agentApi.createStrategyDraft(input);
+  }
+
+  updateStrategyDraft(
+    id: string,
+    input: StrategyDraftInput & CommandMeta,
+  ): Promise<StrategyDraft> {
+    return this.agentApi.updateStrategyDraft(id, input);
+  }
+
+  publishStrategy(
+    id: string,
+    meta: CommandMeta,
+  ): Promise<StrategyVersion> {
+    return this.agentApi.publishStrategy(id, meta);
+  }
+
+  archiveStrategy(id: string, meta: CommandMeta): Promise<void> {
+    return this.agentApi.archiveStrategy(id, meta);
+  }
+
+  listKnowledge(query: PageQuery): Promise<Page<KnowledgeVersion>> {
+    return this.agentApi.listKnowledge(query);
+  }
+
+  importKnowledge(
+    input: KnowledgeImportInput,
+  ): Promise<KnowledgeVersion> {
+    return this.agentApi.importKnowledge(input);
+  }
+
+  publishKnowledge(
+    ref: VersionRef,
+    meta: CommandMeta,
+  ): Promise<KnowledgeVersion> {
+    return this.agentApi.publishKnowledge(ref, meta);
+  }
+
+  archiveKnowledge(id: string, meta: CommandMeta): Promise<void> {
+    return this.agentApi.archiveKnowledge(id, meta);
+  }
+
+  searchKnowledge(input: KnowledgeQuery): Promise<KnowledgeHit[]> {
+    return this.agentApi.searchKnowledge(input);
+  }
+
+  getPlanningProfile(): Promise<PlanningProfileSnapshot | null> {
+    return this.agentApi.getPlanningProfile();
+  }
+
+  getPlanningRiskPolicy(): Promise<PlanningRiskPolicy | null> {
+    return this.agentApi.getPlanningRiskPolicy();
+  }
+
+  createPlanningProfile(
+    input: PlanningProfileInput & CommandMeta,
+  ): Promise<PlanningProfileSnapshot> {
+    return this.agentApi.createPlanningProfile(input);
+  }
+
+  createPlanningRiskPolicy(
+    input: PlanningRiskPolicyInput & CommandMeta,
+  ): Promise<PlanningRiskPolicy> {
+    return this.agentApi.createPlanningRiskPolicy(input);
+  }
 
   private readTechnicalDemo() {
     try {
@@ -727,6 +835,7 @@ export class MockWorkbenchApi implements WorkbenchApi {
 
   reset(): void {
     this.state = createMockSeed();
+    this.agentApi = new AgentMockApi();
     this.technicalReports = [];
     this.technicalRuns = [];
     this.technicalRequestIds = {};

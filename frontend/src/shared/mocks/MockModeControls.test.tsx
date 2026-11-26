@@ -40,6 +40,38 @@ describe("Mock mode controls", () => {
 
   it("labels local market, report, journal, and analytics data", () => {
     const marketApi: RemoteWorkbenchApi = {
+      getAgentCapabilities: () =>
+        Promise.reject(new Error("not called by the shell")),
+      createAgentSession: () =>
+        Promise.reject(new Error("not called by the shell")),
+      listStrategies: () =>
+        Promise.reject(new Error("not called by the shell")),
+      createStrategyDraft: () =>
+        Promise.reject(new Error("not called by the shell")),
+      updateStrategyDraft: () =>
+        Promise.reject(new Error("not called by the shell")),
+      publishStrategy: () =>
+        Promise.reject(new Error("not called by the shell")),
+      archiveStrategy: () =>
+        Promise.reject(new Error("not called by the shell")),
+      listKnowledge: () =>
+        Promise.reject(new Error("not called by the shell")),
+      importKnowledge: () =>
+        Promise.reject(new Error("not called by the shell")),
+      publishKnowledge: () =>
+        Promise.reject(new Error("not called by the shell")),
+      archiveKnowledge: () =>
+        Promise.reject(new Error("not called by the shell")),
+      searchKnowledge: () =>
+        Promise.reject(new Error("not called by the shell")),
+      getPlanningProfile: () =>
+        Promise.reject(new Error("not called by the shell")),
+      getPlanningRiskPolicy: () =>
+        Promise.reject(new Error("not called by the shell")),
+      createPlanningProfile: () =>
+        Promise.reject(new Error("not called by the shell")),
+      createPlanningRiskPolicy: () =>
+        Promise.reject(new Error("not called by the shell")),
       listMarketSummaries: () => Promise.resolve([]),
       getMarket: () => Promise.reject(new Error("not called by the shell")),
       listReports: () =>

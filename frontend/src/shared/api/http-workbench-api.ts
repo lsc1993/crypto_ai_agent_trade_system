@@ -94,6 +94,33 @@ import {
   type TechnicalReport,
   type TechnicalReportFilters,
 } from "../../domain/technical-report";
+import type {
+  AgentCapabilities,
+  AgentSession,
+} from "../../domain/agent-run";
+import type {
+  CommandMeta,
+  PageQuery,
+  VersionRef,
+} from "../../domain/agent-common";
+import type {
+  KnowledgeHit,
+  KnowledgeImportInput,
+  KnowledgeQuery,
+  KnowledgeVersion,
+} from "../../domain/knowledge";
+import type {
+  PlanningProfileInput,
+  PlanningProfileSnapshot,
+  PlanningRiskPolicy,
+  PlanningRiskPolicyInput,
+} from "../../domain/manual-plan";
+import type {
+  StrategyDraft,
+  StrategyDraftInput,
+  StrategyVersion,
+} from "../../domain/agent-strategy";
+import { AgentHttpApi } from "./agent-http-api";
 
 export class WorkbenchEndpointUnavailableError extends Error {
   readonly operation: keyof WorkbenchApi;
@@ -188,6 +215,8 @@ export class HttpWorkbenchApi implements WorkbenchApi {
   private readonly transport: HttpTransport;
   private readonly marketApiPrefix: string;
   private readonly eventSourceFactory: ReportEventSourceFactory | undefined;
+  // Agent 目录固定同源 /api/v1，与旧行情/报告 API 的绝对地址分开；测试共享 fetchImpl。
+  private readonly agentApi: AgentHttpApi;
 
   constructor(options: HttpWorkbenchApiOptions) {
     const {
@@ -199,6 +228,86 @@ export class HttpWorkbenchApi implements WorkbenchApi {
     this.marketApiPrefix =
       marketDataSource === "research" ? "/api/v1/research" : "/api/v1";
     this.eventSourceFactory = eventSourceFactory;
+    this.agentApi = new AgentHttpApi({ fetchImpl: transportOptions.fetchImpl });
+  }
+
+  getAgentCapabilities(): Promise<AgentCapabilities> {
+    return this.agentApi.getAgentCapabilities();
+  }
+
+  createAgentSession(): Promise<AgentSession> {
+    return this.agentApi.createAgentSession();
+  }
+
+  listStrategies(query: PageQuery): Promise<Page<StrategyVersion>> {
+    return this.agentApi.listStrategies(query);
+  }
+
+  createStrategyDraft(input: StrategyDraftInput): Promise<StrategyDraft> {
+    return this.agentApi.createStrategyDraft(input);
+  }
+
+  updateStrategyDraft(
+    id: string,
+    input: StrategyDraftInput & CommandMeta,
+  ): Promise<StrategyDraft> {
+    return this.agentApi.updateStrategyDraft(id, input);
+  }
+
+  publishStrategy(
+    id: string,
+    meta: CommandMeta,
+  ): Promise<StrategyVersion> {
+    return this.agentApi.publishStrategy(id, meta);
+  }
+
+  archiveStrategy(id: string, meta: CommandMeta): Promise<void> {
+    return this.agentApi.archiveStrategy(id, meta);
+  }
+
+  listKnowledge(query: PageQuery): Promise<Page<KnowledgeVersion>> {
+    return this.agentApi.listKnowledge(query);
+  }
+
+  importKnowledge(
+    input: KnowledgeImportInput,
+  ): Promise<KnowledgeVersion> {
+    return this.agentApi.importKnowledge(input);
+  }
+
+  publishKnowledge(
+    ref: VersionRef,
+    meta: CommandMeta,
+  ): Promise<KnowledgeVersion> {
+    return this.agentApi.publishKnowledge(ref, meta);
+  }
+
+  archiveKnowledge(id: string, meta: CommandMeta): Promise<void> {
+    return this.agentApi.archiveKnowledge(id, meta);
+  }
+
+  searchKnowledge(input: KnowledgeQuery): Promise<KnowledgeHit[]> {
+    return this.agentApi.searchKnowledge(input);
+  }
+
+  getPlanningProfile(): Promise<PlanningProfileSnapshot | null> {
+    return this.agentApi.getPlanningProfile();
+  }
+
+  getPlanningRiskPolicy(): Promise<PlanningRiskPolicy | null> {
+    return this.agentApi.getPlanningRiskPolicy();
+  }
+
+  createPlanningProfile(
+    input: PlanningProfileInput & CommandMeta,
+  ): Promise<PlanningProfileSnapshot> {
+    return this.agentApi.createPlanningProfile(input);
+  }
+
+  createPlanningRiskPolicy(
+    input: PlanningRiskPolicyInput & CommandMeta,
+  ): Promise<PlanningRiskPolicy> {
+    return this.agentApi.createPlanningRiskPolicy(input);
   }
 
   async listMarketSummaries(): Promise<MarketSummary[]> {

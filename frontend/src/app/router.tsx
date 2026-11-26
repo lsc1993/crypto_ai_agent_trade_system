@@ -1,10 +1,13 @@
 import { Link, useRoutes } from "react-router-dom";
 
 import { AnalyticsPage } from "../features/analytics/AnalyticsPage";
+import { StrategyPoolPage } from "../features/agent-strategies/StrategyPoolPage";
 import { BacktestDetailPage } from "../features/backtests/BacktestDetailPage";
 import { BacktestListPage } from "../features/backtests/BacktestListPage";
 import { DashboardPage } from "../features/dashboard/DashboardPage";
 import { MarketPage } from "../features/market/MarketPage";
+import { PlanningProfilePage } from "../features/planning/PlanningProfilePage";
+import { KnowledgePage } from "../features/research-knowledge/KnowledgePage";
 import { ResearchSymbolManagementPage } from "../features/research-symbols/ResearchSymbolManagementPage";
 import { PaperAccountDetailPage } from "../features/paper-trading/PaperAccountDetailPage";
 import { PaperAccountListPage } from "../features/paper-trading/PaperAccountListPage";
@@ -37,6 +40,9 @@ export function AppRouter() {
     },
     { path: "/market/:symbol?", element: <MarketPage /> },
     { path: "/research-symbols", element: <ResearchSymbolManagementPage /> },
+    { path: "/agent-strategies", element: <StrategyPoolPage /> },
+    { path: "/research-knowledge", element: <KnowledgePage /> },
+    { path: "/planning", element: <PlanningProfilePage /> },
     {
       path: "/reports",
       element: <ReportListPage />,
