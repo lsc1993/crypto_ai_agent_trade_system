@@ -383,6 +383,14 @@ AgentCapabilities 只含 enabled、modelAvailable、mcpAvailable、planningProdu
 - **F8 十进制边界**：新 Agent DTO 改用独立 `agentDecimalStringSchema`，整数最多 30 位、小数最多 18 位且绝对值不超过 30 个 1；旧工作台 DecimalString 规则不变。回归覆盖 21+18 位、30/31 位整数、30 个 9、19 位小数和负正数边界。
 - **仍然限制**：未做真实浏览器多标签页/HTTP/SQL 联验；F4 的 403 恢复由固定响应测试证明。知识草稿刷新恢复仍需后续后端草稿列表端点。
 
+### C8.10 T15 R2 复审修复（R1-1–R1-4）
+
+- **R1-1 旧表单覆盖**：规划页的写入门禁从 `isPending` 扩展为 `isPending || isFetching`，等待 pool/profile/policy 全部重读完成；409 后旧表单不能在新代次到达、最新资料仍读取时再次提交。延迟 profile 响应的页面回归覆盖空资料和已有资料两种保存。
+- **R1-2 十进制一致性**：规划表单预校验改用 Agent 专用 Schema；后端 `parse_decimal_text` 在 precision=80 上下文中执行绝对值上限，避免默认 28 位精度把“30 个 1 加 0.1”舍入为合法；`serialize_decimal_text` 将 `-0`/`-0.0` 规范化为 `"0"`。新增后端 DecimalText 边界测试与表单 21+18 位往返；旧工作台规则不变。
+- **R1-3 CSRF 并发恢复**：同实例共享一个在途 `sessionRecovery`，旧会话的两个并发 403 只重建一次；`bootstrapEpoch` 阻止迟到响应覆盖新令牌，若另一个请求已完成恢复则直接使用当前会话重试。仍最多重试一次，401/网络错误/其他 403 不重放。
+- **R1-4 知识 Mock 发布**：Mock 发布同时校验路径文档、精确 `ref.sha256`、草稿状态、未归档和代次；错误指纹、已发布版本再次发布、归档文档发布均返回稳定冲突且不推进代次。
+- **验证限制**：后端只运行共享/规划契约聚焦 90 passed 与 Ruff/格式/Pyright；`TEST_DATABASE_URL` 未配置，未运行后端 full。真实浏览器双标签页、真实 HTTP/SQL 仍未联验。
+
 ## C9. 前向迁移与配置契约
 
 | 任务 | 新迁移文件（`backend/alembic/versions/`） | 主表及约束 |

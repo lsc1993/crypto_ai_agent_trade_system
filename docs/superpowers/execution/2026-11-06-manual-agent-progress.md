@@ -1347,7 +1347,7 @@ R5 验证：聚焦集合 `332 passed`（`.tmp/pytest/t14-r5-focused-final`）；
 
 ## T15：前端契约、适配器与策略/知识/规划资料页面
 
-- 状态：自测 `verified`；首轮正式审查 [changes_requested](../reviews/manual-agent/T15-review-result.md)（受审实现 `450bbac`、tree `2441324`，3 项 P1、5 项 P2）；R1 修复 tip `a9202a4`，等待原审查助手复审；T16 继续暂停。
+- 状态：自测 `verified`；首轮正式审查 [changes_requested](../reviews/manual-agent/T15-review-result.md)（受审实现 `450bbac`、tree `2441324`，3 项 P1、5 项 P2）；R1 修复 tip `a9202a4`，正式复审 [changes_requested](../reviews/manual-agent/T15-rereview-a9202a4.md)（1 P1 + 3 P2）；R2 修复 tip `88bc376`，等待原审查助手复审；T16 继续暂停。
 - 日期：2026-11-26；执行模型：DeepSeek Harness / `deepseek-flash`（具体构建版本未知）；文档版本：需求 v2.0、架构 v2.0、实施计划 v1.1、契约 v1.1（新增 C8.8）。
 - 工作区/分支：隔离工作区 `D:/project_git/t15`，分支 `t15-frontend-workbench`；基线 `main` 的 `590453f`（T14 合并后）。
 - 实现 tip：`450bbacaff585af08a070c490ecbc58ddd03edb1`（tree `2441324271d217e67b932f0c9c0d2f5166ea8fd7`；25 个文件，+5350/-2，含测试）。审查包文档提交另行记录，不在本行自引用。
@@ -1381,7 +1381,7 @@ R5 验证：聚焦集合 `332 passed`（`.tmp/pytest/t14-r5-focused-final`）；
 
 - R1 实现 tip：`a9202a4a508544365c37aeabbc2f4f29de40679b`（tree `e3755c3fe9bc32de202f49dd48c52698976885b1`）
 - R1 代码范围：`a18abdb..a9202a4`（19 个文件，+1208/−148；上一提交 `a18abdb` 为文档包，不含代码）
-- 现状：自测 `verified`；正式审查 `awaiting_review`。
+- 现状：自测 `verified`；R1 正式复审 [changes_requested](../reviews/manual-agent/T15-rereview-a9202a4.md)（1 项 P1、3 项 P2）。
 
 逐项修复：
 
@@ -1407,6 +1407,37 @@ R1 验证（执行目录 `D:/project_git/t15/frontend`；`NODE_ENV=test` 用于�
 | 统一前端 full 档 | 根目录 `Remove-Item Env:NODE_ENV; uv run --project backend --locked --no-sync python scripts/verify.py full --component frontend --report .tmp/quality/t15-r1-verify-frontend.json` | 0 | `verification=passed`，8 项 passed | `.tmp/quality/t15-r1-verify-frontend.json` |
 
 未验证：真实浏览器双标签页 Cookie/CSRF 竞态、真实 HTTP/SQL、真实模型/MCP、业务库迁移；F4 由固定响应测试证明，不是浏览器联验。知识草稿刷新恢复仍缺少后端草稿列表端点。
+
+### T15 R2 复审修复（R1-1–R1-4）
+
+2026-11-27 原审查助手 R1 复审对 `a9202a4`/tree `e3755c3` 判 `changes_requested`（1 P1 + 3 P2，报告 `docs/superpowers/reviews/manual-agent/T15-rereview-a9202a4.md`）。R2 修复提交：
+
+- R2 实现 tip：`88bc376afb65660969059c77cd9d310fbd46cfa2`（tree `f57ff6d27806274c33ad4eb156ab55104061705e`）
+- R2 代码范围：`b8000f5..88bc376`（7 个文件，+340/−15；含后端 DecimalText 规范化与测试）
+- 现状：自测 `verified`；正式审查 `awaiting_review`。
+
+逐项修复：
+
+- **R1-1 P1 旧表单覆盖**：`readBlocked` 使用 `isPending || isFetching` 等待 pool/profile/policy 全部重读完成；409 后旧表单在最新资料读取期间保持禁用。新增延迟 profile 响应回归：另一写入设置可用保证金 50、池代次先返回时保存按钮仍禁用；释放响应后表单重挂载为 50，旧资金字段清空且未发生第二次提交。
+- **R1-2 P2 十进制**：规划表单预校验改用 Agent 专用 Schema；后端 `parse_decimal_text` 使用 precision=80 上下文执行绝对值上限，拒绝“30 个 1 加 0.1”等默认 28 位精度舍入后误接受的值；`serialize_decimal_text` 将 `-0`/`-0.0` 规范化为 `"0"`。新增后端 7 个 DecimalText 边界测试和表单 21+18 位既有值往返。
+- **R1-3 P2 CSRF 并发**：同实例共享 `sessionRecovery`；旧会话的并发 403 只重建一次，`bootstrapEpoch` 防止迟到响应覆盖新令牌，另一个请求已完成恢复时直接使用当前会话重试。仍最多重试一次，401/网络错误/其他 403 不重放。新增两笔并发写入、两次 session、四次写请求的固定响应回归。
+- **R1-4 P2 知识 Mock**：发布同时校验路径文档、精确 `ref.sha256`、草稿状态、未归档和代次；错误指纹、已发布版本再次发布、归档文档发布均返回 409 且不推进代次。新增反例回归。
+- 额外保留：已有成本版本空/部分/完整重填、分页跨页、原始小数秒、Mock 归档 CAS 回归全部继续通过。
+
+R2 验证：
+
+| 检查 | 命令 | 退出码 | 实际结果 | 证据 |
+| --- | --- | --- | --- | --- |
+| R2 前端聚焦 | `$env:NODE_ENV="test"; npm run test -- --run --reporter=dot src/shared/api/agent-api.test.ts src/features/agent-strategies/StrategyPoolPage.test.tsx src/features/research-knowledge/KnowledgePage.test.tsx src/features/planning/PlanningProfilePage.test.tsx` | 0 | 4 files / 28 tests passed | `.tmp/quality/t15-r2-focused.txt` |
+| R2 完整 Vitest | 同目录 `$env:NODE_ENV="test"; npm run test -- --run --reporter=dot` | 0 | 48 files / 360 tests passed；仅既有 act 警告 | `.tmp/quality/t15-r2-full.txt` |
+| Lint | `npm run lint` | 0 | 无错误 | `.tmp/quality/t15-r2-lint.txt` |
+| Typecheck | `npm run typecheck` | 0 | 无错误 | `.tmp/quality/t15-r2-typecheck.txt` |
+| 生产 build | `npm run build` | 0 | 256 modules；`index-*.js` 808.71 kB（gzip 239.33 kB）；仅既有 chunk 警告 | `.tmp/quality/t15-r2-build.txt` |
+| 统一前端 full 档 | 根目录 `Remove-Item Env:NODE_ENV; uv run --project backend --locked --no-sync python scripts/verify.py full --component frontend --report .tmp/quality/t15-r2-verify-frontend.json` | 0 | `verification=passed`，8 项 passed | `.tmp/quality/t15-r2-verify-frontend.json` |
+| 后端共享/规划聚焦 | 主工作区后端 venv + `PYTHONPATH=t15/backend/src`：`pytest tests/shared/test_agent_types.py tests/agent_runs/test_contracts.py tests/trade_planning/test_inputs.py tests/trade_planning/test_sizing.py tests/trade_planning/test_risk_checks.py tests/trade_planning/test_checklist.py tests/trade_planning/test_feedback.py -q` | 0 | 90 passed | `.tmp/quality/t15-r2-backend-contracts.txt` |
+| 后端静态 | `ruff check` / `ruff format --check` / `pyright --venvpath <主工作区 backend>` | 0 | 全部通过 | `.tmp/quality/t15-r2-backend-*.txt` |
+
+未验证：真实浏览器双标签页 Cookie/CSRF 竞态、真实 HTTP/SQL、真实模型/MCP、业务库迁移；`TEST_DATABASE_URL` 未配置，未运行后端 full。知识草稿刷新恢复仍缺少后端草稿列表端点。
 
 ## 后续接续规则
 
