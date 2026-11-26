@@ -265,9 +265,10 @@ interface AgentCatalogApi {
   archiveStrategy(id: string, meta: CommandMeta): Promise<void>;
   listKnowledge(query: PageQuery): Promise<Page<KnowledgeVersion>>;
   importKnowledge(input: KnowledgeImportInput): Promise<KnowledgeVersion>;
-  publishKnowledge(ref: VersionRef, meta: CommandMeta): Promise<KnowledgeVersion>;
+  publishKnowledge(documentId: string, ref: VersionRef, meta: CommandMeta): Promise<KnowledgeVersion>;
   archiveKnowledge(id: string, meta: CommandMeta): Promise<void>;
   searchKnowledge(input: KnowledgeQuery): Promise<KnowledgeHit[]>;
+  getPlanningPool(): Promise<PlanningPool>;
   getPlanningProfile(): Promise<PlanningProfileSnapshot | null>;
   getPlanningRiskPolicy(): Promise<PlanningRiskPolicy | null>;
   createPlanningProfile(input: PlanningProfileInput & CommandMeta): Promise<PlanningProfileSnapshot>;
@@ -298,7 +299,7 @@ interface AgentWorkbenchApi extends AgentCatalogApi, AgentRunApi {}
 
 T15 只将 AgentCatalogApi 并入 WorkbenchApi；T16 三个适配器补齐 AgentRunApi 后再并入 AgentWorkbenchApi。不得为了让 T15 编译而返回假任务、空计划或“尚未实现但成功”的占位结果。
 
-T15 实现说明：`ExecutionFeedbackInput`/`CommitmentResolutionInput` 是去掉 `requestId`/`expectedPoolGeneration` 的提交正文，`CommandMeta.expectedVersion` 在 HTTP 边界映射为服务端 `expectedGeneration`；占用处理回执使用 `PlanningCommitmentReceipt`（对应 T14 `CommitmentResolutionReceipt`），修正本清单早期把两种回执混写的笔误。目录客户端固定同源 `/api/v1`，不读取旧跨源 API 地址；T15 未实现 AgentRunApi 方法，也未用 Mock 填充任务/计划。
+T15 实现说明：`ExecutionFeedbackInput`/`CommitmentResolutionInput` 是去掉 `requestId`/`expectedPoolGeneration` 的提交正文，`CommandMeta.expectedVersion` 在 HTTP 边界映射为服务端 `expectedGeneration`；占用处理回执使用 `PlanningCommitmentReceipt`（对应 T14 `CommitmentResolutionReceipt`），修正本清单早期把两种回执混写的笔误。目录客户端固定同源 `/api/v1`，不读取旧跨源 API 地址；T15 未实现 AgentRunApi 方法，也未用 Mock 填充任务/计划。R1 修正 `publishKnowledge` 以文档 ID 作路径、正文保留精确版本 ref，并新增 T14 已有的 `GET /planning-pool` 读取权威资金池代次。
 
 AgentCapabilities 只含 enabled、modelAvailable、mcpAvailable、planningProducts、monitoring=false、有限不可用原因；AgentSession 只含 csrfToken/expiresAt。RecordedUserMessage 在 agent-run.ts 定义为 UserMessage 加 seq/createdAt/recorded-applied 状态，受限重读不把原文塞入 SSE；结构化财务表单仍不写聊天。StrategyDraftInput 与 KnowledgeImportInput 自带 requestId；其余 CommandMeta 的 expectedVersion 对应 draft/task/plan 的 stateVersion，规划写入对应当前 pool generation。PlanningFeedbackReceipt 特意区别于人机交互 FeedbackReceipt，防止把“已报告成交”混同“审核反馈已应用”。InteractiveArtifact 仅市场报告/决策安全内容或 plan_ref，绝不携完整财务计划。缺少会话时 Http 实现先同源创建会话；写请求由统一新客户端注入 CSRF，重放 POST 复用原 requestId，不用会话刷新重发未知副作用请求。
 
@@ -368,7 +369,19 @@ AgentCapabilities 只含 enabled、modelAvailable、mcpAvailable、planningProdu
 - **同源 HTTP**：`AgentHttpApi` 固定请求 `/api/v1`，`credentials: same-origin`；首次读取/写入先 `POST /agent-session`，内存保存 CSRF，写入携带 `X-CSRF-Token`；204 归档按无正文处理；未知副作用的 401 不自动重放。`HttpWorkbenchApi` 组合该客户端并共享注入的 `fetchImpl` 供测试。Vite `server/preview` 仅代理 `/api` 到默认 `127.0.0.1:8000`，可用非 `VITE_` 的 `AGENT_PROXY_TARGET` 覆盖。
 - **Mock 与 Hybrid**：`AgentMockApi` 提供策略/知识/规划资料的内存演示数据，能力原因显式含 `mock_demo_only`；未知资金字段保持 null；检索只做演示词项匹配，不作为质量证据。`HybridWorkbenchApi` 对目录方法直接委托远端，失败不回落 Mock。
 - **页面**：`/agent-strategies` 展示组合组成版本与能力边界（无 price_candidate 明确“尚未接入评估器”）；`/research-knowledge` 支持显式文本导入、状态展示、检索无命中与发布/停用；`/planning` 提供本地资料/政策/成本/保证金表单，未知为空而非 0，政策修改显示前后差异，禁止关闭强制止损/冷却/熔断。
-- **已知限制**：C8.1 无独立 pool 读取端点，页面以当前 profile/policy 的最大已知 `poolGeneration` 作为写入 `expectedVersion`，并发变化由服务端 409 兜底并提示刷新；profile 快照只回传 `costsRef` 而不含成本正文，已有成本版本的资料再次保存时必须重新填写成本，否则页面拒绝提交；前端未复制后端 34 项固定检查名集合，仍以服务端校验为准。T15 未做真实 HTTP/SQL、浏览器 e2e、真实模型/MCP 或业务库迁移验收。
+- **已知限制**：`/research-knowledge` 的公开列表只返回已发布版本；导入响应中的草稿只保留在当前页面会话，刷新后当前 C8.1 没有草稿列表端点可恢复。profile 快照只回传 `costsRef` 而不含成本正文，已有成本版本的资料再次保存时必须重新填写成本，否则页面拒绝提交；前端未复制后端 34 项固定检查名集合，仍以服务端校验为准。T15 未做真实 HTTP/SQL、浏览器 e2e、真实模型/MCP 或业务库迁移验收。
+
+### C8.9 T15 R1 审查修复（F1–F8）
+
+- **F1 知识发布路径**：`publishKnowledge(documentId, ref, meta)` 用版本所属文档 ID 作为路径参数，正文保留精确 `ref`；测试使用两个不同 UUID 断言路径和正文。
+- **F2 知识草稿**：公开列表按生产语义只返回已发布版本；页面保留导入响应中的草稿并提供发布按钮，发布成功后才进入公开目录/检索。刷新后无草稿列表端点，属于明确限制。
+- **F3 规划代次**：新增 `getPlanningPool()` 读取 `GET /planning-pool`；资料/政策保存只用权威 `generation`。409 时重新读取池、资料和政策，用户再次确认才重试；规则刷新后和编辑期间并发均有回归。
+- **F4 多标签页 CSRF**：写请求收到 403 `csrf_invalid` 时（会话依赖在业务处理器之前拒绝）重新 bootstrap 并用同一 requestId 重试一次；401、网络错误和其他 403 不重放。
+- **F5 Mock CAS**：策略/知识 Mock 归档比较当前资源代次，过期期望值返回 409 且状态不变；测试覆盖旧代次拒绝、当前代次成功。
+- **F6 目录分页**：策略/知识页面支持上一页/下一页，归档前读取全部页求同资源最大已知代次；测试覆盖第 101 条后资源与跨页归档。
+- **F7 时间精度**：未编辑的冷却截止/保证金有效期直接复用原始 UTC 字符串；只有实际修改才重新解析。回归覆盖带小数秒的往返。
+- **F8 十进制边界**：新 Agent DTO 改用独立 `agentDecimalStringSchema`，整数最多 30 位、小数最多 18 位且绝对值不超过 30 个 1；旧工作台 DecimalString 规则不变。回归覆盖 21+18 位、30/31 位整数、30 个 9、19 位小数和负正数边界。
+- **仍然限制**：未做真实浏览器多标签页/HTTP/SQL 联验；F4 的 403 恢复由固定响应测试证明。知识草稿刷新恢复仍需后续后端草稿列表端点。
 
 ## C9. 前向迁移与配置契约
 

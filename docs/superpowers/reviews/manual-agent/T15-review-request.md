@@ -5,6 +5,7 @@
 - 文档版本：需求 v2.0、架构 v2.0、实施计划 v1.1、契约 v1.1（新增 C8.8）
 - 开发自测状态：`verified`
 - 正式审查状态：`awaiting_review`（不预填通过；T16 继续暂停）
+- 后续：首轮审查结论为 `changes_requested`（报告 `T15-review-result.md`）；R1 修复与复审范围见 `T15-rereview-request.md`。本文件保留首轮受审范围历史，不表示当前实现 tip。
 
 ## 1. 工作区、提交与准确范围
 

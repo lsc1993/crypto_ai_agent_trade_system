@@ -408,6 +408,7 @@
   实际：聚焦 15 passed；前端完整 Vitest 48 files / 347 tests passed；`npm run lint`、`npm run typecheck`、生产 `npm run build` 通过（build 仅有既有 chunk 大小警告）；统一入口 `verify.py full --component frontend` 的 8 项检查 `verification=passed`。未执行真实 HTTP/SQL、浏览器 e2e、真实模型/MCP 或业务库迁移。
 - [x] **Step 5：提交 `feat: add strategy knowledge and planning workbench forms`。** FR-04/FR-10/FR-14，AC-04/AC-08/AC-18/AC-22/AC-28/AC-29；证据为契约/页面测试，不冒充 HTTP+SQL 联验。
   实现 tip `450bbacaff585af08a070c490ecbc58ddd03edb1`（tree `2441324271d217e67b932f0c9c0d2f5166ea8fd7`；25 个文件，+5350/-2）。聚焦 15 passed、前端完整 Vitest 48 files/347 tests passed、lint/typecheck/build 通过；未执行真实 HTTP/SQL、浏览器 e2e、真实模型/MCP 或业务库迁移。当前自测 `verified`、审查 `awaiting_review`；原审查通过前不进入 T16。审查请求 `docs/superpowers/reviews/manual-agent/T15-review-request.md`。
+  R1（2026-11-26）：首轮正式审查对 `450bbac` 判定 `changes_requested`（F1–F8，3 P1 + 5 P2，报告 `T15-review-result.md`）；修复 tip `a9202a4a508544365c37aeabbc2f4f29de40679b`（tree `e3755c3fe9bc32de202f49dd48c52698976885b1`，范围 `a18abdb..a9202a4`，19 个文件 +1208/−148），覆盖知识发布文档 ID、导入草稿保留、权威 planning-pool 代次、403 CSRF 单次安全恢复、Mock 归档 CAS、目录分页/跨页代次、时间秒级往返和 Agent 专用十进制边界。R1 聚焦 24、完整 Vitest 356、lint/typecheck/build、统一前端 full 8 项通过；复审请求 `docs/superpowers/reviews/manual-agent/T15-rereview-request.md`，T16 仍暂停。
 
 ### T16：任务交互、过程轨迹与手动计划审核页面（D4-U）
 

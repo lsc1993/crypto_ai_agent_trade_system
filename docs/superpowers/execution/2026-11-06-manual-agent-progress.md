@@ -1347,7 +1347,7 @@ R5 验证：聚焦集合 `332 passed`（`.tmp/pytest/t14-r5-focused-final`）；
 
 ## T15：前端契约、适配器与策略/知识/规划资料页面
 
-- 状态：自测 `verified`；开发交接 `review_status=awaiting_review`（尚未取得原审查助手正式结论）；本轮止于 T15，不进入 T16。
+- 状态：自测 `verified`；首轮正式审查 [changes_requested](../reviews/manual-agent/T15-review-result.md)（受审实现 `450bbac`、tree `2441324`，3 项 P1、5 项 P2）；R1 修复 tip `a9202a4`，等待原审查助手复审；T16 继续暂停。
 - 日期：2026-11-26；执行模型：DeepSeek Harness / `deepseek-flash`（具体构建版本未知）；文档版本：需求 v2.0、架构 v2.0、实施计划 v1.1、契约 v1.1（新增 C8.8）。
 - 工作区/分支：隔离工作区 `D:/project_git/t15`，分支 `t15-frontend-workbench`；基线 `main` 的 `590453f`（T14 合并后）。
 - 实现 tip：`450bbacaff585af08a070c490ecbc58ddd03edb1`（tree `2441324271d217e67b932f0c9c0d2f5166ea8fd7`；25 个文件，+5350/-2，含测试）。审查包文档提交另行记录，不在本行自引用。
@@ -1373,7 +1373,40 @@ R5 验证：聚焦集合 `332 passed`（`.tmp/pytest/t14-r5-focused-final`）；
   | Build | `npm run build` | 0 | 255 modules；`index-*.js` 801.41 kB（gzip 237.08 kB）；仅既有 chunk 大小警告 | `D:/project_git/t15/.tmp/quality/t15-frontend-build.txt` |
   | 统一前端 full 档 | 根目录：`Remove-Item Env:NODE_ENV; uv run --project backend --locked --no-sync python scripts/verify.py full --component frontend --report .tmp/quality/t15-verify-frontend.json` | 0 | `verification=passed`；python/node/npm/依赖/lint/types/tests/build 8 项 passed | `D:/project_git/t15/.tmp/quality/t15-verify-frontend.json` |
 - 未验证/待审：真实后端 HTTP/SSE、真实 PostgreSQL、浏览器 e2e/响应式视觉、真实模型/MCP、业务库迁移、真实用户资料/费率/保证金与任何实盘可实施性；未做 `http-e2e`/`e2e`，页面测试全部使用 Mock。不能把本轮自测当作正式审查通过或完整手动规划闭环上线。
-- 审查请求：`docs/superpowers/reviews/manual-agent/T15-review-request.md`。原审查助手对当前版本给出正式通过结论前，T16 继续暂停。
+- 审查请求：首轮 `docs/superpowers/reviews/manual-agent/T15-review-request.md`；R1 复审请求 `docs/superpowers/reviews/manual-agent/T15-rereview-request.md`。原审查助手对当前版本给出正式通过结论前，T16 继续暂停。
+
+### T15 R1 审查修复（F1–F8）
+
+2026-11-26 原审查助手首轮正式审查对 `450bbac`/tree `2441324` 判 `changes_requested`（3 P1 + 5 P2，报告 `docs/superpowers/reviews/manual-agent/T15-review-result.md`）。修复提交：
+
+- R1 实现 tip：`a9202a4a508544365c37aeabbc2f4f29de40679b`（tree `e3755c3fe9bc32de202f49dd48c52698976885b1`）
+- R1 代码范围：`a18abdb..a9202a4`（19 个文件，+1208/−148；上一提交 `a18abdb` 为文档包，不含代码）
+- 现状：自测 `verified`；正式审查 `awaiting_review`。
+
+逐项修复：
+
+- **F1 知识发布路径**：`publishKnowledge(documentId, ref, meta)` 使用版本所属文档 ID 作为路径，正文保留精确版本 ref；测试用两个不同 UUID 断言路径和正文。
+- **F2 草稿丢失**：公开列表 Mock 改为只返回已发布版本（与生产一致）；导入响应中的草稿保存在当前页面状态并显示“待发布草稿”，发布成功后才进入公开目录/检索。刷新后当前 C8.1 无草稿列表端点，作为明确限制。
+- **F3 规划代次**：新增 `getPlanningPool()` 读取 T14 `GET /planning-pool`；页面只用权威 generation 写入。规则刷新后保存、编辑期间并发 409 后重读再保存均有页面回归；409 不会自动重放已到达业务层的写入。
+- **F4 多标签页 CSRF**：写请求 403 `csrf_invalid` 时重新 bootstrap 并用同一 requestId 重试一次；401、网络错误和其他 403 不重放。新增固定响应回归。
+- **F5 Mock 归档 CAS**：策略/知识 Mock 维护与版本行分离的目录/文档代次；过期 expectedVersion 返回 409 且状态不变，当前代次才可归档；测试覆盖两者。
+- **F6 分页**：策略/知识页面增加上一页/下一页；归档前 `readAllPages` 读取全部页求同资源最大已知代次。测试覆盖 101+ 条目录与跨页归档，断言使用最新代次。
+- **F7 时间精度**：`toLocalDateTime` 保留秒；未编辑的 cooldownUntil/保证金 validUntil 直接复用原始 UTC 字符串，避免截断小数秒；回归覆盖带小数秒往返。
+- **F8 十进制边界**：新增 `agentDecimalStringSchema` 等 Agent 专用 Schema，整数最多 30 位、小数最多 18 位、绝对值最多 30 个 1；旧工作台 Schema 未改。回归覆盖 21+18 位、30/31 位整数、30 个 9、19 位小数和负数边界。
+- 额外补充：已有成本版本的空、部分、完整重填页面回归。
+
+R1 验证（执行目录 `D:/project_git/t15/frontend`；`NODE_ENV=test` 用于测试，build 使用默认 production）：
+
+| 检查 | 命令 | 退出码 | 实际结果 | 证据 |
+| --- | --- | --- | --- | --- |
+| R1 聚焦 | `$env:NODE_ENV="test"; npm run test -- --run --reporter=dot src/shared/api/agent-api.test.ts src/features/agent-strategies/StrategyPoolPage.test.tsx src/features/research-knowledge/KnowledgePage.test.tsx src/features/planning/PlanningProfilePage.test.tsx` | 0 | 4 files / 24 tests passed | `.tmp/quality/t15-r1-focused.txt` |
+| R1 完整 Vitest | 同目录 `$env:NODE_ENV="test"; npm run test -- --run --reporter=dot` | 0 | 48 files / 356 tests passed；仅既有 act 警告 | `.tmp/quality/t15-r1-full.txt` |
+| Lint | `npm run lint` | 0 | 无错误 | `.tmp/quality/t15-r1-lint.txt` |
+| Typecheck | `npm run typecheck` | 0 | 无错误 | `.tmp/quality/t15-r1-typecheck.txt` |
+| 生产 build | `npm run build` | 0 | 256 modules；`index-*.js` 807.74 kB（gzip 239.09 kB）；仅既有 chunk 警告 | `.tmp/quality/t15-r1-build.txt` |
+| 统一前端 full 档 | 根目录 `Remove-Item Env:NODE_ENV; uv run --project backend --locked --no-sync python scripts/verify.py full --component frontend --report .tmp/quality/t15-r1-verify-frontend.json` | 0 | `verification=passed`，8 项 passed | `.tmp/quality/t15-r1-verify-frontend.json` |
+
+未验证：真实浏览器双标签页 Cookie/CSRF 竞态、真实 HTTP/SQL、真实模型/MCP、业务库迁移；F4 由固定响应测试证明，不是浏览器联验。知识草稿刷新恢复仍缺少后端草稿列表端点。
 
 ## 后续接续规则
 
