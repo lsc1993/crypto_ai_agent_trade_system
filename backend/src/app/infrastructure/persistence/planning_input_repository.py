@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import copy
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, localcontext
 from typing import cast
@@ -46,6 +46,7 @@ from app.trade_planning.inputs import (
     MarginEvidence,
     MarginEvidenceDraft,
     PlanningGenerationConflictError,
+    PlanningInputError,
     PlanningInputExpiredError,
     PlanningIntegrityError,
     PlanningLegacySnapshotError,
@@ -371,6 +372,9 @@ class SqlAlchemyPlanningInputRepository:
                     .limit(1)
                 )
                 return None if row is None else _profile_from_row(row)
+        except PlanningInputError:
+            # legacy/完整性错误必须保留领域身份，不能被包装成 503 不可用。
+            raise
         except (ValidationError, ValueError, TypeError) as error:
             raise PlanningRepositoryError("当前规划资料读取校验失败") from error
         except SQLAlchemyError:
@@ -394,6 +398,9 @@ class SqlAlchemyPlanningInputRepository:
                     .limit(1)
                 )
                 return None if row is None else _policy_from_row(row)
+        except PlanningInputError:
+            # legacy/完整性错误必须保留领域身份，不能被包装成 503 不可用。
+            raise
         except (ValidationError, ValueError, TypeError) as error:
             raise PlanningRepositoryError("当前风险政策读取校验失败") from error
         except SQLAlchemyError:
@@ -429,57 +436,109 @@ class SqlAlchemyPlanningInputRepository:
                 )
                 if profile_row is None:
                     return CurrentPlanningView(pool=pool, current=None)
+                legacy = False
+                profile: PlanningProfileSnapshot | None = None
+                raw_profile: dict[str, object] | None = None
                 try:
                     profile = _profile_from_row(profile_row)
-                    policy_row = await session.scalar(
-                        select(PlanningRiskPolicyRecord)
-                        .where(PlanningRiskPolicyRecord.workspace_id == workspace_id)
-                        .order_by(
-                            PlanningRiskPolicyRecord.pool_generation.desc(),
-                            PlanningRiskPolicyRecord.created_at.desc(),
-                            PlanningRiskPolicyRecord.id.desc(),
-                        )
-                        .limit(1)
-                    )
-                    policy = None if policy_row is None else _policy_from_row(policy_row)
-                    rules_row = await session.scalar(
-                        select(PlanningVenueRuleRecord)
-                        .where(
-                            PlanningVenueRuleRecord.workspace_id == workspace_id,
-                            PlanningVenueRuleRecord.venue == profile.product.venue,
-                            PlanningVenueRuleRecord.symbol == str(profile.product.symbol),
-                        )
-                        .order_by(
-                            PlanningVenueRuleRecord.pool_generation.desc(),
-                            PlanningVenueRuleRecord.created_at.desc(),
-                            PlanningVenueRuleRecord.id.desc(),
-                        )
-                        .limit(1)
-                    )
-                    rules = None if rules_row is None else _rule_from_row(rules_row)
-                    costs = None
-                    if profile.costs_ref is not None:
-                        cost_row = await session.get(
-                            PlanningCostRecord, profile.costs_ref.version_id
-                        )
-                        if cost_row is None or cost_row.workspace_id != workspace_id:
-                            raise PlanningIntegrityError("规划资料引用的成本版本不存在")
-                        costs = _cost_from_row(cost_row)
-                        if costs.ref != profile.costs_ref:
-                            raise PlanningIntegrityError("成本版本指纹与资料引用不一致")
-                    return CurrentPlanningView(
-                        pool=pool,
-                        current=CurrentPlanningInputs(
-                            pool=pool,
-                            profile=profile,
-                            policy=policy,
-                            venue_rules=rules,
-                            costs=costs,
-                        ),
-                    )
                 except PlanningLegacySnapshotError:
-                    # 历史十进制格式不影响池代次读取；refs 置空，页面可显式新建版本。
+                    # 保留已确认的 legacy 状态，但仍继续核对政策/规则/成本引用。
+                    legacy = True
+                    raw_profile, _ = _raw_snapshot_parts(profile_row)
+
+                if profile is not None:
+                    product = profile.product
+                    costs_ref = profile.costs_ref
+                else:
+                    if raw_profile is None:
+                        raise PlanningIntegrityError("规划资料正文缺失")
+                    product_payload = raw_profile.get("product")
+                    if not isinstance(product_payload, dict):
+                        raise PlanningIntegrityError("规划资料产品字段无效")
+                    try:
+                        product = ProductKey.model_validate(product_payload)
+                    except ValidationError:
+                        raise PlanningIntegrityError("规划资料产品字段无效") from None
+                    raw_costs_ref = raw_profile.get("costs_ref")
+                    if raw_costs_ref is None:
+                        costs_ref = None
+                    else:
+                        try:
+                            costs_ref = VersionRef.model_validate(raw_costs_ref)
+                        except ValidationError:
+                            raise PlanningIntegrityError("规划资料成本引用无效") from None
+
+                policy_row = await session.scalar(
+                    select(PlanningRiskPolicyRecord)
+                    .where(PlanningRiskPolicyRecord.workspace_id == workspace_id)
+                    .order_by(
+                        PlanningRiskPolicyRecord.pool_generation.desc(),
+                        PlanningRiskPolicyRecord.created_at.desc(),
+                        PlanningRiskPolicyRecord.id.desc(),
+                    )
+                    .limit(1)
+                )
+                policy = None
+                if policy_row is not None:
+                    try:
+                        policy = _policy_from_row(policy_row)
+                    except PlanningLegacySnapshotError:
+                        legacy = True
+
+                rules_row = await session.scalar(
+                    select(PlanningVenueRuleRecord)
+                    .where(
+                        PlanningVenueRuleRecord.workspace_id == workspace_id,
+                        PlanningVenueRuleRecord.venue == product.venue,
+                        PlanningVenueRuleRecord.symbol == str(product.symbol),
+                    )
+                    .order_by(
+                        PlanningVenueRuleRecord.pool_generation.desc(),
+                        PlanningVenueRuleRecord.created_at.desc(),
+                        PlanningVenueRuleRecord.id.desc(),
+                    )
+                    .limit(1)
+                )
+                rules = None
+                if rules_row is not None:
+                    try:
+                        rules = _rule_from_row(rules_row)
+                    except PlanningLegacySnapshotError:
+                        legacy = True
+
+                costs = None
+                if costs_ref is not None:
+                    cost_row = await session.get(PlanningCostRecord, costs_ref.version_id)
+                    if cost_row is None or cost_row.workspace_id != workspace_id:
+                        raise PlanningIntegrityError("规划资料引用的成本版本不存在")
+                    try:
+                        costs = _cost_from_row(cost_row)
+                    except PlanningLegacySnapshotError:
+                        legacy = True
+                        _, raw_cost_ref = _raw_snapshot_parts(cost_row)
+                        try:
+                            stored_cost_ref = VersionRef.model_validate(raw_cost_ref)
+                        except ValidationError:
+                            raise PlanningIntegrityError("成本版本引用无效") from None
+                        if stored_cost_ref != costs_ref:
+                            raise PlanningIntegrityError("成本版本指纹与资料引用不一致")
+                    else:
+                        if costs.ref != costs_ref:
+                            raise PlanningIntegrityError("成本版本指纹与资料引用不一致")
+
+                if legacy or profile is None:
+                    # 纯 legacy 或部分行 legacy 都不能生成 refs；池代次仍返回给页面。
                     return CurrentPlanningView(pool=pool, current=None, legacy=True)
+                return CurrentPlanningView(
+                    pool=pool,
+                    current=CurrentPlanningInputs(
+                        pool=pool,
+                        profile=profile,
+                        policy=policy,
+                        venue_rules=rules,
+                        costs=costs,
+                    ),
+                )
         except SQLAlchemyError:
             raise PlanningRepositoryError("规划资料读取不可用") from None
 
@@ -726,6 +785,78 @@ def _rule_row(
 _LEGACY_DECIMAL_PATTERN = re.compile(r"-?[0-9]{1,30}(?:\.[0-9]{1,18})?\Z")
 _LEGACY_MAX_ABSOLUTE = Decimal("1" * 30)
 _LEGACY_ZERO_PATTERN = re.compile(r"-0(?:\.0+)?\Z")
+_POLICY_DECIMAL_FIELDS = frozenset(
+    {
+        "max_risk_per_trade",
+        "max_notional",
+        "max_quantity",
+        "max_leverage",
+        "min_reward_risk_ratio",
+        "max_daily_loss",
+        "max_portfolio_risk",
+    }
+)
+_PROFILE_DECIMAL_FIELDS = frozenset(
+    {
+        "planning_capital",
+        "available_margin",
+        "remaining_single_trade_risk",
+        "remaining_daily_loss",
+        "remaining_portfolio_risk",
+        "existing_position_notional",
+        "existing_position_margin",
+        "existing_position_risk",
+        "open_order_notional",
+        "open_order_margin",
+        "open_order_risk",
+        "leverage",
+        "applicable_notional",
+        "applicable_entry_price",
+        "applicable_quantity",
+        "maintenance_margin_rate",
+        "maintenance_margin_amount",
+        "required_margin",
+        "liquidation_price_reference",
+    }
+)
+_COST_DECIMAL_FIELDS = frozenset(
+    {
+        "entry_fee_rate",
+        "stop_exit_fee_rate",
+        "target_exit_fee_rate",
+        "slippage_rate",
+        "spread_rate",
+        "holding_cost_rate",
+        "slippage_upper_bound",
+        "spread_upper_bound",
+        "holding_cost_upper_bound",
+    }
+)
+_RULE_DECIMAL_FIELDS = frozenset(
+    {
+        "contract_multiplier",
+        "price_tick",
+        "min_price",
+        "max_price",
+        "quantity_step",
+        "min_quantity",
+        "max_quantity",
+        "market_min_quantity",
+        "market_max_quantity",
+        "market_quantity_step",
+        "min_notional",
+    }
+)
+
+
+def _decimal_fields(kind: str) -> frozenset[str]:
+    if kind == "规划资料":
+        return _PROFILE_DECIMAL_FIELDS
+    if kind == "风险政策":
+        return _POLICY_DECIMAL_FIELDS
+    if kind == "成本资料":
+        return _COST_DECIMAL_FIELDS
+    return _RULE_DECIMAL_FIELDS
 
 
 def _raw_snapshot_parts(row: object) -> tuple[dict[str, object], dict[str, object]]:
@@ -749,6 +880,10 @@ def _verify_raw_snapshot(
     kind: str,
 ) -> dict[str, object]:
     raw, reference = _raw_snapshot_parts(row)
+    try:
+        VersionRef.model_validate(reference)
+    except ValidationError:
+        raise PlanningIntegrityError(f"{kind}行 ref 结构无效") from None
     if (
         str(reference.get("version_id")) != str(row.id)
         or reference.get("sha256") != row.sha256
@@ -841,33 +976,59 @@ def _legacy_decimal_string(value: str) -> bool:
     return not (isinstance(exponent, int) and exponent < -18)
 
 
-def _contains_legacy_decimal(value: object) -> bool:
-    if isinstance(value, str):
-        return _legacy_decimal_string(value)
+def _iter_named_values(value: object, names: frozenset[str]) -> Iterator[object]:
     if isinstance(value, dict):
-        return any(
-            _contains_legacy_decimal(item) for item in cast(dict[str, object], value).values()
-        )
-    if isinstance(value, list):
-        return any(_contains_legacy_decimal(item) for item in cast(list[object], value))
-    return False
+        for key, item in cast(dict[str, object], value).items():
+            if key in names:
+                yield item
+            yield from _iter_named_values(item, names)
+    elif isinstance(value, list):
+        for item in cast(list[object], value):
+            yield from _iter_named_values(item, names)
 
 
-def _normalize_legacy_decimals(value: object) -> object:
-    if isinstance(value, str):
-        if _LEGACY_ZERO_PATTERN.fullmatch(value) is not None:
-            return "0"
-        if _legacy_decimal_string(value):
-            return "-1" if value.startswith("-") else "1"
-        return value
+def _contains_legacy_decimal(value: object, kind: str) -> bool:
+    names = _decimal_fields(kind)
+    return any(
+        isinstance(item, str) and _legacy_decimal_string(item)
+        for item in _iter_named_values(value, names)
+    )
+
+
+def _normalize_decimal(value: str) -> str:
+    if _LEGACY_ZERO_PATTERN.fullmatch(value) is not None:
+        return "0"
+    if _legacy_decimal_string(value):
+        return "-1" if value.startswith("-") else "1"
+    return value
+
+
+def _normalize_legacy_decimals(value: object, names: frozenset[str]) -> object:
     if isinstance(value, dict):
         return {
-            key: _normalize_legacy_decimals(item)
+            key: (
+                _normalize_decimal(item)
+                if key in names and isinstance(item, str)
+                else _normalize_legacy_decimals(item, names)
+            )
             for key, item in cast(dict[str, object], value).items()
         }
     if isinstance(value, list):
-        return [_normalize_legacy_decimals(item) for item in cast(list[object], value)]
+        return [_normalize_legacy_decimals(item, names) for item in cast(list[object], value)]
     return value
+
+
+def _allowed_document_fields(kind: str) -> frozenset[str]:
+    model = (
+        PlanningProfileSnapshot
+        if kind == "规划资料"
+        else PlanningRiskPolicy
+        if kind == "风险政策"
+        else CostAssumptions
+        if kind == "成本资料"
+        else VenueRuleSnapshot
+    )
+    return frozenset(model.model_fields) - {"ref"}
 
 
 def _legacy_shape_valid(
@@ -880,8 +1041,14 @@ def _legacy_shape_valid(
     raw: dict[str, object],
     kind: str,
 ) -> bool:
-    # 将已知旧十进制替换为合法占位值；用无 ref 的字段模型检查其余结构。
-    normalized = cast(dict[str, object], _normalize_legacy_decimals(raw))
+    # ref 已由 _verify_raw_snapshot 的 VersionRef 校验；这里拒绝额外顶层字段，
+    # 再只把已声明 DecimalText 字段的旧值替换为合法占位值，检查其余字段/业务约束。
+    if set(raw) - _allowed_document_fields(kind):
+        return False
+    names = _decimal_fields(kind)
+    normalized = cast(dict[str, object], _normalize_legacy_decimals(raw, names))
+    if kind in {"规划资料", "风险政策"} and normalized.get("source") != "user_declared":
+        return False
     if kind == "风险政策":
         payload = {
             key: value
@@ -901,6 +1068,12 @@ def _legacy_shape_valid(
         }
         try:
             PlanningProfileFields.model_validate(payload)
+            margin = normalized.get("margin_evidence")
+            if margin is not None:
+                MarginEvidence.model_validate(margin)
+            costs_ref = normalized.get("costs_ref")
+            if costs_ref is not None:
+                VersionRef.model_validate(costs_ref)
         except ValidationError:
             return False
         return True
@@ -915,8 +1088,35 @@ def _legacy_shape_valid(
         except ValidationError:
             return False
         return True
-    # 规则快照的 ref/时间字段组合复杂；已由原始指纹和行索引绑定校验，
-    # 这里不再用占位值构造完整规则，避免把合法旧规则误判为结构错误。
+    try:
+        observed_at = _doc_datetime(normalized.get("observed_at"))
+        expires_at = _doc_datetime(normalized.get("expires_at"))
+        if observed_at is None or expires_at is None:
+            return False
+        VenueRuleSnapshot.build(
+            version_id=row.id,
+            product=cast(dict[str, str], normalized["product"]),
+            contract_multiplier=cast(str, normalized["contract_multiplier"]),
+            quantity_unit=cast(str, normalized["quantity_unit"]),
+            price_tick=cast(str, normalized["price_tick"]),
+            min_price=cast(str, normalized["min_price"]),
+            max_price=cast(str, normalized["max_price"]),
+            quantity_step=cast(str, normalized["quantity_step"]),
+            min_quantity=cast(str, normalized["min_quantity"]),
+            max_quantity=cast(str, normalized["max_quantity"]),
+            market_min_quantity=cast(str, normalized["market_min_quantity"]),
+            market_max_quantity=cast(str, normalized["market_max_quantity"]),
+            market_quantity_step=cast(str, normalized["market_quantity_step"]),
+            min_notional=cast(str, normalized["min_notional"]),
+            trading_status=cast(str, normalized["trading_status"]),
+            order_types=tuple(cast(list[str], normalized["order_types"])),
+            time_in_force=tuple(cast(list[str], normalized["time_in_force"])),
+            observed_at=observed_at,
+            expires_at=expires_at,
+            source=cast(str, normalized["source"]),
+        )
+    except (KeyError, TypeError, ValueError):
+        return False
     return True
 
 
@@ -932,7 +1132,7 @@ def _legacy_snapshot_error(
 ) -> PlanningLegacySnapshotError:
     if not _legacy_row_bindings_match(row, raw, kind):
         raise PlanningIntegrityError(f"{kind}行与原始正文不一致")
-    if not _contains_legacy_decimal(raw) or not _legacy_shape_valid(row, raw, kind):
+    if not _contains_legacy_decimal(raw, kind) or not _legacy_shape_valid(row, raw, kind):
         raise PlanningIntegrityError(f"{kind}不是可恢复的历史十进制格式")
     return PlanningLegacySnapshotError(
         f"{kind}是旧版不可变快照，无法按当前契约解码；原记录保留，请创建新版本"

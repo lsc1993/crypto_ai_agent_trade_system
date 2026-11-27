@@ -15,6 +15,7 @@ from pydantic import JsonValue
 from app.infrastructure.persistence.models.planning_inputs import (
     PlanningProfileRecord,
     PlanningRiskPolicyRecord,
+    PlanningVenueRuleRecord,
 )
 from app.infrastructure.persistence.planning_input_repository import (
     _cost_from_row,
@@ -27,6 +28,7 @@ from app.trade_planning.inputs import (
     PlanningIntegrityError,
     PlanningLegacySnapshotError,
 )
+from tests.trade_planning.planning_fixtures import build_request
 
 POOL_ID = UUID("00000000-0000-4000-8000-000000000001")
 VERSION_ID = UUID("00000000-0000-4000-8000-000000000002")
@@ -85,6 +87,21 @@ def _profile_fixture_row() -> SimpleNamespace:
     )
 
 
+def _rule_fixture_row(source: str = "-0") -> SimpleNamespace:
+    request = build_request(rules_overrides={"source": source})
+    rules = request.rules
+    return SimpleNamespace(
+        document=rules.model_dump(mode="json", by_alias=False),
+        id=rules.ref.version_id,
+        sha256=rules.ref.sha256,
+        venue=rules.product.venue,
+        symbol=str(rules.product.symbol),
+        observed_at=rules.observed_at,
+        expires_at=rules.expires_at,
+        pool_generation=request.refs.pool_generation,
+    )
+
+
 def test_legacy_negative_zero_policy_is_verified_and_reports_recovery() -> None:
     row = _policy_row(max_daily_loss="-0")
 
@@ -126,6 +143,30 @@ def test_legacy_recovery_rejects_unrelated_contract_error() -> None:
 
     with pytest.raises(PlanningIntegrityError):
         _policy_from_row(cast(PlanningRiskPolicyRecord, row))
+
+
+def test_legacy_recovery_rejects_extra_ref_fields() -> None:
+    row = _policy_row(max_daily_loss="-0")
+    row.document["ref"]["unexpected"] = "not-allowed"
+
+    with pytest.raises(PlanningIntegrityError):
+        _policy_from_row(cast(PlanningRiskPolicyRecord, row))
+
+
+def test_rule_text_looking_like_negative_zero_is_not_legacy() -> None:
+    row = _rule_fixture_row(source="-0")
+    row.document["ref"]["unexpected"] = "not-allowed"
+
+    with pytest.raises(PlanningIntegrityError):
+        _rule_from_row(cast(PlanningVenueRuleRecord, row))
+
+
+def test_rule_with_plain_negative_zero_source_reads_normally() -> None:
+    row = _rule_fixture_row(source="-0")
+
+    result = _rule_from_row(cast(PlanningVenueRuleRecord, row))
+
+    assert result.source == "-0"
 
 
 def test_tampered_legacy_document_is_still_an_integrity_error() -> None:
