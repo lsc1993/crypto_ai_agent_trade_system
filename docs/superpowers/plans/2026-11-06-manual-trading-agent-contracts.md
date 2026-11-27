@@ -424,6 +424,13 @@ AgentCapabilities 只含 enabled、modelAvailable、mcpAvailable、planningProdu
 - **R6-2 原始类型校验**：规则恢复在调用 `VenueRuleSnapshot.build` 前先校验 `order_types`、`time_in_force` 必须是字符串列表，不再把标量字符串拆成字符 tuple；`"LIMIT"`/`"GTC"` 标量均返回完整性错误，合法数组继续恢复。新增两组类型回归。
 - **验证**：后端聚焦 137 passed，Ruff/格式/Pyright 通过；前端未改，完整 Vitest 48 files/364 tests、lint/typecheck/build、统一前端 full 8 项通过；未运行后端 full。
 
+### C8.16 T15 R8 复审修复（R7-1–R7-3）
+
+- **R7-1 精确区间**：规则恢复改为直接按历史 DecimalText 原文校验，不再缩放/量化价格与步长；1e-18 级别差异保持精确，倒置区间拒绝，1e-18 合法价格步长可恢复。
+- **R7-2 旧值范围**：历史格式校验按旧版 30 位整数/18 位小数和默认 28 位上下文上界判断，`[2, M+2]` 等旧版实际接受的区间进入受控恢复，不再因缩放后仍越界而误拒。
+- **R7-3 原始格式**：规则恢复逐字段校验历史十进制格式，`"1e1"`、19 位小数等非历史格式返回完整性错误；同时校验产品/数量单位、正数、三组上下限、60 分钟有效期、字符串数组类型和标签长度。
+- **验证**：后端聚焦 142 passed，Ruff/格式/Pyright 通过；前端未改，完整 Vitest 48 files/364 tests、lint/typecheck/build、统一前端 full 8 项通过；未运行后端 full。
+
 ## C9. 前向迁移与配置契约
 
 | 任务 | 新迁移文件（`backend/alembic/versions/`） | 主表及约束 |
