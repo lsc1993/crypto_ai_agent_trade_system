@@ -238,6 +238,51 @@ def test_legacy_rule_scalar_list_field_is_rejected(field: str) -> None:
         _rule_from_row(cast(PlanningVenueRuleRecord, row))
 
 
+def test_legacy_rule_accepts_historical_value_above_new_limit() -> None:
+    row = _rule_fixture_row(source="synthetic")
+    row.document["min_price"] = "2"
+    row.document["max_price"] = "1" * 29 + "3"  # M + 2
+    _reseal(row)
+
+    with pytest.raises(PlanningLegacySnapshotError):
+        _rule_from_row(cast(PlanningVenueRuleRecord, row))
+
+
+def test_legacy_rule_accepts_tiny_historical_price_tick() -> None:
+    row = _rule_fixture_row(source="synthetic")
+    row.document["max_price"] = "1" * 30 + ".1"
+    row.document["price_tick"] = "0.000000000000000001"
+    _reseal(row)
+
+    with pytest.raises(PlanningLegacySnapshotError):
+        _rule_from_row(cast(PlanningVenueRuleRecord, row))
+
+
+def test_legacy_rule_rejects_one_e18_inverted_prices() -> None:
+    row = _rule_fixture_row(source="synthetic")
+    base = "1" * 30 + ".10000000000000000"
+    row.document["min_price"] = base + "2"
+    row.document["max_price"] = base + "1"
+    _reseal(row)
+
+    with pytest.raises(PlanningIntegrityError):
+        _rule_from_row(cast(PlanningVenueRuleRecord, row))
+
+
+@pytest.mark.parametrize(
+    "min_price",
+    ["1e1", "2.0000000000000000001"],
+)
+def test_legacy_rule_rejects_non_historical_decimal_format(min_price: str) -> None:
+    row = _rule_fixture_row(source="synthetic")
+    row.document["min_price"] = min_price
+    row.document["max_price"] = "1" * 30 + ".1"
+    _reseal(row)
+
+    with pytest.raises(PlanningIntegrityError):
+        _rule_from_row(cast(PlanningVenueRuleRecord, row))
+
+
 def test_legacy_profile_active_cooldown_without_deadline_is_rejected() -> None:
     row = _profile_fixture_row()
     row.document["available_margin"] = "-0"

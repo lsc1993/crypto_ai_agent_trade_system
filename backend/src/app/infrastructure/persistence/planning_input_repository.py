@@ -41,6 +41,7 @@ from app.trade_planning.input_repository import (
 )
 from app.trade_planning.inputs import (
     PROFILE_VALIDITY,
+    VENUE_RULE_VALIDITY,
     CostAssumptions,
     CostAssumptionsDraft,
     MarginEvidence,
@@ -56,6 +57,7 @@ from app.trade_planning.inputs import (
     PlanningRequestConflictError,
     PlanningRiskPolicy,
     PlanningRiskPolicyDraft,
+    QuantityUnit,
     VenueRuleSnapshot,
     _seal_snapshot,  # pyright: ignore[reportPrivateUsage]
 )
@@ -1048,6 +1050,101 @@ def _allowed_document_fields(kind: str) -> frozenset[str]:
     return frozenset(model.model_fields) - {"ref"}
 
 
+def _historical_decimal(value: object) -> Decimal | None:
+    # 旧 DecimalText 的原文格式：最多 30 位整数、18 位小数，默认 28 位上下文比较上界。
+    # 不经过 float/字符串重写，保留 1e-18 级别的精确次序。
+    if not isinstance(value, str):
+        return None
+    if _LEGACY_DECIMAL_PATTERN.fullmatch(value) is None:
+        return None
+    try:
+        parsed = Decimal(value)
+    except ArithmeticError:
+        return None
+    with localcontext() as context:
+        context.prec = 28
+        if abs(parsed) > _LEGACY_MAX_ABSOLUTE:
+            return None
+    exponent = parsed.as_tuple().exponent
+    if isinstance(exponent, int) and exponent < -18:
+        return None
+    return parsed
+
+
+def _legacy_rule_shape_valid(raw: dict[str, object]) -> bool:
+    # 规则按原始十进制值直接核对，不做缩放/量化；这样倒置区间、1e-18 步长和
+    # 非旧格式字符串都按历史契约精确判断。
+    product = raw.get("product")
+    if not isinstance(product, dict):
+        return False
+    try:
+        ProductKey.model_validate(product)
+    except ValidationError:
+        return False
+    quantity_unit = raw.get("quantity_unit")
+    if not isinstance(quantity_unit, str):
+        return False
+    try:
+        QuantityUnit(quantity_unit)
+    except ValueError:
+        return False
+    decimal_names = (
+        "contract_multiplier",
+        "price_tick",
+        "min_price",
+        "max_price",
+        "quantity_step",
+        "min_quantity",
+        "max_quantity",
+        "market_min_quantity",
+        "market_max_quantity",
+        "market_quantity_step",
+        "min_notional",
+    )
+    values: dict[str, Decimal] = {}
+    for name in decimal_names:
+        parsed = _historical_decimal(raw.get(name))
+        if parsed is None:
+            return False
+        values[name] = parsed
+    for name in (
+        "contract_multiplier",
+        "price_tick",
+        "quantity_step",
+        "market_quantity_step",
+        "min_quantity",
+        "min_notional",
+    ):
+        if values[name] <= 0:
+            return False
+    for minimum, maximum in (
+        ("min_price", "max_price"),
+        ("min_quantity", "max_quantity"),
+        ("market_min_quantity", "market_max_quantity"),
+    ):
+        if values[minimum] <= 0 or values[maximum] < values[minimum]:
+            return False
+    observed_at = _doc_datetime(raw.get("observed_at"))
+    expires_at = _doc_datetime(raw.get("expires_at"))
+    if observed_at is None or expires_at is None:
+        return False
+    if observed_at >= expires_at:
+        return False
+    if expires_at > observed_at + VENUE_RULE_VALIDITY:
+        return False
+    for name in ("order_types", "time_in_force"):
+        items = raw.get(name)
+        if not isinstance(items, list) or not items:
+            return False
+        if not all(isinstance(item, str) for item in cast(list[object], items)):
+            return False
+    for name, max_length in (("trading_status", 32), ("source", 200)):
+        text = raw.get(name)
+        if not isinstance(text, str) or not text.strip() or len(text) > max_length:
+            return False
+    return True
+
+
 def _legacy_shape_valid(
     row: (
         PlanningProfileRecord
@@ -1062,6 +1159,8 @@ def _legacy_shape_valid(
     # 再只把已声明 DecimalText 字段的旧值替换为合法占位值，检查其余字段/业务约束。
     if set(raw) - _allowed_document_fields(kind):
         return False
+    if kind == "场所规则":
+        return _legacy_rule_shape_valid(raw)
     names = _decimal_fields(kind)
     normalized = cast(dict[str, object], _normalize_legacy_decimals(raw, names))
     if kind in {"规划资料", "风险政策"} and normalized.get("source") != "user_declared":
@@ -1118,48 +1217,7 @@ def _legacy_shape_valid(
         except (ValidationError, TypeError, ValueError):
             return False
         return True
-    order_types = normalized.get("order_types")
-    time_in_force = normalized.get("time_in_force")
-    if not isinstance(order_types, list) or not isinstance(time_in_force, list):
-        return False
-    order_type_values = cast(list[object], order_types)
-    time_in_force_values = cast(list[object], time_in_force)
-    if not all(isinstance(item, str) for item in order_type_values):
-        return False
-    if not all(isinstance(item, str) for item in time_in_force_values):
-        return False
-    order_types_checked = cast(list[str], order_type_values)
-    time_in_force_checked = cast(list[str], time_in_force_values)
-    try:
-        observed_at = _doc_datetime(normalized.get("observed_at"))
-        expires_at = _doc_datetime(normalized.get("expires_at"))
-        if observed_at is None or expires_at is None:
-            return False
-        VenueRuleSnapshot.build(
-            version_id=row.id,
-            product=cast(dict[str, str], normalized["product"]),
-            contract_multiplier=cast(str, normalized["contract_multiplier"]),
-            quantity_unit=cast(str, normalized["quantity_unit"]),
-            price_tick=cast(str, normalized["price_tick"]),
-            min_price=cast(str, normalized["min_price"]),
-            max_price=cast(str, normalized["max_price"]),
-            quantity_step=cast(str, normalized["quantity_step"]),
-            min_quantity=cast(str, normalized["min_quantity"]),
-            max_quantity=cast(str, normalized["max_quantity"]),
-            market_min_quantity=cast(str, normalized["market_min_quantity"]),
-            market_max_quantity=cast(str, normalized["market_max_quantity"]),
-            market_quantity_step=cast(str, normalized["market_quantity_step"]),
-            min_notional=cast(str, normalized["min_notional"]),
-            trading_status=cast(str, normalized["trading_status"]),
-            order_types=tuple(order_types_checked),
-            time_in_force=tuple(time_in_force_checked),
-            observed_at=observed_at,
-            expires_at=expires_at,
-            source=cast(str, normalized["source"]),
-        )
-    except (KeyError, TypeError, ValueError):
-        return False
-    return True
+    return False
 
 
 def _legacy_snapshot_error(
