@@ -418,6 +418,12 @@ AgentCapabilities 只含 enabled、modelAvailable、mcpAvailable、planningProdu
 - **R5-2 完整快照约束**：恢复校验改用完整快照构造器/封存路径：policy 走 `PlanningRiskPolicy.build`，cost 走 `CostAssumptions.build`（执行本地有效期），profile 走 `_seal_snapshot`（执行有效期、冷却、保证金、跨字段校验），rule 继续走 `VenueRuleSnapshot.build`。新增 active 冷却无截止时间、成本 24 小时有效期仍拒绝，以及合法旧负零 profile/cost 正例。
 - **验证**：后端聚焦 131 passed，Ruff/格式/Pyright 通过；前端未改，完整 Vitest 48 files/364 tests、lint/typecheck/build、统一前端 full 8 项通过；未运行后端 full。
 
+### C8.15 T15 R7 复审修复（R6-1–R6-2）
+
+- **R6-1 区间关系保留**：历史 DecimalText 恢复不再把超界值统一钳到上限，而是对所有声明数值字段统一缩放 `M/(M+1)`（M=30 个 1）并量化到 18 位小数；缩放严格单调，保留相等/大小关系，所有结果落在新上限内。`[M+0.2, M+0.1]`、`[M+0.1, M]` 仍倒置而阻断；`[M, M+0.1]`、相等值、`[2, M+0.1]` 按原序恢复。新增四组区间回归。
+- **R6-2 原始类型校验**：规则恢复在调用 `VenueRuleSnapshot.build` 前先校验 `order_types`、`time_in_force` 必须是字符串列表，不再把标量字符串拆成字符 tuple；`"LIMIT"`/`"GTC"` 标量均返回完整性错误，合法数组继续恢复。新增两组类型回归。
+- **验证**：后端聚焦 137 passed，Ruff/格式/Pyright 通过；前端未改，完整 Vitest 48 files/364 tests、lint/typecheck/build、统一前端 full 8 项通过；未运行后端 full。
+
 ## C9. 前向迁移与配置契约
 
 | 任务 | 新迁移文件（`backend/alembic/versions/`） | 主表及约束 |
