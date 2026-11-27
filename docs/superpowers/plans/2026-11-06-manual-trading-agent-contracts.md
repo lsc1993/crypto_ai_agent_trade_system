@@ -431,6 +431,12 @@ AgentCapabilities 只含 enabled、modelAvailable、mcpAvailable、planningProdu
 - **R7-3 原始格式**：规则恢复逐字段校验历史十进制格式，`"1e1"`、19 位小数等非历史格式返回完整性错误；同时校验产品/数量单位、正数、三组上下限、60 分钟有效期、字符串数组类型和标签长度。
 - **验证**：后端聚焦 142 passed，Ruff/格式/Pyright 通过；前端未改，完整 Vitest 48 files/364 tests、lint/typecheck/build、统一前端 full 8 项通过；未运行后端 full。
 
+### C8.17 T15 R9 复审修复（R8-1–R8-2）
+
+- **R8-1 规则规范正文指纹**：规则恢复在原文指纹之外，按历史语义生成规范正文（decimal 去前导/尾零、负零保留 `-0`、`source`/`trading_status` strip、UTC 统一 `Z`），重新计算内容 SHA256；必须与原行/ref 指纹一致。`"02.00"`、`" synthetic "` 等非规范原文即使原文摘要一致也拒绝。
+- **R8-2 非规则原文校验**：profile/policy/cost 恢复先逐字段校验历史十进制原文格式与规范文本（科学计数法、19 位小数、前导零/尾零不规范等拒绝），当前已接受值不再缩放，只有旧版超界值做恢复占位；随后仍走各自完整快照构造器/封存路径校验范围与跨字段约束。资料 `1e-18` 资金、`M+2` 资金可恢复，`"1e1"` 拒绝；成本费率 `1.000000000000000001` 拒绝。
+- **验证**：后端聚焦 148 passed，Ruff/格式/Pyright 通过；前端未改，完整 Vitest 48 files/364 tests、lint/typecheck/build、统一前端 full 8 项通过；未运行后端 full。
+
 ## C9. 前向迁移与配置契约
 
 | 任务 | 新迁移文件（`backend/alembic/versions/`） | 主表及约束 |
