@@ -8,7 +8,7 @@ import copy
 import re
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal, localcontext
+from decimal import ROUND_DOWN, Decimal, localcontext
 from typing import cast
 from uuid import UUID, uuid4
 
@@ -784,8 +784,11 @@ def _rule_row(
 # 只有已知旧十进制格式且其余结构仍能通过当前模型校验时才允许恢复；否则按篡改拒绝。
 _LEGACY_DECIMAL_PATTERN = re.compile(r"-?[0-9]{1,30}(?:\.[0-9]{1,18})?\Z")
 _LEGACY_MAX_ABSOLUTE = Decimal("1" * 30)
-_LEGACY_MAX_TEXT = "1" * 30
 _LEGACY_ZERO_PATTERN = re.compile(r"-0(?:\.0+)?\Z")
+_LEGACY_DECIMAL_QUANTUM = Decimal("0.000000000000000001")
+with localcontext() as _legacy_context:
+    _legacy_context.prec = 80
+    _LEGACY_SCALE = _LEGACY_MAX_ABSOLUTE / (_LEGACY_MAX_ABSOLUTE + Decimal(1))
 _POLICY_DECIMAL_FIELDS = frozenset(
     {
         "max_risk_per_trade",
@@ -999,11 +1002,22 @@ def _contains_legacy_decimal(value: object, kind: str) -> bool:
 def _normalize_decimal(value: str) -> str:
     if _LEGACY_ZERO_PATTERN.fullmatch(value) is not None:
         return "0"
-    if _legacy_decimal_string(value):
-        # 旧版只比新上界多出极小一部分；钳到当前合法最大值可保留“大值”关系，
-        # 避免把 min_price=2、max_price=旧上界误判成最大价小于最小价。
-        return f"-{_LEGACY_MAX_TEXT}" if value.startswith("-") else _LEGACY_MAX_TEXT
-    return value
+    try:
+        parsed = Decimal(value)
+        with localcontext() as context:
+            context.prec = 80
+            # 对所有声明数值统一应用严格递减的缩放到当前上界内：保留相等/大小关系，
+            # 使 [2, M+0.1] 仍合法，而 [M+0.2, M+0.1] 或 [M+0.1, M] 仍倒置。
+            scaled = (parsed * _LEGACY_SCALE).quantize(
+                _LEGACY_DECIMAL_QUANTUM,
+                rounding=ROUND_DOWN,
+            )
+    except (ArithmeticError, ValueError):
+        return value
+    encoded = format(scaled, "f")
+    if "." in encoded:
+        encoded = encoded.rstrip("0").rstrip(".")
+    return encoded if encoded not in {"", "-0"} else "0"
 
 
 def _normalize_legacy_decimals(value: object, names: frozenset[str]) -> object:
@@ -1104,6 +1118,18 @@ def _legacy_shape_valid(
         except (ValidationError, TypeError, ValueError):
             return False
         return True
+    order_types = normalized.get("order_types")
+    time_in_force = normalized.get("time_in_force")
+    if not isinstance(order_types, list) or not isinstance(time_in_force, list):
+        return False
+    order_type_values = cast(list[object], order_types)
+    time_in_force_values = cast(list[object], time_in_force)
+    if not all(isinstance(item, str) for item in order_type_values):
+        return False
+    if not all(isinstance(item, str) for item in time_in_force_values):
+        return False
+    order_types_checked = cast(list[str], order_type_values)
+    time_in_force_checked = cast(list[str], time_in_force_values)
     try:
         observed_at = _doc_datetime(normalized.get("observed_at"))
         expires_at = _doc_datetime(normalized.get("expires_at"))
@@ -1125,8 +1151,8 @@ def _legacy_shape_valid(
             market_quantity_step=cast(str, normalized["market_quantity_step"]),
             min_notional=cast(str, normalized["min_notional"]),
             trading_status=cast(str, normalized["trading_status"]),
-            order_types=tuple(cast(list[str], normalized["order_types"])),
-            time_in_force=tuple(cast(list[str], normalized["time_in_force"])),
+            order_types=tuple(order_types_checked),
+            time_in_force=tuple(time_in_force_checked),
             observed_at=observed_at,
             expires_at=expires_at,
             source=cast(str, normalized["source"]),

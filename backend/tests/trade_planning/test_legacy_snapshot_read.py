@@ -203,6 +203,41 @@ def test_legacy_rule_invalid_historical_interval_is_rejected() -> None:
         _rule_from_row(cast(PlanningVenueRuleRecord, row))
 
 
+@pytest.mark.parametrize(
+    ("min_price", "max_price", "recoverable"),
+    [
+        ("1" * 30 + ".2", "1" * 30 + ".1", False),
+        ("1" * 30 + ".1", "1" * 30, False),
+        ("1" * 30 + ".1", "1" * 30 + ".1", True),
+        ("1" * 30, "1" * 30 + ".1", True),
+    ],
+)
+def test_legacy_rule_interval_mapping_preserves_original_order(
+    min_price: str,
+    max_price: str,
+    recoverable: bool,
+) -> None:
+    row = _rule_fixture_row(source="synthetic")
+    row.document["min_price"] = min_price
+    row.document["max_price"] = max_price
+    _reseal(row)
+
+    expected = PlanningLegacySnapshotError if recoverable else PlanningIntegrityError
+    with pytest.raises(expected):
+        _rule_from_row(cast(PlanningVenueRuleRecord, row))
+
+
+@pytest.mark.parametrize("field", ["order_types", "time_in_force"])
+def test_legacy_rule_scalar_list_field_is_rejected(field: str) -> None:
+    row = _rule_fixture_row(source="synthetic")
+    row.document["max_price"] = "1" * 30 + ".1"
+    row.document[field] = "LIMIT" if field == "order_types" else "GTC"
+    _reseal(row)
+
+    with pytest.raises(PlanningIntegrityError):
+        _rule_from_row(cast(PlanningVenueRuleRecord, row))
+
+
 def test_legacy_profile_active_cooldown_without_deadline_is_rejected() -> None:
     row = _profile_fixture_row()
     row.document["available_margin"] = "-0"
