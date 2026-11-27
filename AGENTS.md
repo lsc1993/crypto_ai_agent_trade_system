@@ -33,7 +33,7 @@
 | `market/`、`news/`、`symbols/` | 受治理公开源、研究币种准入与初始同步；动态 `ResearchSymbol` 不扩展交易契约的 `ContractSymbol` |
 | `research/backtests/`、`strategy/` | 确定性回测与策略；策略生成 `TradeIntent`，不得包含实盘密钥或真实下单实现 |
 | `risk/`、`execution/`、`paper_trading/` | 确定性风控、模拟成交与模拟账户；当前 `execution/` 是模拟器，不代表已接入真实交易所执行 |
-| `trade_planning/` | 本地规划资料、确定性数量/成本/保证金/风险检查/人工清单/readiness/采纳占用/手工反馈服务与 SQL 仓储；T14 已提供受限 HTTP/SSE 路由和生产组件装配，T15 已提供目录/资料前端（首轮、R1、R2、R3、R4 审查均为 `changes_requested`，R5 待复审）；功能旗标默认关闭，不调用 LLM/订单/私有账户 |
+| `trade_planning/` | 本地规划资料、确定性数量/成本/保证金/风险检查/人工清单/readiness/采纳占用/手工反馈服务与 SQL 仓储；T14 已提供受限 HTTP/SSE 路由和生产组件装配，T15 已提供目录/资料前端（首轮、R1、R2、R3、R4、R5 审查均为 `changes_requested`，R6 待复审）；功能旗标默认关闭，不调用 LLM/订单/私有账户 |
 | `infrastructure/persistence/` | 数据库模型、仓储及不可变报告和审计记录；迁移位于 `backend/alembic/` |
 | `infrastructure/mcp/` | 固定 loopback 只读 MCP 端点、服务凭据、有界传输与 `read_strategy_definition` 服务；不接受任意 URL/stdio/外部发现，不持有交易或账户能力 |
 | `api/`、`shared/`、`dashboard/`、`trades/` | HTTP 契约、配置、日志、看板与交易日志/复盘 |

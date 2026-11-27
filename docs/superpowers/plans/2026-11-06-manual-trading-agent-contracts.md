@@ -412,6 +412,12 @@ AgentCapabilities 只含 enabled、modelAvailable、mcpAvailable、planningProdu
 - **R4-3 旧政策不掩盖成本损坏**：视图读取不再在首次 legacy 时整体提前返回。policy/profile/rule 的 legacy 状态被记录后继续查询并校验成本行；缺失成本、错误指纹仍抛 `planning_integrity_violation`，只有纯 legacy 组合返回 `pool + refs=None + legacy=True`。新增缺失成本、篡改成本、正常成本三组回归。
 - **验证**：后端共享/规划/历史兼容聚焦 126 passed，Ruff/格式/Pyright 通过；前端未改，完整 Vitest 48 files/364 tests、lint/typecheck/build、统一前端 full 8 项通过；未运行后端 full。
 
+### C8.14 T15 R6 复审修复（R5-1–R5-2）
+
+- **R5-1 旧数值保留大小关系**：历史 DecimalText 恢复不再把所有旧值替换为 `1`，而是负零保留 `0`、旧正值钳到当前合法上限 `30 个 1`、旧负值钳到对应负上限；规则/资料的 min/max 等字段因此保留“大值”关系。新增合法旧规则（min_price=2、max_price=旧上界）进入恢复与非法历史区间继续阻断的回归。
+- **R5-2 完整快照约束**：恢复校验改用完整快照构造器/封存路径：policy 走 `PlanningRiskPolicy.build`，cost 走 `CostAssumptions.build`（执行本地有效期），profile 走 `_seal_snapshot`（执行有效期、冷却、保证金、跨字段校验），rule 继续走 `VenueRuleSnapshot.build`。新增 active 冷却无截止时间、成本 24 小时有效期仍拒绝，以及合法旧负零 profile/cost 正例。
+- **验证**：后端聚焦 131 passed，Ruff/格式/Pyright 通过；前端未改，完整 Vitest 48 files/364 tests、lint/typecheck/build、统一前端 full 8 项通过；未运行后端 full。
+
 ## C9. 前向迁移与配置契约
 
 | 任务 | 新迁移文件（`backend/alembic/versions/`） | 主表及约束 |
