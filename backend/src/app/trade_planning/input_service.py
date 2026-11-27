@@ -135,7 +135,8 @@ class PlanningInputService:
         )
 
     # 一次读取同时投影顶层池代次与 refs；三态来自同一事务，避免两次独立读取之间
-    # 补齐资料造成“新代次 + 旧空 refs”的混合快照。
+    # 补齐资料造成“新代次 + 旧空 refs”的混合快照。旧版不可变快照仍可返回池代次，
+    # 但 refs 为 None；页面据此可显式创建替代版本，而完整性错误继续抛出。
     async def get_pool_and_refs(
         self,
         workspace_id: UUID,

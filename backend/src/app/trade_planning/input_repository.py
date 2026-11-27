@@ -38,11 +38,13 @@ class CurrentPlanningInputs:
 
 
 # 单次事务的池/资料投影；pool=None 表示尚无池，current=None 表示有池但尚无资料。
+# legacy=True 表示池可读但当前资料/政策/规则/成本属于经验证的历史快照，不能生成 refs。
 # 服务层用同一对象同时生成顶层代次和 refs，避免两次读取之间补齐资料造成混合快照。
 @dataclass(frozen=True)
 class CurrentPlanningView:
     pool: PlanningPool | None
     current: CurrentPlanningInputs | None
+    legacy: bool = False
 
 
 # 公开规则读取端口：输入固定产品键，输出带来源、观测时刻和有效期的规则快照。

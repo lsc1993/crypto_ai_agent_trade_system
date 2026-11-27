@@ -384,6 +384,26 @@ async def test_pool_and_refs_express_no_pool_pool_without_profile_and_complete()
 
 
 @pytest.mark.asyncio
+async def test_pool_and_refs_returns_generation_for_verified_legacy_view() -> None:
+    # 旧版快照在视图层被标记 legacy 时，池代次仍可返回；refs 为空，页面可新建版本。
+    workspace = uuid4()
+    pool = PlanningPool(
+        pool_id=uuid4(),
+        workspace_id=workspace,
+        generation=7,
+    )
+    repository = ViewInputRepository(CurrentPlanningView(pool=pool, current=None, legacy=True))
+    service = PlanningInputService(
+        cast(PlanningInputRepository, repository),
+        clock=lambda: NOW,
+    )
+
+    assert await service.get_pool_and_refs(workspace) == (pool, None)
+    assert repository.view_reads == 1
+    assert repository.pool_reads == 0
+
+
+@pytest.mark.asyncio
 async def test_pool_and_refs_read_a_profile_completed_during_interleaving_once() -> None:
     # 模拟“第一次读取尚无 profile，随后资料补齐”的交错：服务只使用一次视图读取，
     # 已补齐的响应同时携带新代次与完整 refs，不会出现新 gen + 旧空 refs。

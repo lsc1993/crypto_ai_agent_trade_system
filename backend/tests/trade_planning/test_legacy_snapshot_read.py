@@ -1,19 +1,26 @@
 # 历史规划快照读取回归：旧版合法指纹可被识别为受控恢复，篡改仍按完整性错误拒绝。
 # 使用合成行与真实领域模型，不连接数据库；覆盖 DecimalText 负零规范化和旧上界值。
 # pyright: reportPrivateUsage=false
+import json
+from collections.abc import Callable
 from datetime import UTC, datetime
+from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
-from uuid import UUID
+from typing import Any, cast
+from uuid import UUID, uuid4
 
 import pytest
 from pydantic import JsonValue
 
 from app.infrastructure.persistence.models.planning_inputs import (
+    PlanningProfileRecord,
     PlanningRiskPolicyRecord,
 )
 from app.infrastructure.persistence.planning_input_repository import (
+    _cost_from_row,
     _policy_from_row,
+    _profile_from_row,
+    _rule_from_row,
 )
 from app.shared.agent_types import sha256_json
 from app.trade_planning.inputs import (
@@ -54,6 +61,30 @@ def _policy_row(
     )
 
 
+def _reseal(row: SimpleNamespace) -> None:
+    content = {key: value for key, value in row.document.items() if key != "ref"}
+    digest = sha256_json(cast(JsonValue, content))
+    row.document["ref"]["sha256"] = digest
+    row.sha256 = digest
+
+
+def _profile_fixture_row() -> SimpleNamespace:
+    path = Path(__file__).resolve().parents[1] / "fixtures" / "v1_planning_profile.json"
+    fixture = json.loads(path.read_text(encoding="utf-8"))
+    payload = cast(dict[str, object], fixture["payload"])
+    return SimpleNamespace(
+        document=payload,
+        id=UUID(cast(str, cast(dict[str, object], payload["ref"])["version_id"])),
+        sha256=fixture["sha256"],
+        pool_id=UUID(cast(str, payload["pool_id"])),
+        pool_generation=cast(int, payload["pool_generation"]),
+        declared_at=datetime.fromisoformat(
+            cast(str, payload["declared_at"]).replace("Z", "+00:00")
+        ),
+        expires_at=datetime.fromisoformat(cast(str, payload["expires_at"]).replace("Z", "+00:00")),
+    )
+
+
 def test_legacy_negative_zero_policy_is_verified_and_reports_recovery() -> None:
     row = _policy_row(max_daily_loss="-0")
 
@@ -72,9 +103,74 @@ def test_legacy_old_upper_bound_policy_is_verified_and_reports_recovery() -> Non
     assert caught.value.code == "planning_legacy_snapshot"
 
 
+def test_legacy_recovery_rejects_replaced_ref_version_id() -> None:
+    row = _policy_row(max_daily_loss="-0")
+    row.document["ref"]["version_id"] = str(uuid4())
+
+    with pytest.raises(PlanningIntegrityError):
+        _policy_from_row(cast(PlanningRiskPolicyRecord, row))
+
+
+def test_legacy_recovery_rejects_mismatched_row_index() -> None:
+    row = _policy_row(max_daily_loss="-0")
+    row.pool_generation = 1
+
+    with pytest.raises(PlanningIntegrityError):
+        _policy_from_row(cast(PlanningRiskPolicyRecord, row))
+
+
+def test_legacy_recovery_rejects_unrelated_contract_error() -> None:
+    row = _policy_row(max_daily_loss="-0")
+    row.document["stop_loss_required"] = "not-a-bool"
+    _reseal(row)
+
+    with pytest.raises(PlanningIntegrityError):
+        _policy_from_row(cast(PlanningRiskPolicyRecord, row))
+
+
 def test_tampered_legacy_document_is_still_an_integrity_error() -> None:
     row = _policy_row(max_daily_loss="-0")
     row.document["max_daily_loss"] = "999"
 
     with pytest.raises(PlanningIntegrityError):
         _policy_from_row(cast(PlanningRiskPolicyRecord, row))
+
+
+def test_current_zero_changed_to_negative_zero_with_original_fingerprint_is_rejected() -> None:
+    row = _policy_row(max_daily_loss="0")
+    row.document["max_daily_loss"] = "-0"
+
+    with pytest.raises(PlanningIntegrityError):
+        _policy_from_row(cast(PlanningRiskPolicyRecord, row))
+
+
+def test_profile_zero_changed_to_negative_zero_with_original_fingerprint_is_rejected() -> None:
+    row = _profile_fixture_row()
+    row.document["planning_capital"] = "-0"
+
+    with pytest.raises(PlanningIntegrityError):
+        _profile_from_row(cast(PlanningProfileRecord, row))
+
+
+@pytest.mark.parametrize(
+    "reader",
+    [
+        _profile_from_row,
+        _policy_from_row,
+        _cost_from_row,
+        _rule_from_row,
+    ],
+)
+def test_each_row_reader_checks_raw_fingerprint_before_decoding(
+    reader: Callable[[Any], object],
+) -> None:
+    row = SimpleNamespace(
+        document={
+            "ref": {"version_id": str(VERSION_ID), "sha256": "a" * 64},
+            "value": "0",
+        },
+        id=VERSION_ID,
+        sha256="a" * 64,
+    )
+    with pytest.raises(PlanningIntegrityError):
+        reader(cast(Any, row))
