@@ -8,7 +8,7 @@ import copy
 import re
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
-from decimal import ROUND_DOWN, Decimal, localcontext
+from decimal import Decimal, localcontext
 from typing import cast
 from uuid import UUID, uuid4
 
@@ -786,11 +786,8 @@ def _rule_row(
 # 只有已知旧十进制格式且其余结构仍能通过当前模型校验时才允许恢复；否则按篡改拒绝。
 _LEGACY_DECIMAL_PATTERN = re.compile(r"-?[0-9]{1,30}(?:\.[0-9]{1,18})?\Z")
 _LEGACY_MAX_ABSOLUTE = Decimal("1" * 30)
+_LEGACY_MAX_TEXT = "1" * 30
 _LEGACY_ZERO_PATTERN = re.compile(r"-0(?:\.0+)?\Z")
-_LEGACY_DECIMAL_QUANTUM = Decimal("0.000000000000000001")
-with localcontext() as _legacy_context:
-    _legacy_context.prec = 80
-    _LEGACY_SCALE = _LEGACY_MAX_ABSOLUTE / (_LEGACY_MAX_ABSOLUTE + Decimal(1))
 _POLICY_DECIMAL_FIELDS = frozenset(
     {
         "max_risk_per_trade",
@@ -1005,21 +1002,14 @@ def _normalize_decimal(value: str) -> str:
     if _LEGACY_ZERO_PATTERN.fullmatch(value) is not None:
         return "0"
     try:
-        parsed = Decimal(value)
-        with localcontext() as context:
-            context.prec = 80
-            # 对所有声明数值统一应用严格递减的缩放到当前上界内：保留相等/大小关系，
-            # 使 [2, M+0.1] 仍合法，而 [M+0.2, M+0.1] 或 [M+0.1, M] 仍倒置。
-            scaled = (parsed * _LEGACY_SCALE).quantize(
-                _LEGACY_DECIMAL_QUANTUM,
-                rounding=ROUND_DOWN,
-            )
-    except (ArithmeticError, ValueError):
+        parse_decimal_text(value)
+        # 当前已接受的值保持原样，避免把 1e-18 或 >1 的费率缩放到掩盖问题。
         return value
-    encoded = format(scaled, "f")
-    if "." in encoded:
-        encoded = encoded.rstrip("0").rstrip(".")
-    return encoded if encoded not in {"", "-0"} else "0"
+    except ValueError:
+        pass
+    if _legacy_decimal_string(value):
+        return f"-{_LEGACY_MAX_TEXT}" if value.startswith("-") else _LEGACY_MAX_TEXT
+    return value
 
 
 def _normalize_legacy_decimals(value: object, names: frozenset[str]) -> object:
@@ -1071,7 +1061,46 @@ def _historical_decimal(value: object) -> Decimal | None:
     return parsed
 
 
-def _legacy_rule_shape_valid(raw: dict[str, object]) -> bool:
+def _historical_decimal_text(parsed: Decimal) -> str:
+    if parsed.is_zero() and parsed.is_signed():
+        return "-0"
+    text = format(parsed, "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text or "0"
+
+
+def _historical_utc_text(value: datetime) -> str:
+    return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
+def _iter_named_pairs(
+    value: object,
+    names: frozenset[str],
+) -> Iterator[tuple[str, object]]:
+    if isinstance(value, dict):
+        for key, item in cast(dict[str, object], value).items():
+            if key in names:
+                yield key, item
+            yield from _iter_named_pairs(item, names)
+    elif isinstance(value, list):
+        for item in cast(list[object], value):
+            yield from _iter_named_pairs(item, names)
+
+
+def _historical_decimal_fields_valid(raw: dict[str, object], kind: str) -> bool:
+    for _name, value in _iter_named_pairs(raw, _decimal_fields(kind)):
+        if value is None:
+            continue
+        parsed = _historical_decimal(value)
+        if parsed is None:
+            return False
+        if _historical_decimal_text(parsed) != value:
+            return False
+    return True
+
+
+def _legacy_rule_shape_valid(raw: dict[str, object], expected_sha: str) -> bool:
     # 规则按原始十进制值直接核对，不做缩放/量化；这样倒置区间、1e-18 步长和
     # 非旧格式字符串都按历史契约精确判断。
     product = raw.get("product")
@@ -1142,7 +1171,14 @@ def _legacy_rule_shape_valid(raw: dict[str, object]) -> bool:
         text = raw.get(name)
         if not isinstance(text, str) or not text.strip() or len(text) > max_length:
             return False
-    return True
+    canonical = dict(raw)
+    for name in decimal_names:
+        canonical[name] = _historical_decimal_text(values[name])
+    canonical["observed_at"] = _historical_utc_text(observed_at)
+    canonical["expires_at"] = _historical_utc_text(expires_at)
+    canonical["trading_status"] = cast(str, canonical["trading_status"]).strip()
+    canonical["source"] = cast(str, canonical["source"]).strip()
+    return sha256_json(cast(JsonValue, canonical)) == expected_sha
 
 
 def _legacy_shape_valid(
@@ -1160,7 +1196,9 @@ def _legacy_shape_valid(
     if set(raw) - _allowed_document_fields(kind):
         return False
     if kind == "场所规则":
-        return _legacy_rule_shape_valid(raw)
+        return _legacy_rule_shape_valid(raw, row.sha256)
+    if not _historical_decimal_fields_valid(raw, kind):
+        return False
     names = _decimal_fields(kind)
     normalized = cast(dict[str, object], _normalize_legacy_decimals(raw, names))
     if kind in {"规划资料", "风险政策"} and normalized.get("source") != "user_declared":

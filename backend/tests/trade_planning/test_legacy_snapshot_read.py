@@ -283,6 +283,66 @@ def test_legacy_rule_rejects_non_historical_decimal_format(min_price: str) -> No
         _rule_from_row(cast(PlanningVenueRuleRecord, row))
 
 
+def test_legacy_rule_rejects_noncanonical_decimal_body() -> None:
+    row = _rule_fixture_row(source="synthetic")
+    row.document["max_price"] = "1" * 30 + ".1"
+    row.document["min_price"] = "02.00"
+    _reseal(row)
+
+    with pytest.raises(PlanningIntegrityError):
+        _rule_from_row(cast(PlanningVenueRuleRecord, row))
+
+
+def test_legacy_rule_rejects_noncanonical_source_body() -> None:
+    row = _rule_fixture_row(source="synthetic")
+    row.document["max_price"] = "1" * 30 + ".1"
+    row.document["source"] = " synthetic "
+    _reseal(row)
+
+    with pytest.raises(PlanningIntegrityError):
+        _rule_from_row(cast(PlanningVenueRuleRecord, row))
+
+
+def test_legacy_profile_accepts_tiny_planning_capital() -> None:
+    row = _profile_fixture_row()
+    row.document["available_margin"] = "-0"
+    row.document["planning_capital"] = "0.000000000000000001"
+    _reseal(row)
+
+    with pytest.raises(PlanningLegacySnapshotError):
+        _profile_from_row(cast(PlanningProfileRecord, row))
+
+
+def test_legacy_profile_accepts_historical_capital_above_limit() -> None:
+    row = _profile_fixture_row()
+    row.document["available_margin"] = "-0"
+    row.document["planning_capital"] = "1" * 29 + "3"
+    _reseal(row)
+
+    with pytest.raises(PlanningLegacySnapshotError):
+        _profile_from_row(cast(PlanningProfileRecord, row))
+
+
+def test_legacy_profile_rejects_scientific_notation() -> None:
+    row = _profile_fixture_row()
+    row.document["available_margin"] = "-0"
+    row.document["planning_capital"] = "1e1"
+    _reseal(row)
+
+    with pytest.raises(PlanningIntegrityError):
+        _profile_from_row(cast(PlanningProfileRecord, row))
+
+
+def test_legacy_cost_rejects_rate_above_one() -> None:
+    row = _cost_fixture_row()
+    row.document["entry_fee_rate"] = "-0"
+    row.document["stop_exit_fee_rate"] = "1.000000000000000001"
+    _reseal(row)
+
+    with pytest.raises(PlanningIntegrityError):
+        _cost_from_row(cast(PlanningCostRecord, row))
+
+
 def test_legacy_profile_active_cooldown_without_deadline_is_rejected() -> None:
     row = _profile_fixture_row()
     row.document["available_margin"] = "-0"
