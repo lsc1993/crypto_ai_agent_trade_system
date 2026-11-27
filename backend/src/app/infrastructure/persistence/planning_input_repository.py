@@ -1100,6 +1100,93 @@ def _historical_decimal_fields_valid(raw: dict[str, object], kind: str) -> bool:
     return True
 
 
+def _profile_legacy_cross_fields_valid(raw: dict[str, object]) -> bool:
+    evidence = raw.get("margin_evidence")
+    if not isinstance(evidence, dict):
+        return True
+    evidence_payload = cast(dict[str, object], evidence)
+    profile_leverage = raw.get("leverage")
+    evidence_leverage = evidence_payload.get("leverage")
+    if profile_leverage is not None and evidence_leverage is not None:
+        profile_value = _historical_decimal(profile_leverage)
+        evidence_value = _historical_decimal(evidence_leverage)
+        if profile_value is None or evidence_value is None:
+            return False
+        if profile_value != evidence_value:
+            return False
+    profile_mode = raw.get("margin_mode")
+    evidence_mode = evidence_payload.get("margin_mode")
+    if profile_mode is not None and evidence_mode is not None:
+        if profile_mode != evidence_mode:
+            return False
+    return True
+
+
+def _canonical_policy_hash(raw: dict[str, object]) -> str | None:
+    payload: dict[str, object] = {}
+    for name in PlanningRiskPolicy.model_fields:
+        if name == "ref":
+            continue
+        if name in _POLICY_DECIMAL_FIELDS:
+            value = raw.get(name)
+            if value is None:
+                payload[name] = None
+                continue
+            parsed = _historical_decimal(value)
+            if parsed is None:
+                return None
+            payload[name] = _historical_decimal_text(parsed)
+        elif name == "declared_at":
+            declared_at = _doc_datetime(raw.get(name))
+            if declared_at is None:
+                return None
+            payload[name] = _historical_utc_text(declared_at)
+        elif name == "source":
+            payload[name] = raw.get(name, "user_declared")
+        else:
+            payload[name] = raw.get(name)
+    return sha256_json(cast(JsonValue, payload))
+
+
+def _canonical_cost_hash(raw: dict[str, object]) -> str | None:
+    payload: dict[str, object] = {}
+    for name in CostAssumptions.model_fields:
+        if name == "ref":
+            continue
+        if name in _COST_DECIMAL_FIELDS:
+            parsed = _historical_decimal(raw.get(name))
+            if parsed is None:
+                return None
+            payload[name] = _historical_decimal_text(parsed)
+        elif name in {"valid_until", "declared_at", "expires_at"}:
+            parsed_time = _doc_datetime(raw.get(name))
+            if parsed_time is None:
+                return None
+            payload[name] = _historical_utc_text(parsed_time)
+        elif name == "source":
+            source = raw.get(name)
+            if not isinstance(source, str):
+                return None
+            payload[name] = source.strip()
+        else:
+            payload[name] = raw.get(name)
+    return sha256_json(cast(JsonValue, payload))
+
+
+def _canonical_non_rule_hash_matches(
+    kind: str,
+    raw: dict[str, object],
+    expected_sha: str,
+) -> bool:
+    if kind == "风险政策":
+        canonical = _canonical_policy_hash(raw)
+    elif kind == "成本资料":
+        canonical = _canonical_cost_hash(raw)
+    else:
+        return True
+    return canonical is not None and canonical == expected_sha
+
+
 def _legacy_rule_shape_valid(raw: dict[str, object], expected_sha: str) -> bool:
     # 规则按原始十进制值直接核对，不做缩放/量化；这样倒置区间、1e-18 步长和
     # 非旧格式字符串都按历史契约精确判断。
@@ -1198,6 +1285,12 @@ def _legacy_shape_valid(
     if kind == "场所规则":
         return _legacy_rule_shape_valid(raw, row.sha256)
     if not _historical_decimal_fields_valid(raw, kind):
+        return False
+    if kind in {"风险政策", "成本资料"} and not _canonical_non_rule_hash_matches(
+        kind, raw, row.sha256
+    ):
+        return False
+    if kind == "规划资料" and not _profile_legacy_cross_fields_valid(raw):
         return False
     names = _decimal_fields(kind)
     normalized = cast(dict[str, object], _normalize_legacy_decimals(raw, names))

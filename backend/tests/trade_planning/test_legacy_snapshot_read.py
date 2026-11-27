@@ -40,8 +40,9 @@ def _policy_row(
     *,
     max_daily_loss: str = "0",
     max_risk_per_trade: str = "1",
+    complete: bool = True,
 ) -> SimpleNamespace:
-    content = {
+    content: dict[str, object] = {
         "pool_id": str(POOL_ID),
         "pool_generation": 0,
         "declared_at": DECLARED_AT.isoformat().replace("+00:00", "Z"),
@@ -49,6 +50,19 @@ def _policy_row(
         "max_daily_loss": max_daily_loss,
         "max_risk_per_trade": max_risk_per_trade,
     }
+    if complete:
+        content.update(
+            {
+                "max_notional": None,
+                "max_quantity": None,
+                "max_leverage": None,
+                "min_reward_risk_ratio": None,
+                "max_portfolio_risk": None,
+                "stop_loss_required": None,
+                "enforce_cooldown": None,
+                "enforce_circuit_breaker": None,
+            }
+        )
     digest = sha256_json(cast(JsonValue, content))
     document = {
         **content,
@@ -341,6 +355,48 @@ def test_legacy_cost_rejects_rate_above_one() -> None:
 
     with pytest.raises(PlanningIntegrityError):
         _cost_from_row(cast(PlanningCostRecord, row))
+
+
+@pytest.mark.parametrize("evidence_leverage", ["1" * 30, "1" * 29 + "2"])
+def test_legacy_profile_rejects_leverage_mismatch(
+    evidence_leverage: str,
+) -> None:
+    row = _profile_fixture_row()
+    row.document["leverage"] = "1" * 29 + "3"  # M + 2
+    evidence = cast(dict[str, object], row.document["margin_evidence"])
+    evidence["leverage"] = evidence_leverage
+    _reseal(row)
+
+    with pytest.raises(PlanningIntegrityError):
+        _profile_from_row(cast(PlanningProfileRecord, row))
+
+
+def test_legacy_profile_accepts_matching_historical_leverage() -> None:
+    row = _profile_fixture_row()
+    row.document["leverage"] = "1" * 29 + "3"
+    evidence = cast(dict[str, object], row.document["margin_evidence"])
+    evidence["leverage"] = "1" * 29 + "3"
+    _reseal(row)
+
+    with pytest.raises(PlanningLegacySnapshotError):
+        _profile_from_row(cast(PlanningProfileRecord, row))
+
+
+def test_legacy_cost_rejects_noncanonical_source_body() -> None:
+    row = _cost_fixture_row()
+    row.document["entry_fee_rate"] = "-0"
+    row.document["source"] = " synthetic "
+    _reseal(row)
+
+    with pytest.raises(PlanningIntegrityError):
+        _cost_from_row(cast(PlanningCostRecord, row))
+
+
+def test_legacy_policy_omitting_default_fields_is_rejected() -> None:
+    row = _policy_row(max_daily_loss="-0", complete=False)
+
+    with pytest.raises(PlanningIntegrityError):
+        _policy_from_row(cast(PlanningRiskPolicyRecord, row))
 
 
 def test_legacy_profile_active_cooldown_without_deadline_is_rejected() -> None:
