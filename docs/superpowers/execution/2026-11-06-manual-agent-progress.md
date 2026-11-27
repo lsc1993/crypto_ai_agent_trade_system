@@ -1347,7 +1347,7 @@ R5 验证：聚焦集合 `332 passed`（`.tmp/pytest/t14-r5-focused-final`）；
 
 ## T15：前端契约、适配器与策略/知识/规划资料页面
 
-- 状态：自测 `verified`；首轮正式审查 [changes_requested](../reviews/manual-agent/T15-review-result.md)（受审实现 `450bbac`、tree `2441324`，3 项 P1、5 项 P2）；R1 修复 tip `a9202a4`，正式复审 [changes_requested](../reviews/manual-agent/T15-rereview-a9202a4.md)（1 P1 + 3 P2）；R2 修复 tip `88bc376`，正式复审 [changes_requested](../reviews/manual-agent/T15-rereview-88bc376.md)（1 P1 + 2 P2）；R3 修复 tip `db00b46`，正式复审 [changes_requested](../reviews/manual-agent/T15-rereview-db00b46.md)（1 P1 + 2 P2）；R4 修复 tip `1497fe2`，等待原审查助手复审；T16 继续暂停。
+- 状态：自测 `verified`；首轮正式审查 [changes_requested](../reviews/manual-agent/T15-review-result.md)（受审实现 `450bbac`、tree `2441324`，3 项 P1、5 项 P2）；R1 修复 tip `a9202a4`，正式复审 [changes_requested](../reviews/manual-agent/T15-rereview-a9202a4.md)（1 P1 + 3 P2）；R2 修复 tip `88bc376`，正式复审 [changes_requested](../reviews/manual-agent/T15-rereview-88bc376.md)（1 P1 + 2 P2）；R3 修复 tip `db00b46`，正式复审 [changes_requested](../reviews/manual-agent/T15-rereview-db00b46.md)（1 P1 + 2 P2）；R4 修复 tip `1497fe2`，正式复审 [changes_requested](../reviews/manual-agent/T15-rereview-1497fe2.md)（1 P1 + 2 P2）；R5 修复 tip `6198763`，等待原审查助手复审；T16 继续暂停。
 - 日期：2026-11-26；执行模型：DeepSeek Harness / `deepseek-flash`（具体构建版本未知）；文档版本：需求 v2.0、架构 v2.0、实施计划 v1.1、契约 v1.1（新增 C8.8）。
 - 工作区/分支：隔离工作区 `D:/project_git/t15`，分支 `t15-frontend-workbench`；基线 `main` 的 `590453f`（T14 合并后）。
 - 实现 tip：`450bbacaff585af08a070c490ecbc58ddd03edb1`（tree `2441324271d217e67b932f0c9c0d2f5166ea8fd7`；25 个文件，+5350/-2，含测试）。审查包文档提交另行记录，不在本行自引用。
@@ -1475,7 +1475,7 @@ R3 验证：
 
 - R4 实现 tip：`1497fe2a1a58dd772455e60a7ee50b7ec5b62bdd`（tree `80bd9028a8e0d77d76380ad0c43baff4a37d9414`）
 - R4 代码范围：`2ba04e8..1497fe2`（5 个文件，+391/−60）
-- 现状：自测 `verified`；正式审查 `awaiting_review`。
+- 现状：自测 `verified`；R4 正式复审 [changes_requested](../reviews/manual-agent/T15-rereview-1497fe2.md)（1 项 P1、2 项 P2）。
 
 逐项修复：
 
@@ -1496,6 +1496,34 @@ R4 验证：
 | 统一前端 full 档 | 根目录 `Remove-Item Env:NODE_ENV; uv run --project backend --locked --no-sync python scripts/verify.py full --component frontend --report .tmp/quality/t15-r4-verify-frontend.json` | 0 | `verification=passed`，8 项 passed | `.tmp/quality/t15-r4-verify-frontend.json` |
 
 未验证：真实浏览器双标签页 Cookie/CSRF 竞态、真实 HTTP/SQL、真实模型/MCP、业务库迁移；`TEST_DATABASE_URL` 未配置，未运行后端 full。历史快照完整业务值仍不可直接读取/复用；仅提供经验证原始指纹和身份绑定的受控新版本恢复。
+
+### T15 R5 复审修复（R4-1–R4-3）
+
+2026-11-27 原审查助手 R4 复审对 `1497fe2`/tree `80bd902` 判 `changes_requested`（1 P1 + 2 P2，报告 `docs/superpowers/reviews/manual-agent/T15-rereview-1497fe2.md`；R3-3 关闭）。R5 修复提交：
+
+- R5 实现 tip：`6198763027f518d8b85c1c66a9eb2d89f972b62b`（tree `87018bf29667ae76ce6b8a69acea3511d239aea2`）
+- R5 代码范围：`c6a1078..6198763`（3 个文件，+493/−68）
+- 现状：自测 `verified`；正式审查 `awaiting_review`。
+
+逐项修复：
+
+- **R4-1 P1 领域错误保留**：`get_current_profile`/`get_current_policy` 先捕获并原样抛出 `PlanningInputError`，再做其他 ValueError/TypeError 包装；`planning_legacy_snapshot` 经路由保持 409，不再变成 503 `planning_input_unavailable`。新增真实仓储方法+替身会话的 profile/policy legacy 与 integrity 回归。
+- **R4-2 P2 恢复格式限定**：`_verify_raw_snapshot` 先用 `VersionRef` 校验 ref 结构并拒绝额外字段；恢复扫描只覆盖各模型声明的 DecimalText 字段，不再把规则/资料 `source` 文本的 `"-0"` 当旧数值；恢复前拒绝额外顶层字段，并用 policy/profile/margin/cost 字段模型及 `VenueRuleSnapshot.build` 校验业务约束。新增额外 ref 字段、规则文本负零、合法旧负零/旧上界正例。
+- **R4-3 P2 旧政策不掩盖成本损坏**：视图读取不再遇到首个 legacy 就整体返回；policy/profile/rule 的 legacy 被记录后继续查询并校验成本行。缺失成本、错误指纹仍抛 `planning_integrity_violation`，只有纯 legacy 组合返回 `pool + refs=None + legacy=True`。新增缺失成本、篡改成本、正常成本三组回归。
+- R2-1 基线、R2-3 知识文档归档、R1-3 并发 CSRF、F1/F2/F5/F6/F7 回归继续保留。
+
+R5 验证：
+
+| 检查 | 命令 | 退出码 | 实际结果 | 证据 |
+| --- | --- | --- | --- | --- |
+| 后端共享/规划/历史兼容/仓储恢复聚焦 | 主工作区后端 venv + `PYTHONPATH=t15/backend/src`：`pytest tests/shared/test_agent_types.py tests/trade_planning/test_legacy_snapshot_read.py tests/trade_planning/test_planning_repository_recovery.py tests/agent_runs/test_contracts.py tests/trade_planning/test_inputs.py tests/trade_planning/test_sizing.py tests/trade_planning/test_risk_checks.py tests/trade_planning/test_checklist.py tests/trade_planning/test_feedback.py tests/trade_planning/test_planning_service.py -q` | 0 | 126 passed | `.tmp/quality/t15-r5-backend-contracts.txt` |
+| 后端静态 | `ruff check` / `ruff format --check` / `pyright --venvpath <主工作区 backend>` | 0 | 全部通过 | `.tmp/quality/t15-r5-backend-*.txt` |
+| 前端完整 Vitest | `$env:NODE_ENV="test"; npm run test -- --run --reporter=dot` | 0 | 48 files / 364 tests passed；仅既有 act 警告 | `.tmp/quality/t15-r5-full.txt` |
+| Lint / Typecheck | `npm run lint` / `npm run typecheck` | 0 | 均无错误 | `.tmp/quality/t15-r5-lint.txt`、`.tmp/quality/t15-r5-typecheck.txt` |
+| 生产 build | `npm run build` | 0 | 256 modules；`index-*.js` 809.76 kB（gzip 239.69 kB）；仅既有 chunk 警告 | `.tmp/quality/t15-r5-build.txt` |
+| 统一前端 full 档 | 根目录 `Remove-Item Env:NODE_ENV; uv run --project backend --locked --no-sync python scripts/verify.py full --component frontend --report .tmp/quality/t15-r5-verify-frontend.json` | 0 | `verification=passed`，8 项 passed | `.tmp/quality/t15-r5-verify-frontend.json` |
+
+未验证：真实浏览器双标签页 Cookie/CSRF 竞态、真实 HTTP/SQL、真实 PostgreSQL 中的旧快照、真实模型/MCP、业务库迁移；`TEST_DATABASE_URL` 未配置，未运行后端 full。历史快照完整业务值仍不可直接读取/复用；只提供经验证原始指纹和身份绑定的受控新版本恢复。
 
 ## 后续接续规则
 

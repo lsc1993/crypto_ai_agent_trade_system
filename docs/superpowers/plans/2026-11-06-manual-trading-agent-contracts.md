@@ -405,6 +405,13 @@ AgentCapabilities 只含 enabled、modelAvailable、mcpAvailable、planningProdu
 - **R3-3 原始正文完整性**：四条行读取器（profile/policy/cost/rules）在模型解析前统一执行原始指纹校验；即使当前模型能把 `-0` 规范化后解析成功，原指纹不匹配仍拒绝。新增当前 `0` 改为 `-0`、旧负零、旧上界、篡改、身份替换、索引错配、无关契约错误与四读取器参数化测试。
 - **验证**：后端共享/规划/历史兼容聚焦 117 passed，Ruff/格式/Pyright 通过；前端未改，完整 Vitest 48 files/364 tests、lint/typecheck/build、统一前端 full 8 项通过；未运行后端 full。
 
+### C8.13 T15 R5 复审修复（R4-1–R4-3）
+
+- **R4-1 领域错误保留**：`get_current_profile`/`get_current_policy` 先捕获 `PlanningInputError` 并原样抛出，再处理其他 ValueError/TypeError；`planning_legacy_snapshot` 经路由保持 409，不再被包装为 `planning_input_unavailable` 503。新增真实仓储方法+替身会话的 profile/policy legacy 与 integrity 回归；前端既有 legacy 页面流程可取得错误并创建新版本。
+- **R4-2 恢复格式限定**：`_verify_raw_snapshot` 先用 `VersionRef` 校验 ref 结构（拒绝额外字段）；恢复分支只扫描各模型声明的 DecimalText 字段，不再把 `source` 等文本的 `"-0"` 当旧数值；恢复前拒绝额外顶层字段，并分别用 policy/profile/margin/cost 字段模型和 `VenueRuleSnapshot.build` 完整校验业务约束。新增额外 ref 字段、规则文本负零、合法旧负零/旧上界正例。
+- **R4-3 旧政策不掩盖成本损坏**：视图读取不再在首次 legacy 时整体提前返回。policy/profile/rule 的 legacy 状态被记录后继续查询并校验成本行；缺失成本、错误指纹仍抛 `planning_integrity_violation`，只有纯 legacy 组合返回 `pool + refs=None + legacy=True`。新增缺失成本、篡改成本、正常成本三组回归。
+- **验证**：后端共享/规划/历史兼容聚焦 126 passed，Ruff/格式/Pyright 通过；前端未改，完整 Vitest 48 files/364 tests、lint/typecheck/build、统一前端 full 8 项通过；未运行后端 full。
+
 ## C9. 前向迁移与配置契约
 
 | 任务 | 新迁移文件（`backend/alembic/versions/`） | 主表及约束 |
