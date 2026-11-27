@@ -443,6 +443,11 @@ AgentCapabilities 只含 enabled、modelAvailable、mcpAvailable、planningProdu
 - **R9-2 政策/成本历史规范正文指纹**：policy/cost 恢复按历史模型完整字段集生成规范正文（补齐默认 None、decimal 历史规范、source strip、UTC 统一 `Z`），与存储行/ref SHA256 比较；带空格成本来源、省略默认字段的政策即使原文摘要一致也拒绝。合法完整旧负零成本/政策仍恢复。
 - **验证**：后端聚焦 153 passed，Ruff/格式/Pyright 通过；前端未改，完整 Vitest 48 files/364 tests、lint/typecheck/build、统一前端 full 8 项通过；未运行后端 full。
 
+### C8.19 T15 R11 复审修复（R10-1）
+
+- **R10-1 政策规范 JSON 类型**：`_canonical_policy_hash` 在哈希前校验字段的规范 JSON 类型：`pool_generation` 必须是非 bool 的整数，`stop_loss_required`/`enforce_cooldown`/`enforce_circuit_breaker` 必须是 bool 或 None，`pool_id`/`source` 必须是字符串；`1`、`"true"`、`false`/`0.0` 池代次均返回完整性错误。规范布尔 `true` 的旧负零政策仍恢复。
+- **验证**：后端聚焦 158 passed，Ruff/格式/Pyright 通过；前端未改，完整 Vitest 48 files/364 tests、lint/typecheck/build、统一前端 full 8 项通过；未运行后端 full。
+
 ## C9. 前向迁移与配置契约
 
 | 任务 | 新迁移文件（`backend/alembic/versions/`） | 主表及约束 |
