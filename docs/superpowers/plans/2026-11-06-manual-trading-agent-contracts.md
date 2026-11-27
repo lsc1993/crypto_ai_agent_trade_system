@@ -391,6 +391,13 @@ AgentCapabilities 只含 enabled、modelAvailable、mcpAvailable、planningProdu
 - **R1-4 知识 Mock 发布**：Mock 发布同时校验路径文档、精确 `ref.sha256`、草稿状态、未归档和代次；错误指纹、已发布版本再次发布、归档文档发布均返回稳定冲突且不推进代次。
 - **验证限制**：后端只运行共享/规划契约聚焦 90 passed 与 Ruff/格式/Pyright；`TEST_DATABASE_URL` 未配置，未运行后端 full。真实浏览器双标签页、真实 HTTP/SQL 仍未联验。
 
+### C8.11 T15 R3 复审修复（R2-1–R2-3）
+
+- **R2-1 同一编辑基线**：规划页不再用三个独立查询拼接 pool/profile/policy。`readPlanningBaseline` 先读 pool，再读 profile/policy，最后再读 pool；前后 generation 不一致则整组重读（最多 3 次），一致后才把该组作为表单基线。409 后整组失效；只有基线重读完成且仍一致时保存按钮可用。回归覆盖首次加载期间另一写入、409 后延迟 profile、单纯规则刷新三种情况。
+- **R2-2 历史快照兼容**：新增 `PlanningLegacySnapshotError`（code `planning_legacy_snapshot`）。仓储在模型解析/ref 校验失败时，先对存储原文去 `ref` 计算 SHA256；与行/引用指纹一致才归类为旧版合法快照，否则仍为 `PlanningIntegrityError`。前端把 legacy 作为可控恢复状态：不读取/重放旧十进制正文，原记录保留，允许用户重新填写并创建新版本。后端负零/旧上界/篡改三组测试和前端 legacy policy 回归覆盖。
+- **R2-3 知识文档级归档**：Mock 维护独立文档归档集合；向已归档文档导入新版本、发布已归档文档均返回 `knowledge_not_available` 409，版本和代次不变；覆盖“先归档再导入”和“先导入、归档、再发布”。
+- **仍然限制**：历史快照的完整业务值不可直接读取/复用，只提供经验证指纹的受控新版本恢复；真实业务库中的旧记录、真实浏览器多标签页和 HTTP/SQL 仍未联验。后端聚焦 93 passed；未运行后端 full。
+
 ## C9. 前向迁移与配置契约
 
 | 任务 | 新迁移文件（`backend/alembic/versions/`） | 主表及约束 |

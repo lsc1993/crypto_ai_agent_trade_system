@@ -1347,7 +1347,7 @@ R5 验证：聚焦集合 `332 passed`（`.tmp/pytest/t14-r5-focused-final`）；
 
 ## T15：前端契约、适配器与策略/知识/规划资料页面
 
-- 状态：自测 `verified`；首轮正式审查 [changes_requested](../reviews/manual-agent/T15-review-result.md)（受审实现 `450bbac`、tree `2441324`，3 项 P1、5 项 P2）；R1 修复 tip `a9202a4`，正式复审 [changes_requested](../reviews/manual-agent/T15-rereview-a9202a4.md)（1 P1 + 3 P2）；R2 修复 tip `88bc376`，等待原审查助手复审；T16 继续暂停。
+- 状态：自测 `verified`；首轮正式审查 [changes_requested](../reviews/manual-agent/T15-review-result.md)（受审实现 `450bbac`、tree `2441324`，3 项 P1、5 项 P2）；R1 修复 tip `a9202a4`，正式复审 [changes_requested](../reviews/manual-agent/T15-rereview-a9202a4.md)（1 P1 + 3 P2）；R2 修复 tip `88bc376`，正式复审 [changes_requested](../reviews/manual-agent/T15-rereview-88bc376.md)（1 P1 + 2 P2）；R3 修复 tip `db00b46`，等待原审查助手复审；T16 继续暂停。
 - 日期：2026-11-26；执行模型：DeepSeek Harness / `deepseek-flash`（具体构建版本未知）；文档版本：需求 v2.0、架构 v2.0、实施计划 v1.1、契约 v1.1（新增 C8.8）。
 - 工作区/分支：隔离工作区 `D:/project_git/t15`，分支 `t15-frontend-workbench`；基线 `main` 的 `590453f`（T14 合并后）。
 - 实现 tip：`450bbacaff585af08a070c490ecbc58ddd03edb1`（tree `2441324271d217e67b932f0c9c0d2f5166ea8fd7`；25 个文件，+5350/-2，含测试）。审查包文档提交另行记录，不在本行自引用。
@@ -1414,7 +1414,7 @@ R1 验证（执行目录 `D:/project_git/t15/frontend`；`NODE_ENV=test` 用于�
 
 - R2 实现 tip：`88bc376afb65660969059c77cd9d310fbd46cfa2`（tree `f57ff6d27806274c33ad4eb156ab55104061705e`）
 - R2 代码范围：`b8000f5..88bc376`（7 个文件，+340/−15；含后端 DecimalText 规范化与测试）
-- 现状：自测 `verified`；正式审查 `awaiting_review`。
+- 现状：自测 `verified`；R2 正式复审 [changes_requested](../reviews/manual-agent/T15-rereview-88bc376.md)（1 项 P1、2 项 P2）。
 
 逐项修复：
 
@@ -1438,6 +1438,36 @@ R2 验证：
 | 后端静态 | `ruff check` / `ruff format --check` / `pyright --venvpath <主工作区 backend>` | 0 | 全部通过 | `.tmp/quality/t15-r2-backend-*.txt` |
 
 未验证：真实浏览器双标签页 Cookie/CSRF 竞态、真实 HTTP/SQL、真实模型/MCP、业务库迁移；`TEST_DATABASE_URL` 未配置，未运行后端 full。知识草稿刷新恢复仍缺少后端草稿列表端点。
+
+### T15 R3 复审修复（R2-1–R2-3）
+
+2026-11-27 原审查助手 R2 复审对 `88bc376`/tree `f57ff6d` 判 `changes_requested`（1 P1 + 2 P2，报告 `docs/superpowers/reviews/manual-agent/T15-rereview-88bc376.md`）。R3 修复提交：
+
+- R3 实现 tip：`db00b4621b7f2f48393a1dea68d894245e158dbe`（tree `ff7f09a872d6ae21f1a30d3850aef47f51c86adf`）
+- R3 代码范围：`4096a5a..db00b46`（7 个文件，+448/−54）
+- 现状：自测 `verified`；正式审查 `awaiting_review`。
+
+逐项修复：
+
+- **R2-1 P1 编辑基线**：新增 `readPlanningBaseline`，先读 pool，再读 profile/policy，最后再读 pool；前后 generation 不一致则整组重读（最多 3 次），一致后才把该组作为表单基线。409 后 baseline 整组失效，只有重读完成且稳定时保存按钮可用。新增首次加载并发写入、409 后延迟 profile、单纯规则刷新三组回归。
+- **R2-2 P2 历史快照**：新增 `PlanningLegacySnapshotError`（code `planning_legacy_snapshot`）。仓储在模型/ref 解析失败时对存储原文去 ref 计算 SHA256；与行/引用指纹一致才归为旧版合法快照，否则仍为完整性错误。前端把 legacy 作为受控恢复状态：原记录/指纹保留，不读取旧十进制正文，允许重新填写并创建新版本。新增负零、旧上界、篡改三组后端测试和 legacy policy 页面回归。
+- **R2-3 P2 知识文档归档**：Mock 增加独立文档归档集合；向已归档文档导入或发布均返回 `knowledge_not_available` 409，版本与代次不变。覆盖“先归档再导入”和“先导入、归档、再发布”。
+- R1-3 并发 CSRF 恢复、R1-1 旧表单门禁、F1/F2/F5/F6/F7 回归继续保留。
+
+R3 验证：
+
+| 检查 | 命令 | 退出码 | 实际结果 | 证据 |
+| --- | --- | --- | --- | --- |
+| R3 前端聚焦 | `$env:NODE_ENV="test"; npm run test -- --run --reporter=dot src/shared/api/agent-api.test.ts src/features/agent-strategies/StrategyPoolPage.test.tsx src/features/research-knowledge/KnowledgePage.test.tsx src/features/planning/PlanningProfilePage.test.tsx` | 0 | 4 files / 32 tests passed | `.tmp/quality/t15-r3-focused.txt` |
+| R3 完整 Vitest | 同目录 `$env:NODE_ENV="test"; npm run test -- --run --reporter=dot` | 0 | 48 files / 364 tests passed；仅既有 act 警告 | `.tmp/quality/t15-r3-full.txt` |
+| Lint | `npm run lint` | 0 | 无错误 | `.tmp/quality/t15-r3-lint.txt` |
+| Typecheck | `npm run typecheck` | 0 | 无错误 | `.tmp/quality/t15-r3-typecheck.txt` |
+| 生产 build | `npm run build` | 0 | 256 modules；`index-*.js` 809.76 kB（gzip 239.69 kB）；仅既有 chunk 警告 | `.tmp/quality/t15-r3-build.txt` |
+| 统一前端 full 档 | 根目录 `Remove-Item Env:NODE_ENV; uv run --project backend --locked --no-sync python scripts/verify.py full --component frontend --report .tmp/quality/t15-r3-verify-frontend.json` | 0 | `verification=passed`，8 项 passed | `.tmp/quality/t15-r3-verify-frontend.json` |
+| 后端共享/规划/历史兼容聚焦 | 主工作区后端 venv + `PYTHONPATH=t15/backend/src`：`pytest tests/shared/test_agent_types.py tests/trade_planning/test_legacy_snapshot_read.py tests/agent_runs/test_contracts.py tests/trade_planning/test_inputs.py tests/trade_planning/test_sizing.py tests/trade_planning/test_risk_checks.py tests/trade_planning/test_checklist.py tests/trade_planning/test_feedback.py -q` | 0 | 93 passed | `.tmp/quality/t15-r3-backend-contracts.txt` |
+| 后端静态 | `ruff check` / `ruff format --check` / `pyright --venvpath <主工作区 backend>` | 0 | 全部通过 | `.tmp/quality/t15-r3-backend-*.txt` |
+
+未验证：真实浏览器双标签页 Cookie/CSRF 竞态、真实 HTTP/SQL、真实模型/MCP、业务库迁移；`TEST_DATABASE_URL` 未配置，未运行后端 full。历史快照的完整业务值不可直接读取/复用，只提供经验证指纹的受控新版本恢复；知识草稿刷新恢复仍缺少后端草稿列表端点。
 
 ## 后续接续规则
 

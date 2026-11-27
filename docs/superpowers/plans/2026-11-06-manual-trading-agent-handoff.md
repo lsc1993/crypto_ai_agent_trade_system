@@ -2,7 +2,7 @@
 
 - 版本：1.1；日期：2026-11-06。
 - 用途：新模型或新会话不依赖此前聊天记录即可定位范围、按批次实施并提交可复核证据。
-- 当前状态：需求与设计已成文，实施计划/契约为 v1.1；T00–T12 已取得原审查助手正式通过并合并，T13 第二十四次复审 `approved`（`reviewed_tip=e270d81`、`reviewed_tree=800eb3b`）。T14 已正式复审通过并合并（`reviewed_tip=153e4f9`）。T15 首轮与 R1 正式复审均为 [changes_requested](../reviews/manual-agent/T15-rereview-a9202a4.md)，R2 修复已完成并等待复审；T16–T19 尚未执行。本文件不表示环境、依赖或新功能已经通过验收。
+- 当前状态：需求与设计已成文，实施计划/契约为 v1.1；T00–T12 已取得原审查助手正式通过并合并，T13 第二十四次复审 `approved`（`reviewed_tip=e270d81`、`reviewed_tree=800eb3b`）。T14 已正式复审通过并合并（`reviewed_tip=153e4f9`）。T15 首轮、R1、R2 正式复审均为 [changes_requested](../reviews/manual-agent/T15-rereview-88bc376.md)，R3 修复已完成并等待复审；T16–T19 尚未执行。本文件不表示环境、依赖或新功能已经通过验收。
 
 ## 1. 唯一目标与必读入口
 
