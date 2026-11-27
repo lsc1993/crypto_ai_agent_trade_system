@@ -437,6 +437,12 @@ AgentCapabilities 只含 enabled、modelAvailable、mcpAvailable、planningProdu
 - **R8-2 非规则原文校验**：profile/policy/cost 恢复先逐字段校验历史十进制原文格式与规范文本（科学计数法、19 位小数、前导零/尾零不规范等拒绝），当前已接受值不再缩放，只有旧版超界值做恢复占位；随后仍走各自完整快照构造器/封存路径校验范围与跨字段约束。资料 `1e-18` 资金、`M+2` 资金可恢复，`"1e1"` 拒绝；成本费率 `1.000000000000000001` 拒绝。
 - **验证**：后端聚焦 148 passed，Ruff/格式/Pyright 通过；前端未改，完整 Vitest 48 files/364 tests、lint/typecheck/build、统一前端 full 8 项通过；未运行后端 full。
 
+### C8.18 T15 R10 复审修复（R9-1–R9-2）
+
+- **R9-1 资料/证据杠杆原值一致性**：profile 恢复在归一化前用历史原文 Decimal 精确比较 `leverage` 与 `margin_evidence.leverage`，并比较两端非空的 `margin_mode`；M+2 对 M/M+1 拒绝，两端 M+2 可恢复。
+- **R9-2 政策/成本历史规范正文指纹**：policy/cost 恢复按历史模型完整字段集生成规范正文（补齐默认 None、decimal 历史规范、source strip、UTC 统一 `Z`），与存储行/ref SHA256 比较；带空格成本来源、省略默认字段的政策即使原文摘要一致也拒绝。合法完整旧负零成本/政策仍恢复。
+- **验证**：后端聚焦 153 passed，Ruff/格式/Pyright 通过；前端未改，完整 Vitest 48 files/364 tests、lint/typecheck/build、统一前端 full 8 项通过；未运行后端 full。
+
 ## C9. 前向迁移与配置契约
 
 | 任务 | 新迁移文件（`backend/alembic/versions/`） | 主表及约束 |
