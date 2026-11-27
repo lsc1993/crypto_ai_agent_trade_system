@@ -11,6 +11,7 @@ import type {
   PlanningProfileSnapshot,
   PlanningRiskPolicyInput,
 } from "../../domain/manual-plan";
+import { WorkbenchHttpError } from "../../shared/api/http-transport";
 import { MockWorkbenchApi } from "../../shared/api/mock-workbench-api";
 
 const product = {
@@ -94,6 +95,51 @@ class DeferredProfileRefreshApi extends CapturingMockApi {
   }
 }
 
+class FirstLoadRaceApi extends CapturingMockApi {
+  private poolFetches = 0;
+  private profileFetches = 0;
+
+  override getPlanningPool() {
+    this.poolFetches += 1;
+    if (this.poolFetches === 1) {
+      return Promise.resolve({ poolId: null, generation: 0, refs: null });
+    }
+    return super.getPlanningPool();
+  }
+
+  override getPlanningProfile(): Promise<PlanningProfileSnapshot | null> {
+    this.profileFetches += 1;
+    if (this.profileFetches === 1) {
+      return Promise.resolve(null);
+    }
+    return super.getPlanningProfile();
+  }
+}
+
+class LegacyPolicyApi extends CapturingMockApi {
+  override getPlanningRiskPolicy() {
+    return Promise.reject(
+      new WorkbenchHttpError(
+        409,
+        "planning_legacy_snapshot",
+        "风险政策是旧版不可变快照",
+      ),
+    );
+  }
+}
+
+class LegacyProfileApi extends CapturingMockApi {
+  override getPlanningProfile() {
+    return Promise.reject(
+      new WorkbenchHttpError(
+        409,
+        "planning_legacy_snapshot",
+        "规划资料是旧版不可变快照",
+      ),
+    );
+  }
+}
+
 function renderPlanning(api: MockWorkbenchApi = new MockWorkbenchApi()) {
   window.history.replaceState({}, "", "/planning");
   render(<App api={api} dataMode="mock" />);
@@ -163,6 +209,31 @@ describe("planning profile page", () => {
     expect(api.profiles.at(-1)?.availableMargin).toBe("60");
   });
 
+  it("retries the whole baseline when profile and pool reads span a concurrent write", async () => {
+    const user = userEvent.setup();
+    const api = new FirstLoadRaceApi();
+    await api.createPlanningProfile({
+      ...profileInput(),
+      availableMargin: "50",
+      requestId: crypto.randomUUID(),
+      expectedVersion: 0,
+    });
+
+    renderPlanning(api);
+    expect(await screen.findByText("当前资金池代次：1")).toBeVisible();
+    expect(screen.getByLabelText("可用保证金（USDT）")).toHaveValue("50");
+    expect(screen.getByLabelText("规划资金（USDT）")).toHaveValue("");
+
+    await user.type(screen.getByLabelText("规划资金（USDT）"), "10000");
+    const save = screen.getByRole("button", { name: "保存规划资料" });
+    await waitFor(() => expect(save).toBeEnabled());
+    await user.click(save);
+
+    expect(await screen.findByText("规划资料已保存。")).toBeVisible();
+    expect(api.profiles.at(-1)?.expectedVersion).toBe(1);
+    expect(api.profiles.at(-1)?.availableMargin).toBe("50");
+  });
+
   it("blocks an old form from overwriting a concurrent update while profile refresh is pending", async () => {
     const user = userEvent.setup();
     const api = new DeferredProfileRefreshApi();
@@ -189,9 +260,8 @@ describe("planning profile page", () => {
         "资金池代次已变化",
       ),
     );
-    expect(await screen.findByText("当前资金池代次：1")).toBeVisible();
     expect(api.profiles).toHaveLength(2);
-    // 池代次已先返回，但 profile 重读仍挂起：旧表单不能被再次提交。
+    // 池代次在基线读取中先返回，但 profile 重读仍挂起：旧表单不能被再次提交。
     await waitFor(() =>
       expect(
         screen.getByRole("button", { name: "保存规划资料" }),
@@ -205,9 +275,42 @@ describe("planning profile page", () => {
         screen.getByRole("button", { name: "保存规划资料" }),
       ).toBeEnabled(),
     );
+    expect(await screen.findByText("当前资金池代次：1")).toBeVisible();
     expect(screen.getByLabelText("可用保证金（USDT）")).toHaveValue("50");
     expect(screen.getByLabelText("规划资金（USDT）")).toHaveValue("");
     expect(api.profiles).toHaveLength(2);
+  });
+
+  it("allows creating a new policy when the current one is a legacy snapshot", async () => {
+    const user = userEvent.setup();
+    const api = new LegacyPolicyApi();
+    renderPlanning(api);
+
+    expect(
+      await screen.findByText(/当前风险政策是旧版不可变快照/),
+    ).toBeVisible();
+    await user.type(screen.getByLabelText("单笔最大风险（USDT）"), "100");
+    const save = screen.getByRole("button", { name: "保存风险政策" });
+    await waitFor(() => expect(save).toBeEnabled());
+    await user.click(save);
+
+    expect(await screen.findByText("风险政策已保存。")).toBeVisible();
+  });
+
+  it("allows creating a new profile when the current one is a legacy snapshot", async () => {
+    const user = userEvent.setup();
+    const api = new LegacyProfileApi();
+    renderPlanning(api);
+
+    expect(
+      await screen.findByText(/当前规划资料是旧版不可变快照/),
+    ).toBeVisible();
+    await user.type(screen.getByLabelText("规划资金（USDT）"), "10000");
+    const save = screen.getByRole("button", { name: "保存规划资料" });
+    await waitFor(() => expect(save).toBeEnabled());
+    await user.click(save);
+
+    expect(await screen.findByText("规划资料已保存。")).toBeVisible();
   });
 
   it("shows an explicit before/after diff when editing the risk policy", async () => {

@@ -911,6 +911,73 @@ describe("manual agent front-end contracts", () => {
     expect(unchanged?.status).toBe("published");
   });
 
+  it("rejects knowledge imports and drafts after document-level archive", async () => {
+    const api = new AgentMockApi();
+
+    const imported = await api.importKnowledge({
+      title: "归档前文档",
+      source: "合成测试资料",
+      scope: "strategy",
+      text: "归档前正文。",
+      requestId: REQUEST_ID,
+    });
+    const published = await api.publishKnowledge(
+      imported.documentId,
+      imported.ref,
+      { requestId: REQUEST_ID, expectedVersion: imported.stateVersion },
+    );
+    await api.archiveKnowledge(imported.documentId, {
+      requestId: REQUEST_ID,
+      expectedVersion: published.stateVersion,
+    });
+    const beforeImport = await api.listKnowledge({ page: 1, pageSize: 100 });
+    await expect(
+      api.importKnowledge({
+        documentId: imported.documentId,
+        title: "归档后新版本",
+        source: "合成测试资料",
+        scope: "strategy",
+        text: "归档后新版本正文。",
+        requestId: REQUEST_ID,
+      }),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: "knowledge_not_available",
+    });
+    const afterImport = await api.listKnowledge({ page: 1, pageSize: 100 });
+    expect(afterImport.total).toBe(beforeImport.total);
+
+    const draft = await api.importKnowledge({
+      title: "先导入后归档",
+      source: "合成测试资料",
+      scope: "strategy",
+      text: "先导入后归档正文。",
+      requestId: REQUEST_ID,
+    });
+    await api.archiveKnowledge(draft.documentId, {
+      requestId: REQUEST_ID,
+      expectedVersion: draft.stateVersion,
+    });
+    await expect(
+      api.publishKnowledge(draft.documentId, draft.ref, {
+        requestId: REQUEST_ID,
+        expectedVersion: draft.stateVersion,
+      }),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: "knowledge_not_available",
+    });
+    const afterPublishAttempt = await api.listKnowledge({
+      page: 1,
+      pageSize: 100,
+    });
+    expect(
+      afterPublishAttempt.items.find(
+        (item) => item.ref.versionId === draft.ref.versionId,
+      ),
+    ).toBeUndefined();
+  });
+
   it("reads the authoritative planning pool generation", async () => {
     const calls: Array<{ url: string; init: RequestInit }> = [];
     const responses: Array<() => Response> = [

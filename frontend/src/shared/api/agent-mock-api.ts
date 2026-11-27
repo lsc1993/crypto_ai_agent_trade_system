@@ -83,6 +83,8 @@ export class AgentMockApi implements AgentCatalogApi {
   // state_version；归档/发布 CAS 以这里为准，而不是按某个版本行猜测。
   private readonly strategyGeneration = new Map<string, number>();
   private readonly knowledgeGeneration = new Map<string, number>();
+  // 文档级归档状态独立于版本行；生产在导入和发布时都检查 document.archived_at。
+  private readonly knowledgeArchived = new Set<string>();
   private profile: PlanningProfileSnapshot | null = null;
   private policy: PlanningRiskPolicy | null = null;
   private poolGeneration = 0;
@@ -107,6 +109,9 @@ export class AgentMockApi implements AgentCatalogApi {
           version.stateVersion,
         ),
       );
+      if (version.archived) {
+        this.knowledgeArchived.add(version.documentId);
+      }
     }
   }
 
@@ -247,6 +252,19 @@ export class AgentMockApi implements AgentCatalogApi {
   }
 
   importKnowledge(input: KnowledgeImportInput): Promise<KnowledgeVersion> {
+    if (
+      input.documentId !== null &&
+      input.documentId !== undefined &&
+      this.knowledgeArchived.has(input.documentId)
+    ) {
+      return Promise.reject(
+        new WorkbenchHttpError(
+          409,
+          "knowledge_not_available",
+          "知识文档已停用，不能导入新版本",
+        ),
+      );
+    }
     const documentId = input.documentId ?? crypto.randomUUID();
     const versionId = crypto.randomUUID();
     const version = knowledgeVersionSchema.parse({
@@ -289,6 +307,15 @@ export class AgentMockApi implements AgentCatalogApi {
           409,
           "knowledge_document_mismatch",
           "知识路径文档与正文版本不一致",
+        ),
+      );
+    }
+    if (this.knowledgeArchived.has(documentId)) {
+      return Promise.reject(
+        new WorkbenchHttpError(
+          409,
+          "knowledge_not_available",
+          "知识文档已停用，不能发布新版本",
         ),
       );
     }
@@ -367,6 +394,7 @@ export class AgentMockApi implements AgentCatalogApi {
       changed = true;
     }
     if (changed) {
+      this.knowledgeArchived.add(id);
       this.knowledgeGeneration.set(id, currentGeneration + 1);
     }
     return Promise.resolve();

@@ -45,6 +45,7 @@ from app.trade_planning.inputs import (
     PlanningGenerationConflictError,
     PlanningInputExpiredError,
     PlanningIntegrityError,
+    PlanningLegacySnapshotError,
     PlanningProfileDraft,
     PlanningProfileSnapshot,
     PlanningRepositoryError,
@@ -705,9 +706,37 @@ def _rule_row(
     )
 
 
+# 旧版快照可能因 DecimalText 规范化而无法按当前模型重算 ref；先对原始 JSON 去 ref
+# 计算存储指纹。只有原始指纹与行 sha256 一致才归类为“历史兼容”，否则仍是篡改。
+def _legacy_snapshot_error(
+    row: (
+        PlanningProfileRecord
+        | PlanningRiskPolicyRecord
+        | PlanningCostRecord
+        | PlanningVenueRuleRecord
+    ),
+    kind: str,
+) -> PlanningLegacySnapshotError:
+    raw = copy.deepcopy(row.document)
+    ref = raw.pop("ref", None)
+    reference = cast(dict[str, object], ref) if isinstance(ref, dict) else None
+    if (
+        reference is None
+        or reference.get("sha256") != row.sha256
+        or sha256_json(cast(JsonValue, raw)) != row.sha256
+    ):
+        raise PlanningIntegrityError(f"{kind}行与内容不一致")
+    return PlanningLegacySnapshotError(
+        f"{kind}是旧版不可变快照，无法按当前契约解码；原记录保留，请创建新版本"
+    )
+
+
 # 从行解析并核对标识/指纹/代次，防止正文列与索引列被分别改写。
 def _profile_from_row(row: PlanningProfileRecord) -> PlanningProfileSnapshot:
-    profile = _parse_profile(row.document)
+    try:
+        profile = _parse_profile(row.document)
+    except (ValidationError, PlanningIntegrityError):
+        raise _legacy_snapshot_error(row, "规划资料") from None
     if (
         profile.ref.version_id != row.id
         or profile.ref.sha256 != row.sha256
@@ -721,7 +750,10 @@ def _profile_from_row(row: PlanningProfileRecord) -> PlanningProfileSnapshot:
 
 
 def _policy_from_row(row: PlanningRiskPolicyRecord) -> PlanningRiskPolicy:
-    policy = _parse_policy(row.document)
+    try:
+        policy = _parse_policy(row.document)
+    except (ValidationError, PlanningIntegrityError):
+        raise _legacy_snapshot_error(row, "风险政策") from None
     if (
         policy.ref.version_id != row.id
         or policy.ref.sha256 != row.sha256
@@ -734,7 +766,10 @@ def _policy_from_row(row: PlanningRiskPolicyRecord) -> PlanningRiskPolicy:
 
 
 def _cost_from_row(row: PlanningCostRecord) -> CostAssumptions:
-    costs = _parse_costs(row.document)
+    try:
+        costs = _parse_costs(row.document)
+    except (ValidationError, PlanningIntegrityError):
+        raise _legacy_snapshot_error(row, "成本资料") from None
     if (
         costs.ref.version_id != row.id
         or costs.ref.sha256 != row.sha256
@@ -746,7 +781,10 @@ def _cost_from_row(row: PlanningCostRecord) -> CostAssumptions:
 
 
 def _rule_from_row(row: PlanningVenueRuleRecord) -> VenueRuleSnapshot:
-    rules = _parse_rules(row.document)
+    try:
+        rules = _parse_rules(row.document)
+    except (ValidationError, PlanningIntegrityError):
+        raise _legacy_snapshot_error(row, "场所规则") from None
     if (
         rules.ref.version_id != row.id
         or rules.ref.sha256 != row.sha256

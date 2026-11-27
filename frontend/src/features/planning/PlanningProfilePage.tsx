@@ -18,10 +18,12 @@ import {
   planningRiskPolicyInputSchema,
   type PlanningProfileInput,
   type PlanningProfileSnapshot,
+  type PlanningPool,
   type PlanningRiskPolicy,
   type PlanningRiskPolicyInput,
 } from "../../domain/manual-plan";
 import { WorkbenchHttpError } from "../../shared/api/http-transport";
+import type { WorkbenchApi } from "../../shared/api/workbench-api";
 
 interface ProfileFormValues {
   planningCapital: string;
@@ -602,6 +604,79 @@ function isPlanningGenerationConflict(error: unknown): boolean {
   );
 }
 
+function isLegacySnapshotError(error: unknown): boolean {
+  return (
+    error instanceof WorkbenchHttpError &&
+    error.code === "planning_legacy_snapshot"
+  );
+}
+
+interface PlanningBaseline {
+  pool: PlanningPool;
+  profile: PlanningProfileSnapshot | null;
+  policy: PlanningRiskPolicy | null;
+  profileLegacy: boolean;
+  policyLegacy: boolean;
+}
+
+// 资料、政策与资金池不能由三个独立查询推断同代次。先读 pool，再顺序读取
+// profile/policy，最后再读 pool；前后代次一致才把这一组作为编辑基线。
+// 若资料/政策是旧版不可变快照，保留原记录并标记 legacy，页面允许创建新版本。
+async function readPlanningBaseline(
+  api: WorkbenchApi,
+): Promise<PlanningBaseline> {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const before = await api.getPlanningPool();
+    const [profileResult, policyResult] = await Promise.all([
+      readProfileBaseline(api),
+      readPolicyBaseline(api),
+    ]);
+    const after = await api.getPlanningPool();
+    if (before.generation === after.generation) {
+      return {
+        pool: after,
+        profile: profileResult.value,
+        policy: policyResult.value,
+        profileLegacy: profileResult.legacy,
+        policyLegacy: policyResult.legacy,
+      };
+    }
+  }
+  throw new WorkbenchHttpError(
+    409,
+    "planning_baseline_conflict",
+    "资金池在读取期间发生变化，请重试",
+  );
+}
+
+async function readProfileBaseline(api: WorkbenchApi): Promise<{
+  value: PlanningProfileSnapshot | null;
+  legacy: boolean;
+}> {
+  try {
+    return { value: await api.getPlanningProfile(), legacy: false };
+  } catch (error) {
+    if (isLegacySnapshotError(error)) {
+      return { value: null, legacy: true };
+    }
+    throw error;
+  }
+}
+
+async function readPolicyBaseline(api: WorkbenchApi): Promise<{
+  value: PlanningRiskPolicy | null;
+  legacy: boolean;
+}> {
+  try {
+    return { value: await api.getPlanningRiskPolicy(), legacy: false };
+  } catch (error) {
+    if (isLegacySnapshotError(error)) {
+      return { value: null, legacy: true };
+    }
+    throw error;
+  }
+}
+
 export function PlanningProfilePage() {
   const api = useWorkbenchApi();
   const queryClient = useQueryClient();
@@ -609,49 +684,37 @@ export function PlanningProfilePage() {
     queryKey: ["agent-capabilities"],
     queryFn: () => api.getAgentCapabilities(),
   });
-  const profileQuery = useQuery({
-    queryKey: ["agent-planning-profile"],
-    queryFn: () => api.getPlanningProfile(),
-  });
-  const policyQuery = useQuery({
-    queryKey: ["agent-planning-policy"],
-    queryFn: () => api.getPlanningRiskPolicy(),
-  });
-  const poolQuery = useQuery({
-    queryKey: ["agent-planning-pool"],
-    queryFn: () => api.getPlanningPool(),
+  const baselineQuery = useQuery({
+    queryKey: ["agent-planning-baseline"],
+    queryFn: () => readPlanningBaseline(api),
   });
   const products = capabilitiesQuery.data?.planningProducts ?? [];
-  const profile = profileQuery.data ?? null;
-  const policy = policyQuery.data ?? null;
-  // 写入代次必须取 T14 的权威资金池视图；资料/政策快照代次是创建时基线，
-  // 场所规则刷新等操作会单独推进资金池，不能用快照最大值替代。
-  const generation = poolQuery.data?.generation ?? 0;
+  const baseline = baselineQuery.data;
+  const profile = baseline?.profile ?? null;
+  const policy = baseline?.policy ?? null;
+  const profileLegacy = baseline?.profileLegacy ?? false;
+  const policyLegacy = baseline?.policyLegacy ?? false;
+  // 写入代次必须取与 profile/policy 同一轮稳定读取的权威池代次；
+  // 规则刷新或资料写入会推进 pool，409 后整组基线重读。
+  const generation = baseline?.pool.generation ?? 0;
   const productKey = products.map((product) => product.symbol).join(",");
-  const profileFormKey = `${profile?.ref.versionId ?? "new"}:${productKey}`;
-  const policyFormKey = policy?.ref.versionId ?? "new";
+  const profileFormKey = `${profile?.ref.versionId ?? (profileLegacy ? "legacy" : "new")}:${productKey}`;
+  const policyFormKey =
+    policy?.ref.versionId ?? (policyLegacy ? "legacy" : "new");
   const mockDemo =
     capabilitiesQuery.data?.unavailableReasons.includes("mock_demo_only") ??
     false;
-  // 读取失败或仍在读取/重读时禁止写入：409 后的 pool/profile/policy 失效重读
-  // 可能乱序返回，必须等全部基线更新完成，避免旧表单用新代次覆盖并发更新。
+  // 基线读取代次稳定后按钮才可用；legacy 是已确认的历史快照，不是读取失败，
+  // 允许用户创建新版本，但不得读取/重放旧十进制正文。
   const readBlocked =
-    profileQuery.isPending ||
-    profileQuery.isFetching ||
-    policyQuery.isPending ||
-    policyQuery.isFetching ||
-    poolQuery.isPending ||
-    poolQuery.isFetching ||
-    profileQuery.isError ||
-    policyQuery.isError ||
-    poolQuery.isError;
+    baselineQuery.isPending ||
+    baselineQuery.isFetching ||
+    baselineQuery.isError;
 
   const invalidatePlanning = () => {
     void queryClient.invalidateQueries({
-      queryKey: ["agent-planning-profile"],
+      queryKey: ["agent-planning-baseline"],
     });
-    void queryClient.invalidateQueries({ queryKey: ["agent-planning-policy"] });
-    void queryClient.invalidateQueries({ queryKey: ["agent-planning-pool"] });
   };
   const handleSaveError = (error: unknown) => {
     // 409 表示权威代次或当前快照已变化；重新读取后再由用户确认保存。
@@ -699,9 +762,9 @@ export function PlanningProfilePage() {
           Mock 演示数据：表单写入仅保存在前端内存，未连接真实后端或数据库。
         </p>
       ) : null}
-      {poolQuery.isSuccess ? (
+      {baselineQuery.isSuccess ? (
         <p className="agent-card__meta">
-          当前资金池代次：{poolQuery.data.generation}
+          当前资金池代次：{baseline?.pool.generation ?? 0}
         </p>
       ) : null}
 
@@ -712,9 +775,24 @@ export function PlanningProfilePage() {
           message="无法读取 Agent 能力，请确认本地会话与后端装配可用。"
         />
       ) : null}
-      {poolQuery.isError ? (
+      {baselineQuery.isError ? (
         <p className="inline-error" role="alert">
-          无法读取权威资金池代次；为防止用旧代次覆盖，资料与政策保存已禁用。
+          {safeErrorMessage(
+            baselineQuery.error,
+            "无法读取规划编辑基线；为防止用旧代次覆盖，资料与政策保存已禁用。",
+          )}
+        </p>
+      ) : null}
+      {profileLegacy ? (
+        <p className="agent-demo-note" role="alert">
+          当前规划资料是旧版不可变快照，原记录和指纹保留，但无法按新规范解码；
+          保存将创建新版本，请重新填写资料。
+        </p>
+      ) : null}
+      {policyLegacy ? (
+        <p className="agent-demo-note" role="alert">
+          当前风险政策是旧版不可变快照，原记录和指纹保留，但无法按新规范解码；
+          保存将创建新政策版本，请重新填写政策。
         </p>
       ) : null}
       {capabilitiesQuery.isSuccess && products.length === 0 ? (
@@ -724,7 +802,7 @@ export function PlanningProfilePage() {
         />
       ) : null}
 
-      {profileQuery.isSuccess && profile !== null ? (
+      {baselineQuery.isSuccess && profile !== null ? (
         <section className="agent-panel" aria-label="当前规划资料">
           <h2>当前规划资料</h2>
           <dl className="agent-summary-list">
@@ -779,14 +857,11 @@ export function PlanningProfilePage() {
         <div className="agent-two-column">
           <section className="agent-panel" aria-label="规划资料表单">
             <h2>资金与风险资料</h2>
-            {profileQuery.isSuccess && profile === null ? (
+            {baselineQuery.isSuccess &&
+            profile === null &&
+            !profileLegacy ? (
               <p className="agent-empty-note">
                 尚未录入本地规划资料；未知值保持未声明，不会按 0 计算。
-              </p>
-            ) : null}
-            {profileQuery.isError ? (
-              <p className="inline-error" role="alert">
-                无法读取当前规划资料；保存前请先恢复读取，避免覆盖未知版本。
               </p>
             ) : null}
             <ProfileForm
@@ -817,11 +892,6 @@ export function PlanningProfilePage() {
             <p className="agent-card__meta">
               首期手动规划强制止损、冷却和熔断；政策不会修改现有模拟盘配置。
             </p>
-            {policyQuery.isError ? (
-              <p className="inline-error" role="alert">
-                无法读取当前风险政策；保存前请先恢复读取。
-              </p>
-            ) : null}
             <PolicyForm
               key={policyFormKey}
               initial={policy}

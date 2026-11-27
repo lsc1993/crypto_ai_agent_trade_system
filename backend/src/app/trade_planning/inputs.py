@@ -79,6 +79,13 @@ class PlanningIntegrityError(PlanningInputError):
         super().__init__(message, code="planning_integrity_violation")
 
 
+# 旧版合法生成的不可变快照可能包含当前 DecimalText 已规范化的负零或已收紧的上界值。
+# 读取时先核对原始存储指纹；通过后不猜测/改写正文，而是提示用户创建新版本。
+class PlanningLegacySnapshotError(PlanningInputError):
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="planning_legacy_snapshot")
+
+
 class PlanningRepositoryError(PlanningInputError):
     def __init__(self, message: str) -> None:
         super().__init__(message, code="planning_input_unavailable")
@@ -931,6 +938,7 @@ __all__ = [
     "PlanningInputError",
     "PlanningInputExpiredError",
     "PlanningIntegrityError",
+    "PlanningLegacySnapshotError",
     "PlanningProductUnsupportedError",
     "PlanningProfileDraft",
     "PlanningProfileFields",
