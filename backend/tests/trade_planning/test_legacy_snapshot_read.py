@@ -3,7 +3,7 @@
 # pyright: reportPrivateUsage=false
 import json
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -13,6 +13,7 @@ import pytest
 from pydantic import JsonValue
 
 from app.infrastructure.persistence.models.planning_inputs import (
+    PlanningCostRecord,
     PlanningProfileRecord,
     PlanningRiskPolicyRecord,
     PlanningVenueRuleRecord,
@@ -102,6 +103,19 @@ def _rule_fixture_row(source: str = "-0") -> SimpleNamespace:
     )
 
 
+def _cost_fixture_row() -> SimpleNamespace:
+    request = build_request()
+    cost = request.costs
+    return SimpleNamespace(
+        document=cost.model_dump(mode="json", by_alias=False),
+        id=cost.ref.version_id,
+        sha256=cost.ref.sha256,
+        workspace_id=uuid4(),
+        declared_at=cost.declared_at,
+        expires_at=cost.expires_at,
+    )
+
+
 def test_legacy_negative_zero_policy_is_verified_and_reports_recovery() -> None:
     row = _policy_row(max_daily_loss="-0")
 
@@ -167,6 +181,58 @@ def test_rule_with_plain_negative_zero_source_reads_normally() -> None:
     result = _rule_from_row(cast(PlanningVenueRuleRecord, row))
 
     assert result.source == "-0"
+
+
+def test_legacy_rule_upper_bound_preserves_valid_interval() -> None:
+    row = _rule_fixture_row(source="synthetic")
+    row.document["min_price"] = "2"
+    row.document["max_price"] = "1" * 30 + ".1"
+    _reseal(row)
+
+    with pytest.raises(PlanningLegacySnapshotError):
+        _rule_from_row(cast(PlanningVenueRuleRecord, row))
+
+
+def test_legacy_rule_invalid_historical_interval_is_rejected() -> None:
+    row = _rule_fixture_row(source="synthetic")
+    row.document["min_price"] = "1" * 30 + ".1"
+    row.document["max_price"] = "2"
+    _reseal(row)
+
+    with pytest.raises(PlanningIntegrityError):
+        _rule_from_row(cast(PlanningVenueRuleRecord, row))
+
+
+def test_legacy_profile_active_cooldown_without_deadline_is_rejected() -> None:
+    row = _profile_fixture_row()
+    row.document["available_margin"] = "-0"
+    row.document["cooldown_status"] = "active"
+    row.document["cooldown_until"] = None
+    _reseal(row)
+
+    with pytest.raises(PlanningIntegrityError):
+        _profile_from_row(cast(PlanningProfileRecord, row))
+
+
+def test_legacy_cost_with_legal_negative_zero_recovers() -> None:
+    row = _cost_fixture_row()
+    row.document["entry_fee_rate"] = "-0"
+    _reseal(row)
+
+    with pytest.raises(PlanningLegacySnapshotError):
+        _cost_from_row(cast(PlanningCostRecord, row))
+
+
+def test_legacy_cost_expiry_beyond_local_limit_is_rejected() -> None:
+    row = _cost_fixture_row()
+    row.document["entry_fee_rate"] = "-0"
+    expires_at = cast(datetime, row.declared_at) + timedelta(hours=24)
+    row.document["expires_at"] = expires_at.isoformat().replace("+00:00", "Z")
+    row.expires_at = expires_at
+    _reseal(row)
+
+    with pytest.raises(PlanningIntegrityError):
+        _cost_from_row(cast(PlanningCostRecord, row))
 
 
 def test_tampered_legacy_document_is_still_an_integrity_error() -> None:

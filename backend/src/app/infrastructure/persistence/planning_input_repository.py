@@ -51,13 +51,13 @@ from app.trade_planning.inputs import (
     PlanningIntegrityError,
     PlanningLegacySnapshotError,
     PlanningProfileDraft,
-    PlanningProfileFields,
     PlanningProfileSnapshot,
     PlanningRepositoryError,
     PlanningRequestConflictError,
     PlanningRiskPolicy,
     PlanningRiskPolicyDraft,
     VenueRuleSnapshot,
+    _seal_snapshot,  # pyright: ignore[reportPrivateUsage]
 )
 
 _ACTION_CREATE_PROFILE = "create_profile"
@@ -784,6 +784,7 @@ def _rule_row(
 # 只有已知旧十进制格式且其余结构仍能通过当前模型校验时才允许恢复；否则按篡改拒绝。
 _LEGACY_DECIMAL_PATTERN = re.compile(r"-?[0-9]{1,30}(?:\.[0-9]{1,18})?\Z")
 _LEGACY_MAX_ABSOLUTE = Decimal("1" * 30)
+_LEGACY_MAX_TEXT = "1" * 30
 _LEGACY_ZERO_PATTERN = re.compile(r"-0(?:\.0+)?\Z")
 _POLICY_DECIMAL_FIELDS = frozenset(
     {
@@ -999,7 +1000,9 @@ def _normalize_decimal(value: str) -> str:
     if _LEGACY_ZERO_PATTERN.fullmatch(value) is not None:
         return "0"
     if _legacy_decimal_string(value):
-        return "-1" if value.startswith("-") else "1"
+        # 旧版只比新上界多出极小一部分；钳到当前合法最大值可保留“大值”关系，
+        # 避免把 min_price=2、max_price=旧上界误判成最大价小于最小价。
+        return f"-{_LEGACY_MAX_TEXT}" if value.startswith("-") else _LEGACY_MAX_TEXT
     return value
 
 
@@ -1055,26 +1058,29 @@ def _legacy_shape_valid(
             for key, value in normalized.items()
             if key in PlanningRiskPolicyDraft.model_fields
         }
+        policy_row = cast(PlanningRiskPolicyRecord, row)
+        declared_at = _doc_datetime(normalized.get("declared_at"))
+        if declared_at is None:
+            return False
         try:
-            PlanningRiskPolicyDraft.model_validate(payload)
-        except ValidationError:
+            PlanningRiskPolicy.build(
+                version_id=row.id,
+                pool_id=policy_row.pool_id,
+                pool_generation=policy_row.pool_generation,
+                draft=PlanningRiskPolicyDraft.model_validate(payload),
+                declared_at=declared_at,
+            )
+        except (ValidationError, TypeError, ValueError):
             return False
         return True
     if kind == "规划资料":
-        payload = {
-            key: value
-            for key, value in normalized.items()
-            if key in PlanningProfileFields.model_fields
-        }
         try:
-            PlanningProfileFields.model_validate(payload)
-            margin = normalized.get("margin_evidence")
-            if margin is not None:
-                MarginEvidence.model_validate(margin)
-            costs_ref = normalized.get("costs_ref")
-            if costs_ref is not None:
-                VersionRef.model_validate(costs_ref)
-        except ValidationError:
+            _seal_snapshot(
+                PlanningProfileSnapshot,
+                version_id=row.id,
+                content=cast(JsonObject, normalized),
+            )
+        except (ValidationError, TypeError, ValueError):
             return False
         return True
     if kind == "成本资料":
@@ -1083,9 +1089,19 @@ def _legacy_shape_valid(
             for key, value in normalized.items()
             if key in CostAssumptionsDraft.model_fields
         }
+        cost_row = cast(PlanningCostRecord, row)
+        declared_at = _doc_datetime(normalized.get("declared_at"))
+        expires_at = _doc_datetime(normalized.get("expires_at"))
+        if declared_at is None or expires_at is None:
+            return False
         try:
-            CostAssumptionsDraft.model_validate(payload)
-        except ValidationError:
+            CostAssumptions.build(
+                version_id=cost_row.id,
+                draft=CostAssumptionsDraft.model_validate(payload),
+                declared_at=declared_at,
+                expires_at=expires_at,
+            )
+        except (ValidationError, TypeError, ValueError):
             return False
         return True
     try:
