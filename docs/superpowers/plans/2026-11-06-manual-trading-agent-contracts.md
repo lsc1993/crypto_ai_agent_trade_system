@@ -398,6 +398,13 @@ AgentCapabilities 只含 enabled、modelAvailable、mcpAvailable、planningProdu
 - **R2-3 知识文档级归档**：Mock 维护独立文档归档集合；向已归档文档导入新版本、发布已归档文档均返回 `knowledge_not_available` 409，版本和代次不变；覆盖“先归档再导入”和“先导入、归档、再发布”。
 - **仍然限制**：历史快照的完整业务值不可直接读取/复用，只提供经验证指纹的受控新版本恢复；真实业务库中的旧记录、真实浏览器多标签页和 HTTP/SQL 仍未联验。后端聚焦 93 passed；未运行后端 full。
 
+### C8.12 T15 R4 复审修复（R3-1–R3-3）
+
+- **R3-1 池代次可读**：`CurrentPlanningView` 增加 `legacy` 标记。SQL 读取在解码 profile/policy/规则/成本时遇经验证的旧版快照，返回 `pool + current=None + legacy=True` 而不是抛出 409；`get_pool_and_refs` 继续返回真实池代次、refs 为 None。`resolve_current` 对 legacy 显式抛出 `planning_legacy_snapshot`，避免规划服务把不可解码误当“尚未录入”。完整性错误仍直接抛出。
+- **R3-2 恢复身份绑定**：所有版本行读取在解析前先验证原文去 ref 的 SHA256、ref.version_id 与行主键、ref.sha256 与行指纹；恢复分支再核对 pool_id/pool_generation/declared_at/expires_at（规则另含 venue/symbol/observed_at）。只有已知旧十进制格式通过无 ref 字段模型校验时才恢复；版本 ID、索引列或无关契约错误均按完整性拒绝。
+- **R3-3 原始正文完整性**：四条行读取器（profile/policy/cost/rules）在模型解析前统一执行原始指纹校验；即使当前模型能把 `-0` 规范化后解析成功，原指纹不匹配仍拒绝。新增当前 `0` 改为 `-0`、旧负零、旧上界、篡改、身份替换、索引错配、无关契约错误与四读取器参数化测试。
+- **验证**：后端共享/规划/历史兼容聚焦 117 passed，Ruff/格式/Pyright 通过；前端未改，完整 Vitest 48 files/364 tests、lint/typecheck/build、统一前端 full 8 项通过；未运行后端 full。
+
 ## C9. 前向迁移与配置契约
 
 | 任务 | 新迁移文件（`backend/alembic/versions/`） | 主表及约束 |

@@ -1347,7 +1347,7 @@ R5 验证：聚焦集合 `332 passed`（`.tmp/pytest/t14-r5-focused-final`）；
 
 ## T15：前端契约、适配器与策略/知识/规划资料页面
 
-- 状态：自测 `verified`；首轮正式审查 [changes_requested](../reviews/manual-agent/T15-review-result.md)（受审实现 `450bbac`、tree `2441324`，3 项 P1、5 项 P2）；R1 修复 tip `a9202a4`，正式复审 [changes_requested](../reviews/manual-agent/T15-rereview-a9202a4.md)（1 P1 + 3 P2）；R2 修复 tip `88bc376`，正式复审 [changes_requested](../reviews/manual-agent/T15-rereview-88bc376.md)（1 P1 + 2 P2）；R3 修复 tip `db00b46`，等待原审查助手复审；T16 继续暂停。
+- 状态：自测 `verified`；首轮正式审查 [changes_requested](../reviews/manual-agent/T15-review-result.md)（受审实现 `450bbac`、tree `2441324`，3 项 P1、5 项 P2）；R1 修复 tip `a9202a4`，正式复审 [changes_requested](../reviews/manual-agent/T15-rereview-a9202a4.md)（1 P1 + 3 P2）；R2 修复 tip `88bc376`，正式复审 [changes_requested](../reviews/manual-agent/T15-rereview-88bc376.md)（1 P1 + 2 P2）；R3 修复 tip `db00b46`，正式复审 [changes_requested](../reviews/manual-agent/T15-rereview-db00b46.md)（1 P1 + 2 P2）；R4 修复 tip `1497fe2`，等待原审查助手复审；T16 继续暂停。
 - 日期：2026-11-26；执行模型：DeepSeek Harness / `deepseek-flash`（具体构建版本未知）；文档版本：需求 v2.0、架构 v2.0、实施计划 v1.1、契约 v1.1（新增 C8.8）。
 - 工作区/分支：隔离工作区 `D:/project_git/t15`，分支 `t15-frontend-workbench`；基线 `main` 的 `590453f`（T14 合并后）。
 - 实现 tip：`450bbacaff585af08a070c490ecbc58ddd03edb1`（tree `2441324271d217e67b932f0c9c0d2f5166ea8fd7`；25 个文件，+5350/-2，含测试）。审查包文档提交另行记录，不在本行自引用。
@@ -1445,7 +1445,7 @@ R2 验证：
 
 - R3 实现 tip：`db00b4621b7f2f48393a1dea68d894245e158dbe`（tree `ff7f09a872d6ae21f1a30d3850aef47f51c86adf`）
 - R3 代码范围：`4096a5a..db00b46`（7 个文件，+448/−54）
-- 现状：自测 `verified`；正式审查 `awaiting_review`。
+- 现状：自测 `verified`；R3 正式复审 [changes_requested](../reviews/manual-agent/T15-rereview-db00b46.md)（1 项 P1、2 项 P2）。
 
 逐项修复：
 
@@ -1468,6 +1468,34 @@ R3 验证：
 | 后端静态 | `ruff check` / `ruff format --check` / `pyright --venvpath <主工作区 backend>` | 0 | 全部通过 | `.tmp/quality/t15-r3-backend-*.txt` |
 
 未验证：真实浏览器双标签页 Cookie/CSRF 竞态、真实 HTTP/SQL、真实模型/MCP、业务库迁移；`TEST_DATABASE_URL` 未配置，未运行后端 full。历史快照的完整业务值不可直接读取/复用，只提供经验证指纹的受控新版本恢复；知识草稿刷新恢复仍缺少后端草稿列表端点。
+
+### T15 R4 复审修复（R3-1–R3-3）
+
+2026-11-27 原审查助手 R3 复审对 `db00b46`/tree `ff7f09a` 判 `changes_requested`（R2-1、R2-3 关闭，R2-2 仍开放；1 P1 + 2 P2，报告 `docs/superpowers/reviews/manual-agent/T15-rereview-db00b46.md`）。R4 修复提交：
+
+- R4 实现 tip：`1497fe2a1a58dd772455e60a7ee50b7ec5b62bdd`（tree `80bd9028a8e0d77d76380ad0c43baff4a37d9414`）
+- R4 代码范围：`2ba04e8..1497fe2`（5 个文件，+391/−60）
+- 现状：自测 `verified`；正式审查 `awaiting_review`。
+
+逐项修复：
+
+- **R3-1 P1 池代次可读**：`CurrentPlanningView` 增加 `legacy`；SQL 读取在 profile/policy/规则/成本为经验证旧版快照时返回 `pool + current=None + legacy=True`，不再抛 409。`get_pool_and_refs` 仍只做一次视图读取，返回真实池代次、refs 为 None；`resolve_current` 对 legacy 显式抛错，避免规划服务误当“尚未录入”。完整性错误继续抛出。
+- **R3-2 P2 身份绑定**：所有版本行解析前先验原文去 ref 的 SHA256、ref.version_id 与行主键、ref.sha256 与行指纹；恢复分支再核对 pool_id/pool_generation/declared_at/expires_at（规则另含 venue/symbol/observed_at）。只有已知旧十进制格式通过无 ref 字段模型校验时才恢复；版本 ID 替换、索引列不一致、无关契约错误均按完整性拒绝。
+- **R3-3 P2 原始正文**：profile/policy/cost/rules 四条行读取器在模型解析前统一校验原始指纹；当前模型可把 `-0` 规范化为 `0` 并成功解析时，原指纹不匹配仍拒绝。新增当前 `0` 改 `-0`、旧负零、旧上界、篡改、身份替换、索引错配、无关契约错误和四读取器参数化测试。
+- R2-1 基线、R2-3 知识文档归档、R1-3 并发 CSRF、F1/F2/F5/F6/F7 回归继续保留。
+
+R4 验证：
+
+| 检查 | 命令 | 退出码 | 实际结果 | 证据 |
+| --- | --- | --- | --- | --- |
+| 后端共享/规划/历史兼容聚焦 | 主工作区后端 venv + `PYTHONPATH=t15/backend/src`：`pytest tests/shared/test_agent_types.py tests/trade_planning/test_legacy_snapshot_read.py tests/agent_runs/test_contracts.py tests/trade_planning/test_inputs.py tests/trade_planning/test_sizing.py tests/trade_planning/test_risk_checks.py tests/trade_planning/test_checklist.py tests/trade_planning/test_feedback.py tests/trade_planning/test_planning_service.py -q` | 0 | 117 passed | `.tmp/quality/t15-r4-backend-contracts.txt` |
+| 后端静态 | `ruff check` / `ruff format --check` / `pyright --venvpath <主工作区 backend>` | 0 | 全部通过 | `.tmp/quality/t15-r4-backend-*.txt` |
+| 前端完整 Vitest | `$env:NODE_ENV="test"; npm run test -- --run --reporter=dot` | 0 | 48 files / 364 tests passed；仅既有 act 警告 | `.tmp/quality/t15-r4-full.txt` |
+| Lint / Typecheck | `npm run lint` / `npm run typecheck` | 0 | 均无错误 | `.tmp/quality/t15-r4-lint.txt`、`.tmp/quality/t15-r4-typecheck.txt` |
+| 生产 build | `npm run build` | 0 | 256 modules；`index-*.js` 809.76 kB（gzip 239.69 kB）；仅既有 chunk 警告 | `.tmp/quality/t15-r4-build.txt` |
+| 统一前端 full 档 | 根目录 `Remove-Item Env:NODE_ENV; uv run --project backend --locked --no-sync python scripts/verify.py full --component frontend --report .tmp/quality/t15-r4-verify-frontend.json` | 0 | `verification=passed`，8 项 passed | `.tmp/quality/t15-r4-verify-frontend.json` |
+
+未验证：真实浏览器双标签页 Cookie/CSRF 竞态、真实 HTTP/SQL、真实模型/MCP、业务库迁移；`TEST_DATABASE_URL` 未配置，未运行后端 full。历史快照完整业务值仍不可直接读取/复用；仅提供经验证原始指纹和身份绑定的受控新版本恢复。
 
 ## 后续接续规则
 
