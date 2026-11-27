@@ -1347,7 +1347,7 @@ R5 验证：聚焦集合 `332 passed`（`.tmp/pytest/t14-r5-focused-final`）；
 
 ## T15：前端契约、适配器与策略/知识/规划资料页面
 
-- 状态：自测 `verified`；首轮正式审查 [changes_requested](../reviews/manual-agent/T15-review-result.md)（受审实现 `450bbac`、tree `2441324`，3 项 P1、5 项 P2）；R1 修复 tip `a9202a4`，正式复审 [changes_requested](../reviews/manual-agent/T15-rereview-a9202a4.md)（1 P1 + 3 P2）；R2 修复 tip `88bc376`，正式复审 [changes_requested](../reviews/manual-agent/T15-rereview-88bc376.md)（1 P1 + 2 P2）；R3 修复 tip `db00b46`，正式复审 [changes_requested](../reviews/manual-agent/T15-rereview-db00b46.md)（1 P1 + 2 P2）；R4 修复 tip `1497fe2`，正式复审 [changes_requested](../reviews/manual-agent/T15-rereview-1497fe2.md)（1 P1 + 2 P2）；R5 修复 tip `6198763`，正式复审 [changes_requested](../reviews/manual-agent/T15-rereview-6198763.md)（2 P2）；R6 修复 tip `badf490`，正式复审 [changes_requested](../reviews/manual-agent/T15-rereview-badf490.md)（2 P2）；R7 修复 tip `471fc01`，正式复审 [changes_requested](../reviews/manual-agent/T15-rereview-471fc01.md)（3 P2）；R8 修复 tip `5d75297`，正式复审 [changes_requested](../reviews/manual-agent/T15-rereview-5d75297.md)（2 P2）；R9 修复 tip `b517bf8`，正式复审 [changes_requested](../reviews/manual-agent/T15-rereview-b517bf8.md)（2 P2）；R10 修复 tip `4d904dc`，正式复审 [changes_requested](../reviews/manual-agent/T15-rereview-4d904dc.md)（1 P2）；R11 修复 tip `d9cbe6c`，等待原审查助手复审；T16 继续暂停。
+- 状态：自测 `verified`；首轮正式审查 [changes_requested](../reviews/manual-agent/T15-review-result.md)（受审实现 `450bbac`、tree `2441324`，3 项 P1、5 项 P2）；R1 修复 tip `a9202a4`，正式复审 [changes_requested](../reviews/manual-agent/T15-rereview-a9202a4.md)（1 P1 + 3 P2）；R2 修复 tip `88bc376`，正式复审 [changes_requested](../reviews/manual-agent/T15-rereview-88bc376.md)（1 P1 + 2 P2）；R3 修复 tip `db00b46`，正式复审 [changes_requested](../reviews/manual-agent/T15-rereview-db00b46.md)（1 P1 + 2 P2）；R4 修复 tip `1497fe2`，正式复审 [changes_requested](../reviews/manual-agent/T15-rereview-1497fe2.md)（1 P1 + 2 P2）；R5 修复 tip `6198763`，正式复审 [changes_requested](../reviews/manual-agent/T15-rereview-6198763.md)（2 P2）；R6 修复 tip `badf490`，正式复审 [changes_requested](../reviews/manual-agent/T15-rereview-badf490.md)（2 P2）；R7 修复 tip `471fc01`，正式复审 [changes_requested](../reviews/manual-agent/T15-rereview-471fc01.md)（3 P2）；R8 修复 tip `5d75297`，正式复审 [changes_requested](../reviews/manual-agent/T15-rereview-5d75297.md)（2 P2）；R9 修复 tip `b517bf8`，正式复审 [changes_requested](../reviews/manual-agent/T15-rereview-b517bf8.md)（2 P2）；R10 修复 tip `4d904dc`，正式复审 [changes_requested](../reviews/manual-agent/T15-rereview-4d904dc.md)（1 P2）；R11 修复 tip `d9cbe6c`，正式复审 [approved](../reviews/manual-agent/T15-rereview-d9cbe6c.md)（R10-1 关闭）；T16 尚未启动。
 - 日期：2026-11-26；执行模型：DeepSeek Harness / `deepseek-flash`（具体构建版本未知）；文档版本：需求 v2.0、架构 v2.0、实施计划 v1.1、契约 v1.1（新增 C8.8）。
 - 工作区/分支：隔离工作区 `D:/project_git/t15`，分支 `t15-frontend-workbench`；基线 `main` 的 `590453f`（T14 合并后）。
 - 实现 tip：`450bbacaff585af08a070c490ecbc58ddd03edb1`（tree `2441324271d217e67b932f0c9c0d2f5166ea8fd7`；25 个文件，+5350/-2，含测试）。审查包文档提交另行记录，不在本行自引用。
@@ -1667,7 +1667,7 @@ R10 验证：
 
 - R11 实现 tip：`d9cbe6caff4742aec2ba54b5dcca3ad68445ed8e`（tree `4f137bba7df5c98850d4a17fef468160f9184810`）
 - R11 代码范围：`ba72efb..d9cbe6c`（2 个文件，+53/−1）
-- 现状：自测 `verified`；正式审查 `awaiting_review`。
+- 现状：自测 `verified`；R11 正式复审 [approved](../reviews/manual-agent/T15-rereview-d9cbe6c.md)（`reviewed_tip=d9cbe6c`、`reviewed_tree=4f137bb`）。
 
 逐项修复：
 

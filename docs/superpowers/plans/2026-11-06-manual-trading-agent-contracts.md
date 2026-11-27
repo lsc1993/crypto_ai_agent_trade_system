@@ -447,6 +447,7 @@ AgentCapabilities 只含 enabled、modelAvailable、mcpAvailable、planningProdu
 
 - **R10-1 政策规范 JSON 类型**：`_canonical_policy_hash` 在哈希前校验字段的规范 JSON 类型：`pool_generation` 必须是非 bool 的整数，`stop_loss_required`/`enforce_cooldown`/`enforce_circuit_breaker` 必须是 bool 或 None，`pool_id`/`source` 必须是字符串；`1`、`"true"`、`false`/`0.0` 池代次均返回完整性错误。规范布尔 `true` 的旧负零政策仍恢复。
 - **验证**：后端聚焦 158 passed，Ruff/格式/Pyright 通过；前端未改，完整 Vitest 48 files/364 tests、lint/typecheck/build、统一前端 full 8 项通过；未运行后端 full。
+- **批准记录**：2026-11-27 用户传回原审查助手 R11 正式复审 `approved`（`reviewed_tip=d9cbe6c`、`reviewed_tree=4f137bb`，报告 `T15-rereview-d9cbe6c.md`）；T15 审查门槛通过，按用户指令合并到 `main` 并推送。真实模型、业务库迁移/部署、浏览器/SSE 等仍未验收；T16 尚未启动。
 
 ## C9. 前向迁移与配置契约
 
