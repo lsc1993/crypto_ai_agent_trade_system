@@ -399,6 +399,36 @@ def test_legacy_policy_omitting_default_fields_is_rejected() -> None:
         _policy_from_row(cast(PlanningRiskPolicyRecord, row))
 
 
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("stop_loss_required", 1),
+        ("enforce_cooldown", "true"),
+        ("pool_generation", False),
+        ("pool_generation", 0.0),
+    ],
+)
+def test_legacy_policy_rejects_noncanonical_json_types(
+    field: str,
+    value: object,
+) -> None:
+    row = _policy_row(max_daily_loss="-0")
+    row.document[field] = value
+    _reseal(row)
+
+    with pytest.raises(PlanningIntegrityError):
+        _policy_from_row(cast(PlanningRiskPolicyRecord, row))
+
+
+def test_legacy_policy_accepts_canonical_boolean() -> None:
+    row = _policy_row(max_daily_loss="-0")
+    row.document["stop_loss_required"] = True
+    _reseal(row)
+
+    with pytest.raises(PlanningLegacySnapshotError):
+        _policy_from_row(cast(PlanningRiskPolicyRecord, row))
+
+
 def test_legacy_profile_active_cooldown_without_deadline_is_rejected() -> None:
     row = _profile_fixture_row()
     row.document["available_margin"] = "-0"

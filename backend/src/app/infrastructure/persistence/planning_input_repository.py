@@ -1141,8 +1141,30 @@ def _canonical_policy_hash(raw: dict[str, object]) -> str | None:
             if declared_at is None:
                 return None
             payload[name] = _historical_utc_text(declared_at)
+        elif name == "pool_id":
+            pool_id = raw.get(name)
+            if not isinstance(pool_id, str):
+                return None
+            payload[name] = pool_id
+        elif name == "pool_generation":
+            pool_generation = raw.get(name)
+            if isinstance(pool_generation, bool) or not isinstance(pool_generation, int):
+                return None
+            payload[name] = pool_generation
+        elif name in {
+            "stop_loss_required",
+            "enforce_cooldown",
+            "enforce_circuit_breaker",
+        }:
+            value = raw.get(name)
+            if value is not None and not isinstance(value, bool):
+                return None
+            payload[name] = value
         elif name == "source":
-            payload[name] = raw.get(name, "user_declared")
+            source = raw.get(name, "user_declared")
+            if not isinstance(source, str):
+                return None
+            payload[name] = source
         else:
             payload[name] = raw.get(name)
     return sha256_json(cast(JsonValue, payload))
